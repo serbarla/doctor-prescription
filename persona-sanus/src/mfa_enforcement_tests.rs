@@ -117,6 +117,10 @@ fn app(state: AppState) -> Router {
             "/api/auth/mfa/status",
             axum::routing::get(auth_server::mfa_status),
         )
+        .route(
+            "/api/auth/change-password",
+            axum::routing::post(auth_server::change_password),
+        )
         .with_state(state.clone());
     Router::new()
         .merge(auth)
@@ -1005,4 +1009,544 @@ async fn missing_recovery_codes_never_permit_password_only_bypass() {
         1
     );
     assert!(!recovery.is_empty());
+}
+
+async fn staging_admin_login(app: &Router, password: &str) -> Reply {
+    call(
+        app,
+        Method::POST,
+        "/api/auth/sign-in/email",
+        Some(json!({
+            "email": auth_server::STAGING_ADMIN_EMAIL,
+            "password": password,
+        })),
+        None,
+    )
+    .await
+}
+
+fn staging_admin_session(pool: &DbPool, token: &str) -> Option<db::SessionRow> {
+    let mut connection = pool.get().unwrap();
+    db::find_session_by_token_hash(&mut connection, &auth_server::hash_token(token)).unwrap()
+}
+
+fn staging_admin_cookie(reply: &Reply) -> String {
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    for key in ["mfaRequired", "mfaTicket", "mfaSetupRequired", "mfaSetupTicket"] {
+        assert!(reply.body.get(key).is_none(), "{}", reply.body);
+    }
+    reply.token.clone().expect("missing staging session cookie")
+}
+
+async fn staging_admin_denied(app: &Router, token: &str) {
+    let session = call(app, Method::GET, "/api/auth/get-session", None, Some(token)).await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    assert_eq!(session.body, Value::Null);
+    let me = call(app, Method::GET, "/api/me", None, Some(token)).await;
+    assert_eq!(me.status, StatusCode::UNAUTHORIZED, "{}", me.body);
+}
+
+fn staging_admin_snapshot(pool: &DbPool) -> [String; 5] {
+    use crate::schema::{clinic_members, clinics, profiles, users};
+
+    let mut connection = pool.get().unwrap();
+    [
+        format!(
+            "{:?}",
+            users::table.order(users::id).load::<db::User>(&mut *connection).unwrap()
+        ),
+        format!(
+            "{:?}",
+            profiles::table.order(profiles::id).load::<db::Profile>(&mut *connection).unwrap()
+        ),
+        format!(
+            "{:?}",
+            clinics::table.order(clinics::id).load::<db::Clinic>(&mut *connection).unwrap()
+        ),
+        format!(
+            "{:?}",
+            clinic_members::table
+                .order((clinic_members::clinic_id, clinic_members::profile_id))
+                .load::<db::ClinicMember>(&mut *connection)
+                .unwrap()
+        ),
+        format!(
+            "{:?}",
+            diesel::sql_query(
+                "SELECT json_array(id, actor_id, action, entity, entity_id, metadata_json, at) AS value FROM audit_log ORDER BY id",
+            )
+            .load::<TextRow>(&mut *connection)
+            .unwrap()
+            .into_iter()
+            .map(|row| row.value)
+            .collect::<Vec<_>>()
+        ),
+    ]
+}
+
+fn staging_admin_identity(pool: &DbPool, email: &str) -> String {
+    let mut connection = pool.get().unwrap();
+    let user = db::find_user_by_email(&mut connection, email).unwrap().unwrap();
+    let profile = db::find_profile_by_auth_user_id(&mut connection, &user.id).unwrap().unwrap();
+    let member = db::find_membership_by_profile(&mut connection, &profile.id).unwrap().unwrap();
+    let clinic = db::find_clinic_by_id(&mut connection, &member.clinic_id).unwrap().unwrap();
+    format!("{user:?}{profile:?}{member:?}{clinic:?}")
+}
+
+async fn staging_admin_password_access_and_rotation() {
+    let fixture = fixture();
+    let app = app(state(&fixture));
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    let initial = staging_admin_snapshot(&fixture.pool);
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    assert_eq!(staging_admin_snapshot(&fixture.pool), initial);
+    let seed_profile = profile_id(&fixture.pool, auth_server::STAGING_ADMIN_EMAIL);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        let user = db::find_user_by_email(&mut connection, auth_server::STAGING_ADMIN_EMAIL)
+            .unwrap()
+            .unwrap();
+        assert_eq!(user.id, auth_server::STAGING_ADMIN_USER_ID);
+        assert_eq!(user.display_name, "Staging Administrator");
+        assert_ne!(user.password_hash, "admin");
+        assert!(user.password_hash.starts_with("$argon2"));
+        let profile = db::find_profile_by_auth_user_id(&mut connection, &user.id).unwrap().unwrap();
+        assert_eq!(profile.status, "active");
+        assert_eq!(uuid::Uuid::parse_str(&profile.id).unwrap().get_version_num(), 7);
+        let member = db::find_membership_by_profile(&mut connection, &profile.id).unwrap().unwrap();
+        assert_eq!(member.role, "administrator");
+        let clinic = db::find_clinic_by_id(&mut connection, &member.clinic_id).unwrap().unwrap();
+        assert_eq!(clinic.name, "Staging Demo Clinic");
+        let audit = diesel::sql_query(
+            "SELECT metadata_json AS value FROM audit_log WHERE action = 'staging_admin_seed' AND entity = 'profile' AND entity_id = ?",
+        )
+        .bind::<Text, _>(&seed_profile)
+        .load::<TextRow>(&mut *connection)
+        .unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&audit[0].value).unwrap(), json!({ "staging": true }));
+    }
+    let login = staging_admin_login(&app, "admin").await;
+    let token = staging_admin_cookie(&login);
+    assert_eq!(staging_admin_session(&fixture.pool, &token).unwrap().mfa_verified, 0);
+    assert_eq!(count(&fixture.pool, "SELECT COUNT(*) AS count FROM user_mfa"), 0);
+    assert_eq!(count(&fixture.pool, "SELECT COUNT(*) AS count FROM mfa_tickets"), 0);
+    let session = call(&app, Method::GET, "/api/auth/get-session", None, Some(&token)).await;
+    assert_eq!(session.status, StatusCode::OK, "{}", session.body);
+    assert_eq!(session.body["user"]["id"], auth_server::STAGING_ADMIN_USER_ID);
+    assert_eq!(session.body["user"]["email"], auth_server::STAGING_ADMIN_EMAIL);
+    assert_eq!(session.body["session"]["userId"], auth_server::STAGING_ADMIN_USER_ID);
+    let me = call(&app, Method::GET, "/api/me", None, Some(&token)).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["role"], "administrator");
+    let audit = call(&app, Method::GET, "/api/audit", None, Some(&token)).await;
+    assert_eq!(audit.status, StatusCode::OK, "{}", audit.body);
+    let status = call(&app, Method::GET, "/api/auth/mfa/status", None, Some(&token)).await;
+    assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+    assert_eq!(status.body, json!({ "required": false, "enabled": false }));
+    let wrong_password = staging_admin_login(&app, "not-admin").await;
+    let wrong_email = call(
+        &app,
+        Method::POST,
+        "/api/auth/sign-in/email",
+        Some(json!({ "email": "not-admin@example.invalid", "password": "admin" })),
+        None,
+    )
+    .await;
+    for rejected in [&wrong_password, &wrong_email] {
+        assert_eq!(rejected.status, StatusCode::UNAUTHORIZED);
+        assert_eq!(rejected.body, json!({ "message": "Correo o contraseña incorrectos." }));
+        assert!(rejected.token.is_none());
+    }
+    let short_signup = call(
+        &app,
+        Method::POST,
+        "/api/auth/sign-up/email",
+        Some(json!({ "name": "Not a seed", "email": "short@example.invalid", "password": "admin" })),
+        None,
+    )
+    .await;
+    assert_eq!(short_signup.status, StatusCode::BAD_REQUEST);
+    assert!(short_signup.token.is_none());
+    assert_eq!(count(&fixture.pool, "SELECT COUNT(*) AS count FROM users"), 1);
+    let rotated = call(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(json!({ "currentPassword": "admin", "newPassword": "ChangedHorse9" })),
+        Some(&token),
+    )
+    .await;
+    let rotated_token = staging_admin_cookie(&rotated);
+    assert_ne!(rotated_token, token);
+    assert_eq!(staging_admin_session(&fixture.pool, &rotated_token).unwrap().mfa_verified, 0);
+    staging_admin_denied(&app, &token).await;
+    assert_eq!(
+        call(&app, Method::GET, "/api/me", None, Some(&rotated_token)).await.status,
+        StatusCode::OK
+    );
+    let changed = staging_admin_snapshot(&fixture.pool);
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    assert_eq!(staging_admin_snapshot(&fixture.pool), changed);
+    assert_eq!(staging_admin_login(&app, "admin").await.status, StatusCode::UNAUTHORIZED);
+    let fresh = staging_admin_login(&app, "ChangedHorse9").await;
+    let fresh_token = staging_admin_cookie(&fresh);
+    assert_eq!(
+        call(&app, Method::GET, "/api/me", None, Some(&fresh_token)).await.status,
+        StatusCode::OK
+    );
+    let signed_out = call(
+        &app,
+        Method::POST,
+        "/api/auth/sign-out",
+        Some(json!({})),
+        Some(&rotated_token),
+    )
+    .await;
+    assert_eq!(signed_out.status, StatusCode::OK);
+    assert!(signed_out.token.is_none());
+    assert!(staging_admin_session(&fixture.pool, &rotated_token).is_none());
+    staging_admin_denied(&app, &rotated_token).await;
+}
+
+async fn staging_admin_isolated_clinic_preserves_existing_accounts() {
+    let fixture = fixture();
+    let app = app(state(&fixture));
+    let existing_email = "existing@example.invalid";
+    assert_eq!(sign_up(&app, "Existing Administrator", existing_email).await.status, StatusCode::OK);
+    let existing = staging_admin_identity(&fixture.pool, existing_email);
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    assert_eq!(staging_admin_identity(&fixture.pool, existing_email), existing);
+    let provisioned = staging_admin_snapshot(&fixture.pool);
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    assert_eq!(staging_admin_snapshot(&fixture.pool), provisioned);
+    for table in ["users", "profiles", "clinics", "clinic_members"] {
+        assert_eq!(count(&fixture.pool, &format!("SELECT COUNT(*) AS count FROM {table}")), 2);
+    }
+    let mut connection = fixture.pool.get().unwrap();
+    let seed_profile = db::find_profile_by_auth_user_id(
+        &mut connection,
+        auth_server::STAGING_ADMIN_USER_ID,
+    )
+    .unwrap()
+    .unwrap();
+    let original_profile = db::find_profile_by_auth_user_id(
+        &mut connection,
+        &user_id(&fixture.pool, existing_email),
+    )
+    .unwrap()
+    .unwrap();
+    let seed_member = db::find_membership_by_profile(&mut connection, &seed_profile.id).unwrap().unwrap();
+    let original_member = db::find_membership_by_profile(&mut connection, &original_profile.id).unwrap().unwrap();
+    assert_ne!(seed_member.clinic_id, original_member.clinic_id);
+    drop(connection);
+    let token = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
+    let me = call(&app, Method::GET, "/api/me", None, Some(&token)).await;
+    assert_eq!(me.status, StatusCode::OK, "{}", me.body);
+    assert_eq!(me.body["role"], "administrator");
+    let cross_clinic = call(
+        &app,
+        Method::POST,
+        "/api/settings/users/role",
+        Some(json!({ "profileId": original_profile.id, "role": "secretary" })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(cross_clinic.status, StatusCode::NOT_FOUND, "{}", cross_clinic.body);
+    assert_eq!(staging_admin_identity(&fixture.pool, existing_email), existing);
+}
+
+async fn staging_admin_provisioning_conflicts_and_rollback() {
+    {
+        let fixture = fixture();
+        let app = app(state(&fixture));
+        let signup = sign_up(&app, "Unowned Administrator", auth_server::STAGING_ADMIN_EMAIL).await;
+        assert_eq!(signup.body["mfaSetupRequired"], true);
+        let original_id = user_id(&fixture.pool, auth_server::STAGING_ADMIN_EMAIL);
+        assert_ne!(original_id, auth_server::STAGING_ADMIN_USER_ID);
+        let before = staging_admin_snapshot(&fixture.pool);
+        let error = auth_server::ensure_staging_admin(&fixture.pool).await.unwrap_err();
+        assert!(matches!(&error, auth_server::AuthError::Conflict(message) if message == "Staging administrator seed conflicts with existing data."));
+        assert_eq!(staging_admin_snapshot(&fixture.pool), before);
+        assert_eq!(staging_admin_login(&app, "admin").await.status, StatusCode::UNAUTHORIZED);
+        let login = sign_in(&app, auth_server::STAGING_ADMIN_EMAIL).await;
+        assert_eq!(login.body["mfaSetupRequired"], true);
+        assert!(login.token.is_none());
+        insert_session(&fixture, &original_id, "unowned-email-unverified", 0);
+        staging_admin_denied(&app, "unowned-email-unverified").await;
+        let ticket = setup_ticket(&login);
+        let secret = enroll(&app, &ticket).await;
+        let confirmed = confirm(&app, &ticket, &secret).await;
+        assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
+        let token = confirmed.token.unwrap();
+        let status = call(&app, Method::GET, "/api/auth/mfa/status", None, Some(&token)).await;
+        assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+        assert_eq!(status.body, json!({ "required": true, "enabled": true }));
+        let challenge = sign_in(&app, auth_server::STAGING_ADMIN_EMAIL).await;
+        assert_eq!(challenge.body["mfaRequired"], true);
+        assert!(!challenge_ticket(&challenge).is_empty());
+        assert!(challenge.token.is_none());
+    }
+    for corruption in [
+        "UPDATE users SET email = 'different@example.invalid'",
+        "UPDATE users SET email = 'ADMIN@ADMIN.COM'",
+        "DELETE FROM profiles",
+        "UPDATE profiles SET status = 'disabled'",
+        "DELETE FROM clinic_members",
+        "UPDATE clinic_members SET role = 'doctor'",
+        "UPDATE clinic_members SET clinic_id = 'missing-clinic'",
+    ] {
+        let fixture = fixture();
+        auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+        {
+            let mut connection = fixture.pool.get().unwrap();
+            connection.batch_execute("PRAGMA foreign_keys=OFF;").unwrap();
+            connection.batch_execute(corruption).unwrap();
+            connection.batch_execute("PRAGMA foreign_keys=ON;").unwrap();
+        }
+        let before = staging_admin_snapshot(&fixture.pool);
+        let error = auth_server::ensure_staging_admin(&fixture.pool).await.unwrap_err();
+        assert!(
+            matches!(&error, auth_server::AuthError::Conflict(message) if message == "Staging administrator seed conflicts with existing data."),
+            "{corruption}: {error:?}"
+        );
+        assert_eq!(staging_admin_snapshot(&fixture.pool), before, "{corruption}");
+        if corruption == "UPDATE users SET email = 'different@example.invalid'" {
+            let app = app(state(&fixture));
+            let login = call(
+                &app,
+                Method::POST,
+                "/api/auth/sign-in/email",
+                Some(json!({ "email": "different@example.invalid", "password": "admin" })),
+                None,
+            )
+            .await;
+            assert_eq!(login.body["mfaSetupRequired"], true);
+            assert!(login.token.is_none());
+            insert_session(&fixture, auth_server::STAGING_ADMIN_USER_ID, "wrong-seed-email", 0);
+            staging_admin_denied(&app, "wrong-seed-email").await;
+        }
+    }
+    let fixture = fixture();
+    let before = staging_admin_snapshot(&fixture.pool);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        connection
+            .batch_execute(
+                "CREATE TRIGGER fail_seed_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'staging_admin_seed' BEGIN SELECT RAISE(ABORT, 'seed audit failed'); END;",
+            )
+            .unwrap();
+    }
+    assert!(auth_server::ensure_staging_admin(&fixture.pool).await.is_err());
+    assert_eq!(staging_admin_snapshot(&fixture.pool), before);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        connection.batch_execute("DROP TRIGGER fail_seed_audit;").unwrap();
+    }
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    assert_eq!(count(&fixture.pool, "SELECT COUNT(*) AS count FROM users"), 1);
+}
+
+async fn staging_admin_ordinary_privileged_users_keep_mfa() {
+    let fixture = fixture();
+    let app = app(state(&fixture));
+    let admin_email = "ordinary-admin@example.invalid";
+    let (admin, _) = enroll_required(&app, &fixture, admin_email).await;
+    let login = sign_in(&app, admin_email).await;
+    assert_eq!(login.body["mfaRequired"], true);
+    assert!(!challenge_ticket(&login).is_empty());
+    assert!(login.token.is_none());
+    let doctor_email = "ordinary-doctor@example.invalid";
+    assert_eq!(sign_up(&app, "Doctor", doctor_email).await.status, StatusCode::OK);
+    let doctor_profile = profile_id(&fixture.pool, doctor_email);
+    let promoted = call(
+        &app,
+        Method::POST,
+        "/api/settings/users/role",
+        Some(json!({ "profileId": doctor_profile, "role": "doctor" })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(promoted.status, StatusCode::OK, "{}", promoted.body);
+    let login = sign_in(&app, doctor_email).await;
+    assert_eq!(login.body["mfaSetupRequired"], true);
+    assert!(login.token.is_none());
+    let ticket = setup_ticket(&login);
+    let secret = enroll(&app, &ticket).await;
+    let confirmed = confirm(&app, &ticket, &secret).await;
+    assert_eq!(confirmed.status, StatusCode::OK, "{}", confirmed.body);
+    let doctor = confirmed.token.unwrap();
+    let login = sign_in(&app, doctor_email).await;
+    assert_eq!(login.body["mfaRequired"], true);
+    assert!(!challenge_ticket(&login).is_empty());
+    assert!(login.token.is_none());
+    for (email, token) in [(admin_email, admin.as_str()), (doctor_email, doctor.as_str())] {
+        let status = call(&app, Method::GET, "/api/auth/mfa/status", None, Some(token)).await;
+        assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+        assert_eq!(status.body, json!({ "required": true, "enabled": true }));
+        insert_session(&fixture, &user_id(&fixture.pool, email), email, 0);
+        staging_admin_denied(&app, email).await;
+    }
+    let rotated = call(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(json!({ "currentPassword": "CorrectHorse9", "newPassword": "ChangedHorse9" })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(rotated.status, StatusCode::OK, "{}", rotated.body);
+    let token = rotated.token.unwrap();
+    assert_eq!(staging_admin_session(&fixture.pool, &token).unwrap().mfa_verified, 1);
+    assert_eq!(call(&app, Method::GET, "/api/me", None, Some(&token)).await.status, StatusCode::OK);
+}
+
+async fn staging_admin_profile_device_membership_and_expiry_are_enforced() {
+    let fixture = fixture();
+    let app = app(state(&fixture));
+    auth_server::ensure_staging_admin(&fixture.pool).await.unwrap();
+    let token = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        connection.batch_execute("UPDATE profiles SET status = 'disabled';").unwrap();
+    }
+    for path in ["/api/auth/get-session", "/api/me", "/api/audit"] {
+        assert_eq!(
+            call(&app, Method::GET, path, None, Some(&token)).await.status,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        connection
+            .batch_execute(
+                "UPDATE profiles SET status = 'active'; \
+                 INSERT INTO devices(id, profile_id, platform, created_at, updated_at) \
+                 SELECT 'staging-browser', id, 'web', '2026', '2026' FROM profiles; \
+                 UPDATE sessions SET device_id = 'staging-browser';",
+            )
+            .unwrap();
+    }
+    assert_eq!(call(&app, Method::GET, "/api/me", None, Some(&token)).await.status, StatusCode::OK);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        connection.batch_execute("UPDATE devices SET revoked_at = '2026';").unwrap();
+    }
+    staging_admin_denied(&app, &token).await;
+    assert!(staging_admin_session(&fixture.pool, &token).is_none());
+    let expired = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        diesel::sql_query("UPDATE sessions SET expires_at = '2000-01-01T00:00:00Z' WHERE token_hash = ?")
+            .bind::<Text, _>(auth_server::hash_token(&expired))
+            .execute(&mut *connection)
+            .unwrap();
+    }
+    staging_admin_denied(&app, &expired).await;
+    assert!(staging_admin_session(&fixture.pool, &expired).is_none());
+    let token = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
+    {
+        let mut connection = fixture.pool.get().unwrap();
+        connection.batch_execute("DELETE FROM clinic_members;").unwrap();
+    }
+    assert_eq!(
+        call(&app, Method::GET, "/api/audit", None, Some(&token)).await.status,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn staging_admin_security_boundaries() {
+    struct RestoreEnvironment(Option<std::ffi::OsString>);
+
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("PERSONA_ENV", value),
+                None => std::env::remove_var("PERSONA_ENV"),
+            }
+        }
+    }
+
+    let _restore = RestoreEnvironment(std::env::var_os("PERSONA_ENV"));
+    let set_environment = |value: Option<&str>| match value {
+        Some(value) => std::env::set_var("PERSONA_ENV", value),
+        None => std::env::remove_var("PERSONA_ENV"),
+    };
+    set_environment(Some("staging"));
+    assert!(auth_server::staging_admin_enabled());
+    staging_admin_password_access_and_rotation().await;
+    staging_admin_isolated_clinic_preserves_existing_accounts().await;
+    staging_admin_provisioning_conflicts_and_rollback().await;
+    staging_admin_ordinary_privileged_users_keep_mfa().await;
+    staging_admin_profile_device_membership_and_expiry_are_enforced().await;
+
+    let seeded = fixture();
+    let app = app(state(&seeded));
+    auth_server::ensure_staging_admin(&seeded.pool).await.unwrap();
+    {
+        let mut connection = seeded.pool.get().unwrap();
+        diesel::sql_query(
+            "INSERT INTO user_mfa(user_id, secret, enabled, created_at, updated_at) VALUES (?, 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP', 1, '2026', '2026')",
+        )
+        .bind::<Text, _>(auth_server::STAGING_ADMIN_USER_ID)
+        .execute(&mut *connection)
+        .unwrap();
+    }
+    for mode in [None, Some("development"), Some("production"), Some("unknown"), Some("Staging")] {
+        set_environment(mode);
+        assert!(!auth_server::staging_admin_enabled(), "{mode:?}");
+        let empty = fixture();
+        let empty_app = self::app(state(&empty));
+        let before = staging_admin_snapshot(&empty.pool);
+        auth_server::ensure_staging_admin(&empty.pool).await.unwrap();
+        assert_eq!(staging_admin_snapshot(&empty.pool), before, "{mode:?}");
+        let rejected = staging_admin_login(&empty_app, "admin").await;
+        assert_eq!(rejected.status, StatusCode::UNAUTHORIZED, "{mode:?}");
+        assert_eq!(rejected.body, json!({ "message": "Correo o contraseña incorrectos." }));
+        assert!(rejected.token.is_none());
+        for assurance in [0, 1] {
+            set_environment(Some("staging"));
+            let token = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
+            let status = call(&app, Method::GET, "/api/auth/mfa/status", None, Some(&token)).await;
+            assert_eq!(status.status, StatusCode::OK, "{}", status.body);
+            assert_eq!(status.body, json!({ "required": false, "enabled": true }));
+            {
+                let mut connection = seeded.pool.get().unwrap();
+                diesel::sql_query("UPDATE sessions SET mfa_verified = ? WHERE token_hash = ?")
+                    .bind::<diesel::sql_types::Integer, _>(assurance)
+                    .bind::<Text, _>(auth_server::hash_token(&token))
+                    .execute(&mut *connection)
+                    .unwrap();
+            }
+            set_environment(mode);
+            let before = staging_admin_snapshot(&seeded.pool);
+            auth_server::ensure_staging_admin(&seeded.pool).await.unwrap();
+            assert_eq!(staging_admin_snapshot(&seeded.pool), before);
+            let rejected = staging_admin_login(&app, "admin").await;
+            assert_eq!(rejected.status, StatusCode::UNAUTHORIZED, "{mode:?}/{assurance}");
+            assert_eq!(rejected.body, json!({ "message": "Correo o contraseña incorrectos." }));
+            assert!(rejected.token.is_none());
+            staging_admin_denied(&app, &token).await;
+            assert!(staging_admin_session(&seeded.pool, &token).is_none());
+            set_environment(Some("staging"));
+            let fresh = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
+            {
+                let mut connection = seeded.pool.get().unwrap();
+                diesel::sql_query("UPDATE sessions SET mfa_verified = ? WHERE token_hash = ?")
+                    .bind::<diesel::sql_types::Integer, _>(assurance)
+                    .bind::<Text, _>(auth_server::hash_token(&fresh))
+                    .execute(&mut *connection)
+                    .unwrap();
+            }
+            set_environment(mode);
+            assert_eq!(
+                call(&app, Method::GET, "/api/me", None, Some(&fresh)).await.status,
+                StatusCode::UNAUTHORIZED,
+                "{mode:?}/{assurance}"
+            );
+            assert!(staging_admin_session(&seeded.pool, &fresh).is_none());
+        }
+    }
 }

@@ -24,6 +24,8 @@ use crate::db::{self, DbPool, NewSession};
 use crate::service::{self, RegisterUser, Role};
 
 pub(crate) const SESSION_COOKIE: &str = "persona_session";
+pub(crate) const STAGING_ADMIN_USER_ID: &str = "019ad8f0-0000-7000-8000-000000000001";
+pub(crate) const STAGING_ADMIN_EMAIL: &str = "admin@admin.com";
 const SESSION_DAYS: i64 = 30;
 const MFA_TICKET_MINUTES: i64 = 5;
 const TOTP_PERIOD_SECS: i64 = 30;
@@ -39,6 +41,115 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
         .map(|hash| hash.to_string())
         .unwrap_or_default()
 });
+
+pub(crate) fn staging_admin_enabled() -> bool {
+    std::env::var("PERSONA_ENV").ok().as_deref() == Some("staging")
+}
+
+pub(crate) fn is_staging_admin(user: &db::User) -> bool {
+    user.id == STAGING_ADMIN_USER_ID && user.email == STAGING_ADMIN_EMAIL
+}
+
+fn staging_admin_conflict() -> AuthError {
+    AuthError::Conflict("Staging administrator seed conflicts with existing data.".to_owned())
+}
+
+fn staging_admin_exists(connection: &mut SqliteConnection) -> Result<bool, AuthError> {
+    let Some(user) = db::find_user_by_id(connection, STAGING_ADMIN_USER_ID)? else {
+        if db::find_user_by_email(connection, STAGING_ADMIN_EMAIL)?.is_some() {
+            return Err(staging_admin_conflict());
+        }
+        return Ok(false);
+    };
+    if !is_staging_admin(&user) {
+        return Err(staging_admin_conflict());
+    }
+    let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
+        .filter(|profile| profile.status == "active")
+        .ok_or_else(staging_admin_conflict)?;
+    let member = db::find_membership_by_profile(connection, &profile.id)?
+        .filter(|member| member.role == Role::Administrator.as_str())
+        .ok_or_else(staging_admin_conflict)?;
+    if db::find_clinic_by_id(connection, &member.clinic_id)?.is_none() {
+        return Err(staging_admin_conflict());
+    }
+    Ok(true)
+}
+
+pub(crate) async fn ensure_staging_admin(pool: &DbPool) -> Result<(), AuthError> {
+    if !staging_admin_enabled() {
+        return Ok(());
+    }
+    if with_conn(pool, |connection| {
+        db::immediate_transaction(connection, staging_admin_exists)
+    })
+    .await?
+    {
+        return Ok(());
+    }
+    let password_hash = hash_password_async("admin".to_owned()).await?;
+    with_conn(pool, move |connection| {
+        db::immediate_transaction(connection, |connection| {
+            if staging_admin_exists(connection)? {
+                return Ok(());
+            }
+            let at = now();
+            let profile_id = Uuid::now_v7().to_string();
+            let display_name = "Staging Administrator";
+            db::insert_user(
+                connection,
+                &db::NewUser {
+                    id: STAGING_ADMIN_USER_ID,
+                    email: STAGING_ADMIN_EMAIL,
+                    password_hash: &password_hash,
+                    display_name,
+                    created_at: &at,
+                    updated_at: &at,
+                },
+            )?;
+            db::insert_profile(
+                connection,
+                &db::NewProfile {
+                    id: &profile_id,
+                    auth_user_id: STAGING_ADMIN_USER_ID,
+                    display_name,
+                    status: "active",
+                    created_at: &at,
+                    updated_at: &at,
+                    created_by: None,
+                },
+            )?;
+            let clinic = service::create_clinic(
+                connection,
+                Some(&profile_id),
+                "Staging Demo Clinic",
+                &at,
+            )?;
+            db::insert_clinic_member(
+                connection,
+                &db::NewClinicMember {
+                    clinic_id: &clinic.id,
+                    profile_id: &profile_id,
+                    role: Role::Administrator.as_str(),
+                    created_at: &at,
+                    updated_at: &at,
+                    created_by: None,
+                },
+            )?;
+            service::record_audit(
+                connection,
+                Some(&profile_id),
+                "staging_admin_seed",
+                "profile",
+                &profile_id,
+                Some(json!({ "staging": true })),
+                &at,
+            )?;
+            Ok(())
+        })
+    })
+    .await
+}
 
 #[derive(Debug, Clone)]
 pub struct AppState {
@@ -419,7 +530,7 @@ pub async fn sign_in(
     let valid = tokio::task::spawn_blocking(move || verify_password(&password_hash, &password))
         .await
         .map_err(|_| AuthError::Internal)?;
-    if !valid {
+    if !valid || (user.id == STAGING_ADMIN_USER_ID && !staging_admin_enabled()) {
         audit_auth(
             &state.pool,
             actor_profile_id(&state.pool, &user.id).await,
@@ -449,7 +560,7 @@ pub async fn sign_in(
     })
     .await?;
 
-    if required_role(role) {
+    if required_role(role) && !(staging_admin_enabled() && is_staging_admin(&user)) {
         let (purpose, purpose_at) = if mfa_enabled {
             (TICKET_PURPOSE_CHALLENGE, now())
         } else {
@@ -745,7 +856,8 @@ pub async fn mfa_status(
     .await?;
     Ok(json_no_store(json!({
         "enabled": enabled,
-        "required": required_role(actor.role()),
+        "required": required_role(actor.role())
+            && !(staging_admin_enabled() && is_staging_admin(&actor.user)),
     })))
 }
 
@@ -1060,7 +1172,13 @@ pub async fn change_password(
     let new_hash_ref = new_hash.clone();
     let profile_id = actor.profile.id.clone();
     let actor_email = actor.user.email.clone();
-    let mfa_verified = if required_role(actor.role()) { 1 } else { 0 };
+    let mfa_verified = if required_role(actor.role())
+        && !(staging_admin_enabled() && is_staging_admin(&actor.user))
+    {
+        1
+    } else {
+        0
+    };
     with_conn(&state.pool, move |connection| {
         db::immediate_transaction(connection, |connection| {
             db::update_user_password(connection, &user_id, &new_hash_ref, &created_at)?;

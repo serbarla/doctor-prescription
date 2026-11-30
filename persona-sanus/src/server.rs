@@ -294,6 +294,14 @@ pub async fn router() -> Result<Router> {
         cookie_secure,
         assets: storage.map(std::sync::Arc::new),
     };
+    auth_server::ensure_staging_admin(&state.pool)
+        .await
+        .map_err(|error| anyhow::anyhow!("{error:?}"))?;
+    if auth_server::staging_admin_enabled() {
+        eprintln!(
+            "WARNING: Shared staging test administrator enabled; staging must contain synthetic data only."
+        );
+    }
     jobs::spawn(state.clone());
 
     let auth_router = Router::new()

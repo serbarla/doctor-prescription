@@ -95,6 +95,7 @@ Environment variables (all optional in development; the full table with scopes a
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | `sqlite://app.db` | SQLite database path |
+| `PERSONA_ENV` | unset (Compose: `development`) | Exact `staging` enables the shared synthetic administrator; all other values deny that reserved account |
 | `PERSONA_COOKIE_SECURE` | `false` | Set to `true` behind HTTPS so the session cookie gets `Secure` |
 | `IP` / `PORT` | `127.0.0.1` / `8080` | Bind address (Compose and the image set `IP=0.0.0.0`) |
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:8080` fallback | Absolute base for QR/verification links; must be overridden in production |
@@ -131,6 +132,8 @@ docker compose up --build
 Starts the fullstack app on port 8080 with SQLite persisted in the `persona-data` volume (`/data/app.db`). MinIO ports bind to `127.0.0.1` only. The image also carries a standalone bind contract (`IP=0.0.0.0`, `EXPOSE 8080`), so `docker run -p 8080:8080 <image>` reaches `/health` without Compose env.
 
 Production: copy the root `.env.example` to `.env`, set `PERSONA_ENV=production` with an HTTPS `PUBLIC_BASE_URL`, `PERSONA_COOKIE_SECURE=true`, and a browser-reachable `ASSETS_PUBLIC_ENDPOINT`, then terminate TLS in front of the app and route the public host through the proxy. The release server refuses to start when those values are missing, loopback, or insecure under `PERSONA_ENV=production`; the localhost defaults only apply to local development.
+
+Staging inspection: set `PERSONA_ENV=staging` in a separate, synthetic-data-only deployment. Startup provisions `admin@admin.com` / `admin` with full Administrator permissions in its own empty **Staging Demo Clinic**. This shared account alone uses password-only access; ordinary administrators and doctors still require MFA. Existing seed data and changed passwords survive restarts without resetting. An unrelated account using that email or a malformed reserved seed aborts startup with a conflict; resolve it operationally rather than overwriting the account. Unset, `development`, `production`, and unknown environment values deny the reserved account and its existing sessions. Never enable staging against production or patient data.
 
 ## Offline draft conflicts
 

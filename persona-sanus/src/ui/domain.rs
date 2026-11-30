@@ -311,6 +311,7 @@ pub fn QuotaMeter(used: i64, limit: i64) -> Element {
         div {
             class: "ui-quota",
             role: "progressbar",
+            aria_label: "Uso de la biblioteca: {used} de {limit}",
             aria_valuemin: "0",
             aria_valuemax: "{max}",
             aria_valuenow: "{used}",

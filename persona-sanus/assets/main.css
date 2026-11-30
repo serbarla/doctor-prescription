@@ -1913,6 +1913,7 @@ input[type="file"]:focus-visible {
 
 .ui-library-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-16);
@@ -1922,7 +1923,8 @@ input[type="file"]:focus-visible {
 
 .ui-library-info {
   flex: 1;
-  min-width: 0;
+  min-width: var(--spacing-80);
+  overflow-wrap: anywhere;
 }
 
 .ui-library-info p {

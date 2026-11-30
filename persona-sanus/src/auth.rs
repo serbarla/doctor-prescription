@@ -70,6 +70,30 @@ pub fn mfa_ticket(value: &Value) -> Option<String> {
     string_field(value, &["mfaTicket"])
 }
 
+pub fn is_mfa_setup_required(value: &Value) -> bool {
+    value
+        .get("mfaSetupRequired")
+        .and_then(|flag| flag.as_bool())
+        .unwrap_or(false)
+}
+
+pub fn mfa_setup_ticket(value: &Value) -> Option<String> {
+    string_field(value, &["mfaSetupTicket"])
+}
+
+pub fn recovery_codes(value: &Value) -> Vec<String> {
+    value
+        .get("recoveryCodes")
+        .and_then(|codes| codes.as_array())
+        .map(|codes| {
+            codes
+                .iter()
+                .filter_map(|code| code.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub async fn verify_mfa(ticket: &str, code: &str) -> Result<Value, String> {
     post_json(
         "/api/auth/mfa/verify",
@@ -78,16 +102,33 @@ pub async fn verify_mfa(ticket: &str, code: &str) -> Result<Value, String> {
     .await
 }
 
-pub async fn enroll_mfa() -> Result<Value, String> {
-    post_json("/api/auth/mfa/enroll", json!({})).await
+pub async fn enroll_mfa(ticket: &str) -> Result<Value, String> {
+    post_json("/api/auth/mfa/enroll", json!({ "ticket": ticket })).await
 }
 
-pub async fn confirm_mfa(code: &str) -> Result<Value, String> {
-    post_json("/api/auth/mfa/confirm", json!({ "code": code })).await
+pub async fn confirm_mfa(ticket: &str, code: &str) -> Result<Value, String> {
+    post_json(
+        "/api/auth/mfa/confirm",
+        json!({ "ticket": ticket, "code": code }),
+    )
+    .await
 }
 
-pub async fn disable_mfa(password: &str) -> Result<Value, String> {
-    post_json("/api/auth/mfa/disable", json!({ "password": password })).await
+pub async fn cancel_mfa(ticket: &str) -> Result<Value, String> {
+    post_json("/api/auth/mfa/cancel", json!({ "ticket": ticket })).await
+}
+
+pub async fn recover_mfa(email: &str, password: &str, code: &str) -> Result<Value, String> {
+    post_json(
+        "/api/auth/mfa/recover",
+        json!({ "email": email, "password": password, "recoveryCode": code }),
+    )
+    .await
+}
+
+pub async fn regenerate_recovery_codes() -> Result<Vec<String>, String> {
+    let value = post_json("/api/auth/mfa/recovery-codes", json!({})).await?;
+    Ok(recovery_codes(&value))
 }
 
 pub async fn mfa_status() -> Result<bool, String> {

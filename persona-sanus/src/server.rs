@@ -304,7 +304,13 @@ pub async fn router() -> Result<Router> {
         .route("/api/auth/mfa/verify", post(auth_server::mfa_verify))
         .route("/api/auth/mfa/enroll", post(auth_server::mfa_enroll))
         .route("/api/auth/mfa/confirm", post(auth_server::mfa_confirm))
-        .route("/api/auth/mfa/disable", post(auth_server::mfa_disable))
+        .route("/api/auth/mfa/recover", post(auth_server::mfa_recover))
+        .route(
+            "/api/auth/mfa/recovery-codes",
+            post(auth_server::mfa_recovery_codes_regenerate),
+        )
+        .route("/api/auth/mfa/setup-status", post(auth_server::mfa_setup_status))
+        .route("/api/auth/mfa/cancel", post(auth_server::mfa_cancel))
         .route("/api/auth/mfa/status", get(auth_server::mfa_status))
         .route(
             "/api/auth/change-password",

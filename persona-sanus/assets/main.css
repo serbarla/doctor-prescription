@@ -420,6 +420,7 @@ select {
 }
 
 .ui-button--secondary:hover {
+  background-color: var(--color-mint-glass);
   border-color: var(--color-deep-teal);
   color: var(--color-deep-teal);
 }

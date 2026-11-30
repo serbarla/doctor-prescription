@@ -7,7 +7,7 @@
 | Route | `/settings/profile` (`Route::SettingsProfile {}`, `main.rs:70-71`) — authenticated shell, every staff role. No session replaces `/login`; a checked session with no profile is a redirect state. No path or query parameter |
 | Layout | Inside `#[layout(Navbar)]` (`main.rs:51`, never closed). `PageShell id="settings-page"` → `div#settings-page.ui-page > .ui-container.ui-stack`; Paper canvas, 48px top / 80px bottom / 24px inline, 24px stack gap; `Datos del perfil` card, then `div.ui-columns` with `Verificación en dos pasos` and `Cambiar contraseña` cards |
 | Locale | `es-EC` on every string. `perfil`, `contraseña`, `verificación`, `cédula`, `licencia`, `clínica`. Dates are not rendered; no time, money, or image copy |
-| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: display name, specialty, license, cédula, phone/email plus TOTP enrolment and password change. Shipped: step-16 shell adoption with `SectionCard` + `FormGrid` + field primitives; profile fields, TOTP enrolment/confirm/disable, password change; no new auth method, no signature/stamp asset |
+| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: display name, specialty, license, cédula, phone/email plus TOTP status and password change. Shipped: step-16 shell adoption with `SectionCard` + `FormGrid` + field primitives; profile fields, mandatory-TOTP status, one-time recovery-code regeneration, password change (spec 46-AT). Enrollment/confirmation moved to forced `AuthPage`; the page has no disable action and no signature/stamp asset |
 
 ## 1. Purpose
 
@@ -15,7 +15,7 @@ The signed-in staff member's own account and clinical identity. Four jobs, in or
 
 1. **Show the account.** Display the editable display name and the read-only clinic/role context from `Me`.
 2. **Complete the doctor identity.** For a Doctor, collect specialty, professional license number, cédula, phone, and contact email. These are the values templates print and prescriptions carry.
-3. **Protect the account.** Enrol or disable one TOTP factor; the server gates Doctor and Administrator sign-in when it is enabled.
+3. **Protect the account.** Show the mandatory TOTP status for a Doctor or Administrator and regenerate single-use recovery codes from a fully MFA-verified session (spec 46-AT). Enrollment is forced at sign-in for an unenrolled privileged account, and no role can disable the factor from this page.
 4. **Rotate the password.** Change the current password with a new one; the server ends every other session and issues the current client a fresh one.
 
 It never renders:
@@ -26,7 +26,7 @@ It never renders:
 - A rich-text editor, formatting toolbar, `contenteditable`, HTML field, or markdown renderer (D-21). Every value is a plain input.
 - A role selector, clinic picker, staff table, device list, audit row, patient list, prescription list, or template list exception. Those live on their own settings surfaces.
 - A password reset, forgot-password link, email-verification resend, recovery code, session list, or “remember this device” control.
-- A second filled Primary. `Guardar` is the only Primary; MFA and password actions are Secondary, disable is Danger.
+- A second filled Primary. `Guardar` is the only Primary; recovery-code regeneration and password change are Secondary. There is no Danger disable action.
 - An MFA secret in a URL, `title`, analytics event, log line, or pre-filled after reload. The secret/URI are shown once in the page body and never persisted by the client.
 
 ## 2. Structure
@@ -39,7 +39,7 @@ One centered page column, Paper. Page header, profile card, two MFA/password car
 | 1 | Page canvas | `PageShell id="settings-page"` → `div#settings-page.ui-page > .ui-container.ui-stack` | Paper `#ffffff` | 48px top, 80px bottom, 24px inline; 1200px container; 24px stack gap |
 | 2 | Page header | `header.ui-page-head` · `h1.ui-page-title` · `p.ui-page-subtitle` | Paper | `Mi perfil`; `Clínica: {name} · Rol: {role}` or `Sin clínica asignada. Un administrador debe asignarte un rol.`; no actions |
 | 3 | Profile card | `SectionCard` `Datos del perfil` · `Card` + `FormGrid` | Paper, hairline | `Nombre visible` always; doctor fields `Especialidad`, `Número de licencia`, `Cédula`, `Teléfono`, `Correo`; Primary `Guardar`; page-level `ErrorText`/`HintText` |
-| 4 | MFA card | `SectionCard` `Verificación en dos pasos` | Paper, hairline | Status line; when off: Secondary `Activar verificación`; when enrolling: secret/URI text, `Código de 6 dígitos`, Secondary `Confirmar activación`; when on: password field and Danger `Desactivar verificación`; hint/error line |
+| 4 | MFA card | `SectionCard` `Verificación en dos pasos` | Paper, hairline | Mandatory-status sentence; when enabled: warning about one-time recovery codes, Secondary `Regenerar códigos de recuperación`, and the new codes as plain text once after success; when not enabled: a sentence directing the user to sign out and complete forced enrollment; hint/error line |
 | 5 | Password card | `SectionCard` `Cambiar contraseña` | Paper, hairline | `Contraseña actual`, `Nueva contraseña`, Secondary `Cambiar contraseña`; hint/error line |
 | 6 | Columns wrapper | `div.ui-columns` | Paper | Holds regions 4 and 5; two columns above 760px, one below |
 | 7 | Gates | `LoadingState` | Paper | `Cargando...` before the session check; `Redirigiendo...` when checked without a profile |
@@ -65,18 +65,18 @@ The effect runs once (`initialized` guard) after `checked`; a missing session re
 
 Specialty, license number, and cédula are professional identity, not patient PHI. They still never enter the URL, page title, analytics, or a log line. The page shows no clinic id, profile id, or auth user id.
 
-### 2.3 TOTP enrolment and disable
+### 2.3 Mandatory TOTP status and recovery codes
 
 The MFA card is a state machine, not a free-form form:
 
-1. **Off.** `Sin activar. Actívala para proteger tu cuenta.` + Secondary `Activar verificación`.
-2. **Enrolling.** `auth::enroll_mfa()` returns `secret` and `uri`; both render as selectable text in a `.ui-break` block, never as a QR image. The hint explains scanning the URI or copying the secret. One `Código de 6 dígitos` field and Secondary `Confirmar activación` follow. The page clears `mfa_secret`/`mfa_uri` and hides the code field after a successful confirm.
-3. **On.** `Activada. Se pedirá el código al iniciar sesión.` + `Contraseña para desactivar` + Danger `Desactivar verificación`.
-4. **Done.** `Verificación activada.` / `Verificación desactivada.` hint with the same state as above.
+1. **Enabled.** `Activada. Es obligatoria para tu rol y se pedirá el código en cada inicio de sesión.` plus the one-time recovery-code warning and Secondary `Regenerar códigos de recuperación`.
+2. **Not enabled.** `Obligatoria para tu rol. Cierra sesión y vuelve a entrar para configurarla antes de usar la aplicación.` No enrollment or disable control renders.
+3. **Regenerating.** The action disables while one request runs; success replaces the codes and renders the new plaintext set once; failure keeps the old set valid.
+4. **Done.** `Nuevos códigos de recuperación generados.` hint with the enabled state above.
 
-`confirm_mfa(code)` accepts the current 6-digit TOTP; empty input shows a local hint and sends nothing. `disable_mfa(password)` requires the current password; an empty value sends nothing. A failed confirm keeps the secret/URI and code field so the operator can retry. A failed disable keeps the password field; do not reveal whether the password or the code failed. The secret and URI are bearer secrets: no copy of them in localStorage, sessionStorage, cookies, analytics, or logs; a page reload before confirm re-enrols and discards the old pending secret.
+Recovery codes are bearer secrets: show them once in the page body, never in a URL, `title`, analytics event, log line, `localStorage`, `sessionStorage`, cookie, or prefilled value. A failed regeneration keeps the previous codes valid and shows the returned error. The page never claims it can disable, replace, or overwrite an enabled factor; a lost factor and lost codes use the documented operator-only offline recovery command, not this screen.
 
-The page does not claim MFA is enforced for every role. It is enforced at sign-in for Doctor and Administrator when enabled; Nursing and Secretary do not get the card and cannot enrol from here.
+MFA is mandatory for Doctor and Administrator (spec 46-AT), so the card never presents it as optional or disableable. Nursing and Secretary do not get the card and cannot enroll from here; their password-only sign-in policy is unchanged.
 
 ### 2.4 Password change
 
@@ -97,15 +97,12 @@ Two masked fields: `Contraseña actual`, `Nueva contraseña`; Secondary `Cambiar
 | Save busy | Primary `Guardando...`, disabled, `aria-busy`; fields keep values; one PUT |
 | Save success | `Perfil guardado.`; `actor` updated; values remain |
 | Save failure | `ErrorText` with server message; typed values retain; no optimistic context update |
-| MFA off | Off copy + `Activar verificación` |
-| MFA enrolling | Secret and URI selectable text; code field; `Confirmar activación`; `Activar verificación` gone |
-| MFA confirm busy | Confirm disabled; one request; no double factor |
-| MFA confirm success | `Verificación activada.`; secret/URI cleared; toggle on; code field gone |
-| MFA confirm failure | Returned message in `ErrorText`; secret/URI/code stay; retry allowed |
-| MFA on | On copy; password field for disable; Danger `Desactivar verificación` |
-| MFA disable busy | Disable disabled; one request |
-| MFA disable success | `Verificación desactivada.`; toggle off; password field cleared |
-| MFA disable failure | Returned message; password field stays; toggle still on |
+| MFA not enabled | Mandatory-status copy directing the user to sign out and complete forced enrollment; no enrollment/disable control |
+| MFA enabled | Active/mandatory copy; Secondary `Regenerar códigos de recuperación`; no Danger action |
+| Recovery codes displayed | New codes once in a `.ui-break` block with a sensitive/irrecoverable warning; cleared on unmount/reload |
+| Recovery regeneration busy | Button disabled; one request |
+| Recovery regeneration success | `Nuevos códigos de recuperación generados.`; new codes; old codes invalid |
+| Recovery regeneration failure | Returned message; old codes remain valid |
 | Password idle/typed | `Cambiar contraseña` enabled when both fields non-empty |
 | Password busy | Action disabled; one request |
 | Password success | `Contraseña cambiada. Sesión renovada.`; both fields cleared; other sessions ended server-side |
@@ -142,18 +139,12 @@ All strings verbatim, `es-EC`; punctuation belongs to the copy. Navbar copy is o
 | Element | Copy |
 |---|---|
 | Card heading (`h2`) | `Verificación en dos pasos` |
-| Off copy | `Sin activar. Actívala para proteger tu cuenta.` |
-| Activate action, Secondary | `Activar verificación` |
-| Enrolling hint | `Escanea el URI o copia el secreto en tu app de autenticación.` |
-| Secret line | `Secreto: {secret}` |
-| URI line | `URI: {uri}` |
-| Code label | `Código de 6 dígitos` |
-| Confirm action, Secondary | `Confirmar activación` |
-| On copy | `Activada. Se pedirá el código al iniciar sesión.` |
-| Disable action, Danger | `Desactivar verificación` |
-| Disable password label | `Contraseña para desactivar` |
-| Activated success | `Verificación activada.` |
-| Disabled success | `Verificación desactivada.` |
+| Not-enabled copy | `Obligatoria para tu rol. Cierra sesión y vuelve a entrar para configurarla antes de usar la aplicación.` |
+| Enabled copy | `Activada. Es obligatoria para tu rol y se pedirá el código en cada inicio de sesión.` |
+| Recovery action, Secondary | `Regenerar códigos de recuperación` |
+| Recovery warning | `Los códigos de recuperación permiten volver a entrar si pierdes el autenticador. Regenerarlos invalida todos los códigos anteriores.` |
+| Recovery busy | `Generando...` |
+| Recovery success | `Nuevos códigos de recuperación generados.` |
 | Failure | returned server message, unchanged |
 
 ### 3.3 Password card
@@ -190,10 +181,8 @@ All strings verbatim, `es-EC`; punctuation belongs to the copy. Navbar copy is o
 | Phone | `Me.doctor.phone`; local `phone` | editable plain text, Doctor only |
 | Email | `Me.doctor.email`; local `email` | editable plain text, Doctor only; account contact, not patient contact |
 | Save | `api::update_profile(display_name, specialty, license_no, national_id, phone, email)` | one request, all six strings; updated `Me` on success |
-| MFA state | `auth::mfa_status()` | enabled/disabled; off by default |
-| Enrolment | `auth::enroll_mfa()` → `secret`, `uri` | selectable text; no QR image; no persistence |
-| Confirm | `auth::confirm_mfa(code)` | enables TOTP; clears pending secret/URI on success |
-| Disable | `auth::disable_mfa(password)` | requires the current password; turns TOTP off |
+| MFA state | `auth::mfa_status()` | `enabled` and `required`; the card never claims enabled before the read resolves |
+| Recovery code status | `auth::regenerate_recovery_codes()` | replaces old hashes and returns plaintext once; no persistence |
 | Password | `auth::change_password(current, new)` | server minimum 8; deletes other sessions; returns a fresh session |
 
 The page never fetches patients, prescriptions, templates, assets, users, devices, audit rows, billing, or a session list. It reads only the shell `Me` context and the two auth helpers.
@@ -204,15 +193,15 @@ The page never fetches patients, prescriptions, templates, assets, users, device
 - Role authority is `clinic_members.role` only (D-03). This page never edits a role, a clinic membership, or another profile. It edits the signed-in actor's own profile fields and credentials.
 - Doctor-only fields are not silently writable by a non-Doctor. `Especialidad`, `Número de licencia`, `Cédula`, `Teléfono`, and `Correo` are omitted for Administrator/Nursing/Secretary; the server must reject or ignore attempts to set them from those roles. Do not render disabled doctor fields as decoration.
 - The TOTP secret and URI are bearer secrets. Show them once, in the page body, as text; never a QR code, image URL, `alt`, analytics event, log line, `localStorage`, `sessionStorage`, cookie, or prefilled value. Clear them after confirm and on unmount where the runtime allows.
-- MFA disable requires the current password; never a code-only or one-click disable. A failed password keeps the factor on.
+- The page never disables, replaces, or overwrites an active factor. Lost factor and lost codes follow the operator-only offline procedure documented in `context/architecture.md` §5 and the README.
 - Password change requires the current password and a new value of at least eight characters (server). It ends every other session; the current client receives a new session. The page does not promise “same session” or “all sessions unchanged.”
 - No password reset, forgot-password, email verification, recovery code, backup-code, or “remember me” control exists on this page. Support flows are out of scope and must not be invented.
 - No signature or stamp asset, field, upload, preview, or “digital signature” copy (D-06). No patient photo.
 - No billing/price/trial/plan/`sync_locked` copy or state (D-04). No image quota here; that is `/settings/clinic`.
 - No rich text, `contenteditable`, HTML payload, or markdown renderer (D-21). All values are plain inputs.
 - No PHI in the URL, title, analytics, or logs. The route is exactly `/settings/profile`; no email, phone, cédula, or license is in the path/query.
-- One Primary per viewport: `Guardar`. `Activar verificación`, `Confirmar activación`, and `Cambiar contraseña` are Secondary; `Desactivar verificación` is Danger. No second filled teal action.
-- No new endpoint, route, table, column, role, permission, or auth method. The page uses `update_profile`, `mfa_status`, `enroll_mfa`, `confirm_mfa`, `disable_mfa`, `change_password`.
+- One Primary per viewport: `Guardar`. `Regenerar códigos de recuperación` and `Cambiar contraseña` are Secondary. There is no Danger MFA action. No second filled teal action.
+- No new route or role. The page uses `update_profile`, `mfa_status`, `regenerate_recovery_codes`, and `change_password`. Enrollment/confirmation happen only in the forced `AuthPage` flow (spec 46-AT); there is no password-only disable endpoint.
 
 ### 4.3 Surface notes
 
@@ -221,7 +210,7 @@ The page never fetches patients, prescriptions, templates, assets, users, device
 - **Clinic absent or role absent:** the subtitle states it; the profile card still edits the display name, and password change still works. MFA visibility follows `is_doctor() || is_administrator()`, so a role-less profile does not get the card.
 - **Long secret/URI:** wrap with `overflow-wrap:anywhere` and `word-break:break-word` inside `.ui-break`; no horizontal page scroll.
 - **Zero MFA status:** until `mfa_status` returns, do not claim “Activada”; show the off copy or a neutral hint. A status failure is not disguised as off: the target leaves the toggle in its disabled rendering, adds the neutral hint `No se pudo comprobar el estado.`, and never claims enabled. If that hint is not shipped, use the off copy without the “Activada” claim.
-- **After enable:** the next sign-in on this account requires a TOTP code; the current session stays valid. The page never auto-signs-out after enrolment.
+- **After enable:** every fresh sign-in on this account requires a TOTP code; the current fully verified session stays valid. Regenerating codes does not end the session but invalidates every old recovery code.
 - **After disable:** the next sign-in stops requiring a code; existing sessions are not retroactively revoked by this toggle unless the auth server does so. State only what the endpoint does.
 
 ## 5. Style
@@ -281,7 +270,7 @@ Line icons only, 1.5px stroke, 20px, Ink or Plum: `Alert` in errors; `Check` may
 
 - Landmarks: navbar banner (`Header.md` §6); one content region. The profile card and the two settings cards are labelled `section`s with `h2`s: `Datos del perfil`, `Verificación en dos pasos`, `Cambiar contraseña`. `ui-columns` is presentational; it changes visual columns, not heading order or DOM order.
 - Headings: one `h1`, `Mi perfil`; three `h2` in DOM order. No `h3` needed. Visual reordering must not change DOM order.
-- Tab order: Nombre visible → Especialidad → Número de licencia → Cédula (input `type="text"` unless a tested numeric input; no forced numeric masking) → Teléfono (`tel`) → Correo (`email`) → Guardar → Activar verificación / Código de 6 dígitos → Confirmar activación → Contraseña para desactivar → Desactivar verificación → Contraseña actual → Nueva contraseña → Cambiar contraseña. Disabled/hidden branches are skipped; no hidden field remains focusable.
+- Tab order: Nombre visible → Especialidad → Número de licencia → Cédula (input `type="text"` unless a tested numeric input; no forced numeric masking) → Teléfono (`tel`) → Correo (`email`) → Guardar → Regenerar códigos de recuperación → Contraseña actual → Nueva contraseña → Cambiar contraseña. Disabled/hidden branches are skipped; no hidden field remains focusable.
 - Focus: `outline: 1px solid var(--color-deep-teal); outline-offset: 2px; box-shadow: 0 0 0 3px rgba(185,255,232,0.55);` on every input and button. Visible on Paper and Cream; never removed.
 - Labels: every input is wrapped in its visible label; passwords are `type="password"` with `autocomplete="current-password"` / `"new-password"`. The MFA code uses `autocomplete="one-time-code"` and `inputmode="numeric"`; it is not a password field, so the code stays readable. Secret/URI are selectable text; if a copy affordance is ever added, it must be a real button with an accessible name, not a clickable div.
 - Errors: `ErrorText` is `role="alert"` and tied to the card/action that failed with `aria-describedby` where possible. Success messages are `role="status"`/polite. A failed save does not clear fields; a failed password change retains both; a failed MFA confirm retains the secret.
@@ -298,7 +287,7 @@ Line icons only, 1.5px stroke, 20px, Ink or Plum: `Alert` in errors; `Check` may
 - Shipped component: `fn SettingsProfile()` at `persona-sanus/src/main.rs:2926` (`#[component]` at `:2925`, closing before `Audit` at `:3273`). Reads `actor`/`checked`; signals `initialized`, `display_name`, `specialty`, `license_no`, `national_id`, `phone`, `email`, `message` (+`message_error`), `saving`, `mfa_enabled`, `mfa_secret`, `mfa_uri`, `mfa_code`, `mfa_message` (+`mfa_message_error`), `mfa_password`, `mfa_busy`, `current_password`, `new_password`, `password_message` (+`password_message_error`), `password_busy`.
 - Load effect (`main.rs:2940-2980`): once (`initialized` guard) after `checked`; no session → `navigator.replace(Route::AuthPage {})`; seeds `display_name` from `Me.profile.display_name` and, for `Me.doctor`, specialty/license/national id/phone/email; calls `auth::mfa_status()` once and stores the boolean (failure swallowed, toggle stays off). Gates render `PageShell id="settings-page"` + `LoadingState` (`Cargando...`) / `LoadingState` `Redirigiendo...` (checked without profile).
 - Render (`main.rs:2982-3272`): `PageShell` + `PageHeader` (`Mi perfil`, `Clínica: {name} · Rol: {role}` or `Sin clínica asignada. Un administrador debe asignarte un rol.` at `:3000-3001`); `SectionCard` `Datos del perfil` (`FormGrid columns=Two`, `TextField`s `Nombre visible`, and for Doctor only `Especialidad`/`Número de licencia`/`Cédula`/`Teléfono`/`Correo` (`input_type="email"`), second blank `FormGrid` row for non-Doctor); per-card `ErrorText`/`HintText` split on `message_error`; `ActionRow` Primary `Guardar`/`Guardando...` (`:3086`) via `api::update_profile` with all six strings, success `Perfil guardado.` + `actor` replaced, failure keeps values.
-- MFA card (`Verificación en dos pasos`, only `is_doctor() || is_administrator()`): off copy + Secondary `Activar verificación` → `auth::enroll_mfa()` → `Secreto: {secret}` / `URI: {uri}` in `p.ui-break` (selectable text, never QR) + hint `Escanea el URI o copia el secreto en tu app de autenticación.` + `Código de 6 dígitos` `TextField` (`autocomplete="one-time-code"`, `inputmode="numeric"` at `:3107-3108`, `ui/form.rs:54,74` carries `inputmode`) + Secondary `Confirmar activación`/`Confirmando...` (`mfa_busy`): confirm disabled when `mfa_code().trim().is_empty()` (empty guard shipped), success clears secret/URI/code and sets `Verificación activada.`, failure keeps pending values. On: `Contraseña para desactivar` + Danger `Desactivar verificación`/`Desactivando...`, disabled when password empty (empty guard shipped), success `Verificación desactivada.`, failure keeps password. Per-card message split `ErrorText`/`HintText` on `mfa_message_error`.
+- MFA card (`Verificación en dos pasos`, only `is_doctor() || is_administrator()`): mandatory-status copy from `auth::mfa_status()` (`enabled`, `required`). When enabled: warning and Secondary `Regenerar códigos de recuperación` → `auth::regenerate_recovery_codes()`; success renders the new plaintext codes in `pre.ui-break` with a once-only warning; failure keeps the old codes valid. When not enabled: a sentence directs the user to sign out and complete forced enrollment. No enrollment, confirmation, password, or disable control renders here (spec 46-AT).
 - Password card (`Cambiar contraseña`): `HintText` `Al cambiarla se invalidan las demás sesiones.`, `FormGrid columns=Two` with `Contraseña actual`/`Nueva contraseña` (password type/autocomplete), Secondary `Cambiar contraseña` disabled when either field empty or `password_busy` (empty guard shipped), `auth::change_password` success clears both fields and sets `Contraseña cambiada. Sesión renovada.`, failure keeps both. Messages split `ErrorText`/`HintText` on `password_message_error`; `ui-columns` holds the MFA and password `SectionCard`s.
 - Verification commands, from the repo root; none is recorded here as executed:
 
@@ -309,7 +298,7 @@ caveman-blocks run persona-smoke --dir persona-sanus --port 8091
 python3 .blocks/markdown-table-check.py --path context/screens/done/SettingsProfile.md --strict
 ```
 
-The smoke script covers sign-in/MFA at a high level, not the profile card. A browser pass needs: Doctor profile save and reload; Administrator view (no doctor fields, MFA card, password card); Nursing view (no MFA card); MFA enrol with a real TOTP app, reload before confirm, confirm, sign out and sign in with code; disable with wrong and right password; password change with wrong current, short new, and valid new, then prove another session was ended; 320px and 200% zoom.
+The smoke script covers sign-in/MFA at a high level, not the profile card. A browser pass needs: Doctor profile save and reload; Administrator view (no doctor fields, MFA card, password card); Nursing view (no MFA card); forced enrollment with a real TOTP app, recovery-code display, sign out and sign in with code; regenerate recovery codes and prove an old code fails recovery; password change with wrong current, short new, and valid new, then prove another session was ended; 320px and 200% zoom.
 
 - Do not add: a signature/stamp field, upload, preview, placeholder, or “digital signature” copy (D-06).
 - Do not add: a patient field, patient picker, or patient PHI; this is a staff account screen.

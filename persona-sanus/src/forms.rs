@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::api;
+#[cfg(feature = "desktop")]
+use crate::desktop_local;
 use crate::ui::{
     ActionRow, Button, ButtonVariant, Card, CheckboxField, ErrorText, FormColumns, FormGrid,
     HintText, SectionCard, SelectField, TextAreaField, TextField,
@@ -2129,14 +2131,21 @@ fn render_layout_block(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_document(
     mut saving: Signal<bool>,
     mut message: Signal<String>,
     mut saved_version: Signal<Option<String>>,
     template_id: String,
+    owner_type: String,
+    owner_id: String,
+    actor_id: String,
+    base_updated_at: Option<String>,
+    base_status: Option<String>,
     margin: u32,
     document: TemplateDocument,
     on_saved: EventHandler<(String, String, u32)>,
+    on_local_saved: EventHandler<()>,
 ) {
     if saving() {
         return;
@@ -2156,32 +2165,67 @@ fn save_document(
     let existing = saved_version();
     saving.set(true);
     message.set(String::new());
-    spawn(async move {
-        let result = match existing {
-            Some(version_id) => {
-                api::update_template_version(&template_id, &version_id, &doc_json, &theme).await
+    #[cfg(feature = "desktop")]
+    {
+        let _ = &on_saved;
+        let base_version_id = existing.clone();
+        spawn(async move {
+            let result = desktop_local::open_local_db().and_then(|mut conn| {
+                desktop_local::save_template_draft(
+                    &mut conn,
+                    &template_id,
+                    &owner_type,
+                    &owner_id,
+                    &doc_json,
+                    &theme,
+                    base_version_id.as_deref(),
+                    base_updated_at.as_deref(),
+                    base_status.as_deref(),
+                    &actor_id,
+                )
+            });
+            saving.set(false);
+            match result {
+                Ok(_) => {
+                    message.set("Borrador guardado localmente.".to_owned());
+                    on_local_saved.call(());
+                }
+                Err(error) => message.set(error),
             }
-            None => api::create_template_version(&template_id, &doc_json, &theme).await,
-        };
-        saving.set(false);
-        match result {
-            Ok(version) => {
-                saved_version.set(Some(version.id.clone()));
-                message.set("Borrador guardado.".to_owned());
-                on_saved.call((version.id, doc_json, margin));
+        });
+        return;
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (&owner_type, &owner_id, &actor_id, &base_updated_at, &base_status);
+        let _ = &on_local_saved;
+        spawn(async move {
+            let result = match existing {
+                Some(version_id) => {
+                    api::update_template_version(&template_id, &version_id, &doc_json, &theme).await
+                }
+                None => api::create_template_version(&template_id, &doc_json, &theme).await,
+            };
+            saving.set(false);
+            match result {
+                Ok(version) => {
+                    saved_version.set(Some(version.id.clone()));
+                    message.set("Borrador guardado.".to_owned());
+                    on_saved.call((version.id, doc_json, margin));
+                }
+                Err(error) => message.set(
+                    if error.starts_with("No se pudo contactar")
+                        || error.starts_with("No se pudo leer la respuesta")
+                        || error.starts_with("La solicitud falló")
+                    {
+                        "No se pudo guardar el borrador.".to_owned()
+                    } else {
+                        error
+                    },
+                ),
             }
-            Err(error) => message.set(
-                if error.starts_with("No se pudo contactar")
-                    || error.starts_with("No se pudo leer la respuesta")
-                    || error.starts_with("La solicitud falló")
-                {
-                    "No se pudo guardar el borrador.".to_owned()
-                } else {
-                    error
-                },
-            ),
-        }
-    });
+        });
+    }
 }
 
 fn section_label(section: &Section) -> &'static str {
@@ -2259,7 +2303,13 @@ pub fn TemplateDocumentForm(
     version_id: Option<String>,
     initial_doc: String,
     initial_margin_mm: u32,
+    owner_type: String,
+    owner_id: String,
+    actor_id: String,
+    base_updated_at: Option<String>,
+    base_status: Option<String>,
     on_saved: EventHandler<(String, String, u32)>,
+    on_local_saved: EventHandler<()>,
 ) -> Element {
     let mut document =
         use_signal(|| parse_document(&initial_doc).unwrap_or_else(|_| TemplateDocument::default()));
@@ -3130,15 +3180,26 @@ pub fn TemplateDocumentForm(
                 loading: saving(),
                 onclick: {
                     let template_id = template_id.clone();
+                    let owner_type = owner_type.clone();
+                    let owner_id = owner_id.clone();
+                    let actor_id = actor_id.clone();
+                    let base_updated_at = base_updated_at.clone();
+                    let base_status = base_status.clone();
                     move |_| {
                         save_document(
                             saving,
                             message,
                             saved_version,
                             template_id.clone(),
+                            owner_type.clone(),
+                            owner_id.clone(),
+                            actor_id.clone(),
+                            base_updated_at.clone(),
+                            base_status.clone(),
                             margin(),
                             document(),
                             on_saved,
+                            on_local_saved,
                         );
                     }
                 },

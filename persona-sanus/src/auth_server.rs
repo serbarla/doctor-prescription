@@ -12,6 +12,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +27,11 @@ pub(crate) const SESSION_COOKIE: &str = "persona_session";
 const SESSION_DAYS: i64 = 30;
 const MFA_TICKET_MINUTES: i64 = 5;
 const TOTP_PERIOD_SECS: i64 = 30;
+const RECOVERY_CODE_COUNT: usize = 10;
+const TICKET_PURPOSE_CHALLENGE: &str = "challenge";
+const TICKET_PURPOSE_ENROLL: &str = "enroll";
+const INVALID_TICKET: &str = "El código de verificación no es válido o ha expirado.";
+const INVALID_RECOVERY: &str = "El correo, la contraseña o el código de recuperación no son válidos.";
 
 static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
     Argon2::default()
@@ -61,13 +67,22 @@ pub struct MfaVerifyRequest {
 }
 
 #[derive(Debug, Deserialize)]
-pub struct MfaCodeRequest {
+pub struct MfaTicketRequest {
+    ticket: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MfaTicketCodeRequest {
+    ticket: String,
     code: String,
 }
 
 #[derive(Debug, Deserialize)]
-pub struct MfaDisableRequest {
+pub struct MfaRecoverRequest {
+    email: String,
     password: String,
+    #[serde(alias = "recoveryCode")]
+    recovery_code: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +97,7 @@ pub struct ChangePasswordRequest {
 pub enum AuthError {
     BadRequest(String),
     Conflict(String),
+    DraftConflict(Box<crate::service::PrescriptionDetail>),
     Unauthorized(String),
     Forbidden(String),
     NotFound(String),
@@ -102,6 +118,14 @@ impl IntoResponse for AuthError {
         let (status, body) = match self {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, json!({ "message": message })),
             Self::Conflict(message) => (StatusCode::CONFLICT, json!({ "message": message })),
+            Self::DraftConflict(current) => (
+                StatusCode::CONFLICT,
+                json!({
+                    "code": "draft_conflict",
+                    "message": "La receta cambió en otro dispositivo. Revisa ambas versiones antes de continuar.",
+                    "current": crate::api_server::prescription_detail_json(&current),
+                }),
+            ),
             Self::Unauthorized(message) => {
                 (StatusCode::UNAUTHORIZED, json!({ "message": message }))
             }
@@ -289,38 +313,76 @@ pub async fn sign_up(
 
     let password_hash = hash_password_async(request.password).await?;
     let user_id = Uuid::now_v7().to_string();
-    let session_id = Uuid::now_v7().to_string();
-    let token = new_token();
-    let token_hash = hash_token(&token);
     let created_at = now();
-    let expires_at = session_expiry();
 
     let created_user = service::register_user(
         &state.pool,
         RegisterUser {
             user_id,
             profile_id: Uuid::now_v7().to_string(),
-            session_id,
             email: email.clone(),
             display_name: name,
             password_hash,
-            token_hash,
-            created_at,
-            expires_at,
+            created_at: created_at.clone(),
         },
     )
     .await?;
 
+    let user_id = created_user.id.clone();
+    let user_id_lookup = user_id.clone();
+    let role = with_conn(&state.pool, move |connection| {
+        let member = match db::find_profile_by_auth_user_id(connection, &user_id_lookup)? {
+            Some(profile) => db::find_membership_by_profile(connection, &profile.id)?,
+            None => None,
+        };
+        Ok::<_, AuthError>(member.and_then(|member| Role::parse(&member.role)))
+    })
+    .await?;
+
+    if required_role(role) {
+        let purpose_token = with_conn(&state.pool, {
+            let user_id = user_id.clone();
+            let at = created_at.clone();
+            move |connection| {
+                db::immediate_transaction(connection, |connection| {
+                    let token = issue_ticket(connection, &user_id, TICKET_PURPOSE_ENROLL, &at)?;
+                    Ok::<_, AuthError>(token)
+                })
+            }
+        })
+        .await?;
+        audit_auth(
+            &state.pool,
+            actor_profile_id(&state.pool, &user_id).await,
+            "sign_up",
+            &user_id,
+            json!({ "email": email }),
+        )
+        .await;
+        return Ok(json_no_store(json!({
+            "mfaSetupRequired": true,
+            "mfaSetupTicket": purpose_token,
+            "user": user_json(&created_user),
+        })));
+    }
+
+    let token = with_conn(&state.pool, {
+        let user_id = user_id.clone();
+        let at = created_at.clone();
+        move |connection| insert_session_token(connection, &user_id, None, false, &at)
+    })
+    .await?;
+
     audit_auth(
         &state.pool,
-        actor_profile_id(&state.pool, &created_user.id).await,
+        actor_profile_id(&state.pool, &user_id).await,
         "sign_up",
-        &created_user.id,
+        &user_id,
         json!({ "email": email }),
     )
     .await;
 
-    Ok(session_response(&token, &created_user, &state))
+    Ok(session_response(&token, &created_user, &state, &[]))
 }
 
 pub async fn sign_in(
@@ -372,66 +434,70 @@ pub async fn sign_in(
     }
 
     let user_id = user.id.clone();
-    let (role_needs_mfa, mfa_enabled) = with_conn(&state.pool, move |connection| {
-        let role = db::find_profile_by_auth_user_id(connection, &user_id)?.and_then(|profile| {
-            db::find_membership_by_profile(connection, &profile.id)
-                .ok()
-                .flatten()
-                .and_then(|member| Role::parse(&member.role))
-        });
-        let enabled = db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1);
-        Ok::<_, AuthError>((role, enabled))
-    })
-    .await?;
-    let needs_mfa =
-        matches!(role_needs_mfa, Some(Role::Administrator | Role::Doctor)) && mfa_enabled;
-
-    let session_id = Uuid::now_v7().to_string();
-    let token = new_token();
-    let token_hash = hash_token(&token);
-    let created_at = now();
-    let expires_at = if needs_mfa {
-        (Utc::now() + ChronoDuration::minutes(MFA_TICKET_MINUTES))
-            .to_rfc3339_opts(SecondsFormat::Secs, true)
-    } else {
-        session_expiry()
-    };
-    let user_id = user.id.clone();
-    let pending: i32 = i32::from(needs_mfa);
-
-    with_conn(&state.pool, move |connection| {
-        db::insert_session(
-            connection,
-            &NewSession {
-                id: &session_id,
-                token_hash: &token_hash,
-                user_id: &user_id,
-                expires_at: &expires_at,
-                created_at: &created_at,
-                device_id: None,
-                mfa_pending: pending,
-            },
-        )?;
-        Ok(())
+    let (role, mfa_enabled) = with_conn(&state.pool, {
+        let user_id = user_id.clone();
+        move |connection| {
+            let member = match db::find_profile_by_auth_user_id(connection, &user_id)? {
+                Some(profile) => db::find_membership_by_profile(connection, &profile.id)?,
+                None => None,
+            };
+            let role = member.and_then(|member| Role::parse(&member.role));
+            let enabled = db::find_user_mfa(connection, &user_id)?
+                .is_some_and(|mfa| mfa.enabled == 1);
+            Ok::<_, AuthError>((role, enabled))
+        }
     })
     .await?;
 
-    if needs_mfa {
+    if required_role(role) {
+        let (purpose, purpose_at) = if mfa_enabled {
+            (TICKET_PURPOSE_CHALLENGE, now())
+        } else {
+            (TICKET_PURPOSE_ENROLL, now())
+        };
+        let ticket = with_conn(&state.pool, {
+            let user_id = user_id.clone();
+            move |connection| {
+                db::immediate_transaction(connection, |connection| {
+                    issue_ticket(connection, &user_id, purpose, &purpose_at)
+                })
+            }
+        })
+        .await?;
         audit_auth(
             &state.pool,
             actor_profile_id(&state.pool, &user.id).await,
-            "mfa_challenge",
+            if mfa_enabled {
+                "mfa_challenge"
+            } else {
+                "mfa_enrollment_required"
+            },
             &user.id,
             json!({ "email": user.email.clone() }),
         )
         .await;
-        return Ok(Json(json!({
-            "mfaRequired": true,
-            "mfaTicket": token,
-            "user": user_json(&user),
-        }))
-        .into_response());
+        return Ok(json_no_store(if mfa_enabled {
+            json!({
+                "mfaRequired": true,
+                "mfaTicket": ticket,
+                "user": user_json(&user),
+            })
+        } else {
+            json!({
+                "mfaSetupRequired": true,
+                "mfaSetupTicket": ticket,
+                "user": user_json(&user),
+            })
+        }));
     }
+
+    let created_at = now();
+    let token = with_conn(&state.pool, {
+        let user_id = user_id.clone();
+        let created_at = created_at.clone();
+        move |connection| insert_session_token(connection, &user_id, None, false, &created_at)
+    })
+    .await?;
 
     audit_auth(
         &state.pool,
@@ -442,7 +508,7 @@ pub async fn sign_in(
     )
     .await;
 
-    Ok(session_response(&token, &user, &state))
+    Ok(session_response(&token, &user, &state, &[]))
 }
 
 pub async fn mfa_verify(
@@ -458,68 +524,61 @@ pub async fn mfa_verify(
     }
     let token_hash = hash_token(&ticket);
     let at = now();
-    let session = with_conn(&state.pool, move |connection| {
-        db::delete_expired_sessions(connection, &at)?;
-        Ok(db::find_session_by_token_hash(connection, &token_hash)?)
+    let (token, user, recovery_codes) = with_conn(&state.pool, {
+        let at = at.clone();
+        let code = code.clone();
+        move |connection| {
+            db::immediate_transaction(connection, |connection| {
+                db::delete_expired_mfa_tickets(connection, &at)?;
+                let ticket = db::find_mfa_ticket_by_hash(connection, &token_hash)?
+                    .filter(|ticket| {
+                        ticket.purpose == TICKET_PURPOSE_CHALLENGE && ticket.expires_at >= at
+                    })
+                    .ok_or_else(invalid_ticket)?;
+                let user = db::find_user_by_id(connection, &ticket.user_id)?
+                    .ok_or_else(invalid_ticket)?;
+                let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
+                    .ok_or_else(invalid_ticket)?;
+                if profile.status == "disabled" {
+                    return Err(invalid_ticket());
+                }
+                let role = db::find_membership_by_profile(connection, &profile.id)?
+                    .and_then(|member| Role::parse(&member.role));
+                if !required_role(role) {
+                    return Err(invalid_ticket());
+                }
+                let mfa = db::find_user_mfa(connection, &user.id)?
+                    .filter(|mfa| mfa.enabled == 1)
+                    .ok_or_else(invalid_ticket)?;
+                if !verify_totp_step(connection, &user.id, &mfa.secret, &code)? {
+                    return Err(invalid_ticket());
+                }
+                db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
+                let token =
+                    insert_session_token(connection, &user.id, None, true, &at)?;
+                let recovery_codes = if db::count_unused_recovery_codes(connection, &user.id)? == 0
+                {
+                    issue_recovery_codes(connection, &user.id, &at)?
+                } else {
+                    Vec::new()
+                };
+                let audit_actor = profile_id(connection, &user.id)?;
+                    service::record_audit(
+                    connection,
+                    audit_actor.as_deref(),
+                    "mfa_verify",
+                    "auth",
+                    &user.id,
+                    Some(json!({ "email": user.email.clone() })),
+                    &at,
+                )?;
+                Ok::<_, AuthError>((token, user, recovery_codes))
+            })
+        }
     })
     .await?;
-    let Some(session) = session else {
-        return Err(AuthError::Unauthorized(
-            "El código de verificación no es válido o ha expirado.".to_owned(),
-        ));
-    };
-    if session.mfa_pending == 0 {
-        return Err(AuthError::Unauthorized(
-            "El código de verificación no es válido o ha expirado.".to_owned(),
-        ));
-    }
-    let user_id = session.user_id.clone();
-    let user_id_lookup = user_id.clone();
-    let secret = with_conn(&state.pool, move |connection| {
-        Ok(db::find_user_mfa(connection, &user_id_lookup)?
-            .filter(|mfa| mfa.enabled == 1)
-            .map(|mfa| mfa.secret))
-    })
-    .await?;
-    let Some(secret) = secret else {
-        return Err(AuthError::Unauthorized(
-            "El código de verificación no es válido o ha expirado.".to_owned(),
-        ));
-    };
-    if !totp_verify(&secret, &code) {
-        audit_auth(
-            &state.pool,
-            actor_profile_id(&state.pool, &user_id).await,
-            "mfa_verify_failed",
-            &user_id,
-            json!({}),
-        )
-        .await;
-        return Err(AuthError::Unauthorized(
-            "El código de verificación no es válido o ha expirado.".to_owned(),
-        ));
-    }
-    let session_id = session.id.clone();
-    let expires_at = session_expiry();
-    with_conn(&state.pool, move |connection| {
-        db::promote_session(connection, &session_id, &expires_at)?;
-        Ok(())
-    })
-    .await?;
-    let user = with_conn(&state.pool, move |connection| {
-        db::find_user_by_id(connection, &user_id).map_err(AuthError::from)
-    })
-    .await?
-    .ok_or(AuthError::Internal)?;
-    audit_auth(
-        &state.pool,
-        actor_profile_id(&state.pool, &user.id).await,
-        "mfa_verify",
-        &user.id,
-        json!({ "email": user.email.clone() }),
-    )
-    .await;
-    Ok(session_response(&ticket, &user, &state))
+
+    Ok(session_response(&token, &user, &state, &recovery_codes))
 }
 
 async fn require_mfa_actor(
@@ -532,84 +591,146 @@ async fn require_mfa_actor(
 }
 
 fn require_mfa_role(actor: &service::ActorContext) -> Result<(), AuthError> {
-    match actor.role() {
-        Some(Role::Administrator | Role::Doctor) => Ok(()),
-        _ => Err(AuthError::Forbidden(
-            "La verificación en dos pasos está disponible para los roles de doctor y administrador.".to_owned(),
-        )),
+    if required_role(actor.role()) {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden(
+            "La verificación en dos pasos es obligatoria para los roles de doctor y administrador."
+                .to_owned(),
+        ))
     }
 }
 
 pub async fn mfa_enroll(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    Json(request): Json<MfaTicketRequest>,
 ) -> Result<Response, AuthError> {
-    let actor = require_mfa_actor(&state, &headers).await?;
-    require_mfa_role(&actor)?;
-    let secret = generate_secret();
-    let secret_store = secret.clone();
+    let ticket = request.ticket.trim().to_owned();
+    if ticket.is_empty() {
+        return Err(invalid_ticket());
+    }
+    let token_hash = hash_token(&ticket);
     let at = now();
-    let user_id = actor.user.id.clone();
-    with_conn(&state.pool, move |connection| {
-        db::upsert_user_mfa(connection, &user_id, &secret_store, 0, &at)?;
-        Ok(())
+    let (user, secret) = with_conn(&state.pool, {
+        let at = at.clone();
+        move |connection| {
+            db::immediate_transaction(connection, |connection| {
+                db::delete_expired_mfa_tickets(connection, &at)?;
+                let ticket = db::find_mfa_ticket_by_hash(connection, &token_hash)?
+                    .filter(|ticket| {
+                        ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at
+                    })
+                    .ok_or_else(invalid_ticket)?;
+                let user = db::find_user_by_id(connection, &ticket.user_id)?
+                    .ok_or_else(invalid_ticket)?;
+                let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
+                    .ok_or_else(invalid_ticket)?;
+                if profile.status == "disabled" {
+                    return Err(invalid_ticket());
+                }
+                let role = db::find_membership_by_profile(connection, &profile.id)?
+                    .and_then(|member| Role::parse(&member.role));
+                if !required_role(role) {
+                    return Err(invalid_ticket());
+                }
+                if db::find_user_mfa(connection, &user.id)?.is_some_and(|mfa| mfa.enabled == 1) {
+                    return Err(AuthError::Conflict(
+                        "La verificación en dos pasos ya está activada.".to_owned(),
+                    ));
+                }
+                let secret = generate_secret();
+                db::upsert_user_mfa(connection, &user.id, &secret, 0, &at)?;
+                let audit_actor = profile_id(connection, &user.id)?;
+                    service::record_audit(
+                    connection,
+                    audit_actor.as_deref(),
+                    "mfa_enroll",
+                    "auth",
+                    &user.id,
+                    Some(json!({ "email": user.email.clone() })),
+                    &at,
+                )?;
+                Ok::<_, AuthError>((user, secret))
+            })
+        }
     })
     .await?;
-    audit_auth(
-        &state.pool,
-        Some(actor.profile.id.clone()),
-        "mfa_enroll",
-        &actor.user.id,
-        json!({}),
-    )
-    .await;
-    Ok(Json(json!({
+    Ok(json_no_store(json!({
         "secret": secret,
-        "uri": otpauth_uri(&actor.user.email, &secret),
+        "uri": otpauth_uri(&user.email, &secret),
         "enabled": false,
-    }))
-    .into_response())
+    })))
 }
 
 pub async fn mfa_confirm(
     State(state): State<AppState>,
-    headers: HeaderMap,
-    Json(request): Json<MfaCodeRequest>,
+    Json(request): Json<MfaTicketCodeRequest>,
 ) -> Result<Response, AuthError> {
-    let actor = require_mfa_actor(&state, &headers).await?;
-    require_mfa_role(&actor)?;
+    let ticket = request.ticket.trim().to_owned();
     let code = request.code.trim().to_owned();
-    let user_id = actor.user.id.clone();
-    let user_id_lookup = user_id.clone();
-    let secret = with_conn(&state.pool, move |connection| {
-        Ok(db::find_user_mfa(connection, &user_id_lookup)?.map(|mfa| mfa.secret))
-    })
-    .await?;
-    let Some(secret) = secret else {
+    if ticket.is_empty() || code.is_empty() {
         return Err(AuthError::BadRequest(
-            "Activa primero la verificación en dos pasos.".to_owned(),
-        ));
-    };
-    if !totp_verify(&secret, &code) {
-        return Err(AuthError::Unauthorized(
-            "El código de verificación no es válido.".to_owned(),
+            "Ingresa el código de verificación.".to_owned(),
         ));
     }
+    let token_hash = hash_token(&ticket);
     let at = now();
-    with_conn(&state.pool, move |connection| {
-        db::set_user_mfa_enabled(connection, &user_id, 1, &at)?;
-        Ok(())
+    let (token, user, recovery_codes) = with_conn(&state.pool, {
+        let at = at.clone();
+        let code = code.clone();
+        move |connection| {
+            db::immediate_transaction(connection, |connection| {
+                db::delete_expired_mfa_tickets(connection, &at)?;
+                let ticket = db::find_mfa_ticket_by_hash(connection, &token_hash)?
+                    .filter(|ticket| {
+                        ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at
+                    })
+                    .ok_or_else(invalid_ticket)?;
+                let user = db::find_user_by_id(connection, &ticket.user_id)?
+                    .ok_or_else(invalid_ticket)?;
+                let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
+                    .ok_or_else(invalid_ticket)?;
+                if profile.status == "disabled" {
+                    return Err(invalid_ticket());
+                }
+                let role = db::find_membership_by_profile(connection, &profile.id)?
+                    .and_then(|member| Role::parse(&member.role));
+                if !required_role(role) {
+                    return Err(invalid_ticket());
+                }
+                let mfa = db::find_user_mfa(connection, &user.id)?
+                    .ok_or_else(invalid_ticket)?;
+                if mfa.enabled == 1 {
+                    db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
+                    return Err(AuthError::Conflict(
+                        "La verificación en dos pasos ya está activada.".to_owned(),
+                    ));
+                }
+                if !verify_totp_step(connection, &user.id, &mfa.secret, &code)? {
+                    return Err(AuthError::Unauthorized(
+                        "El código de verificación no es válido.".to_owned(),
+                    ));
+                }
+                db::set_user_mfa_enabled(connection, &user.id, 1, &at)?;
+                let recovery_codes = issue_recovery_codes(connection, &user.id, &at)?;
+                db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
+                let token = insert_session_token(connection, &user.id, None, true, &at)?;
+                let audit_actor = profile_id(connection, &user.id)?;
+                    service::record_audit(
+                    connection,
+                    audit_actor.as_deref(),
+                    "mfa_confirm",
+                    "auth",
+                    &user.id,
+                    Some(json!({ "email": user.email.clone() })),
+                    &at,
+                )?;
+                Ok::<_, AuthError>((token, user, recovery_codes))
+            })
+        }
     })
     .await?;
-    audit_auth(
-        &state.pool,
-        Some(actor.profile.id.clone()),
-        "mfa_confirm",
-        &actor.user.id,
-        json!({}),
-    )
-    .await;
-    Ok(Json(json!({ "enabled": true })).into_response())
+    Ok(session_response(&token, &user, &state, &recovery_codes))
 }
 
 pub async fn mfa_status(
@@ -622,41 +743,289 @@ pub async fn mfa_status(
         Ok(db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1))
     })
     .await?;
-    Ok(Json(json!({ "enabled": enabled })).into_response())
+    Ok(json_no_store(json!({
+        "enabled": enabled,
+        "required": required_role(actor.role()),
+    })))
 }
 
-pub async fn mfa_disable(
+pub async fn mfa_setup_status(
+    State(state): State<AppState>,
+    Json(request): Json<MfaTicketRequest>,
+) -> Result<Response, AuthError> {
+    let token_hash = hash_token(request.ticket.trim());
+    let at = now();
+    let valid = with_conn(&state.pool, move |connection| {
+        db::delete_expired_mfa_tickets(connection, &at)?;
+        Ok(db::find_mfa_ticket_by_hash(connection, &token_hash)?
+            .is_some_and(|ticket| ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at))
+    })
+    .await?;
+    Ok(json_no_store(json!({ "active": valid, "enrolled": false })))
+}
+
+pub async fn mfa_cancel(
+    State(state): State<AppState>,
+    Json(request): Json<MfaTicketRequest>,
+) -> Result<Response, AuthError> {
+    let token_hash = hash_token(request.ticket.trim());
+    with_conn(&state.pool, move |connection| {
+        db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
+        Ok(())
+    })
+    .await?;
+    Ok(json_no_store(json!({ "cancelled": true })))
+}
+
+pub async fn mfa_recovery_codes_regenerate(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Json(request): Json<MfaDisableRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_mfa_actor(&state, &headers).await?;
     require_mfa_role(&actor)?;
-    let password_hash = actor.user.password_hash.clone();
+    let user_id = actor.user.id.clone();
+    let at = now();
+    let codes = with_conn(&state.pool, {
+        let at = at.clone();
+        move |connection| {
+            db::immediate_transaction(connection, |connection| {
+                let mfa = db::find_user_mfa(connection, &user_id)?
+                    .filter(|mfa| mfa.enabled == 1)
+                    .ok_or_else(|| {
+                        AuthError::Forbidden(
+                            "La verificación en dos pasos no está activada.".to_owned(),
+                        )
+                    })?;
+                let _ = mfa;
+                let codes = issue_recovery_codes(connection, &user_id, &at)?;
+                let audit_actor = profile_id(connection, &user_id)?;
+                    service::record_audit(
+                    connection,
+                    audit_actor.as_deref(),
+                    "mfa_recovery_codes",
+                    "auth",
+                    &user_id,
+                    Some(json!({ "count": codes.len() })),
+                    &at,
+                )?;
+                Ok::<_, AuthError>(codes)
+            })
+        }
+    })
+    .await?;
+    Ok(json_no_store(json!({ "recoveryCodes": codes })))
+}
+
+pub async fn mfa_recover(
+    State(state): State<AppState>,
+    Json(request): Json<MfaRecoverRequest>,
+) -> Result<Response, AuthError> {
+    let email = request.email.trim().to_lowercase();
+    let email_lookup = email.clone();
+    let user = with_conn(&state.pool, move |connection| {
+        db::find_user_by_email(connection, &email_lookup).map_err(AuthError::from)
+    })
+    .await?;
+    let Some(user) = user else {
+        let _ = tokio::task::spawn_blocking(|| {
+            verify_password(&DUMMY_HASH, "persona-sanus-dummy-attempt")
+        })
+        .await;
+        return Err(AuthError::Unauthorized(INVALID_RECOVERY.to_owned()));
+    };
+    let password_hash = user.password_hash.clone();
     let password = request.password;
     let valid = tokio::task::spawn_blocking(move || verify_password(&password_hash, &password))
         .await
         .map_err(|_| AuthError::Internal)?;
     if !valid {
-        return Err(AuthError::Unauthorized(
-            "Correo o contraseña incorrectos.".to_owned(),
-        ));
+        return Err(AuthError::Unauthorized(INVALID_RECOVERY.to_owned()));
     }
-    let user_id = actor.user.id.clone();
-    with_conn(&state.pool, move |connection| {
-        db::delete_user_mfa(connection, &user_id)?;
-        Ok(())
+    let code = request.recovery_code.trim().to_owned();
+    let user_id = user.id.clone();
+    let at = now();
+    let ticket = with_conn(&state.pool, {
+        let at = at.clone();
+        move |connection| {
+            db::immediate_transaction(connection, |connection| {
+                let mfa = db::find_user_mfa(connection, &user_id)?
+                    .filter(|mfa| mfa.enabled == 1)
+                    .ok_or_else(|| AuthError::Unauthorized(INVALID_RECOVERY.to_owned()))?;
+                let _ = mfa;
+                let unused = db::list_unused_recovery_codes(connection, &user_id)?;
+                let matched = unused
+                    .iter()
+                    .find(|candidate| recovery_code_matches(&candidate.code_hash, &code))
+                    .ok_or_else(|| AuthError::Unauthorized(INVALID_RECOVERY.to_owned()))?;
+                if db::consume_recovery_code(connection, &matched.id, &at)? != 1 {
+                    return Err(AuthError::Unauthorized(INVALID_RECOVERY.to_owned()));
+                }
+                db::delete_sessions_by_user(connection, &user_id)?;
+                db::delete_mfa_tickets_by_user(connection, &user_id)?;
+                db::delete_user_mfa(connection, &user_id)?;
+                db::delete_recovery_codes_by_user(connection, &user_id)?;
+                let ticket = issue_ticket(connection, &user_id, TICKET_PURPOSE_ENROLL, &at)?;
+                let audit_actor = profile_id(connection, &user_id)?;
+                    service::record_audit(
+                    connection,
+                    audit_actor.as_deref(),
+                    "mfa_recovery",
+                    "auth",
+                    &user_id,
+                    Some(json!({ "email": email })),
+                    &at,
+                )?;
+                Ok::<_, AuthError>(ticket)
+            })
+        }
     })
     .await?;
-    audit_auth(
-        &state.pool,
-        Some(actor.profile.id.clone()),
-        "mfa_disable",
-        &actor.user.id,
-        json!({}),
+    Ok(json_no_store(json!({
+        "mfaSetupRequired": true,
+        "mfaSetupTicket": ticket,
+        "user": user_json(&user),
+    })))
+}
+
+fn required_role(role: Option<Role>) -> bool {
+    matches!(role, Some(Role::Administrator | Role::Doctor))
+}
+
+fn invalid_ticket() -> AuthError {
+    AuthError::Unauthorized(INVALID_TICKET.to_owned())
+}
+
+fn profile_id(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<Option<String>, AuthError> {
+    Ok(db::find_profile_by_auth_user_id(connection, user_id)?.map(|profile| profile.id))
+}
+
+fn issue_ticket(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    purpose: &str,
+    at: &str,
+) -> Result<String, AuthError> {
+    let token = new_token();
+    let token_hash = hash_token(&token);
+    let expires_at = (Utc::now() + ChronoDuration::minutes(MFA_TICKET_MINUTES))
+        .to_rfc3339_opts(SecondsFormat::Secs, true);
+    db::insert_mfa_ticket(
+        connection,
+        &Uuid::now_v7().to_string(),
+        &token_hash,
+        user_id,
+        purpose,
+        &expires_at,
+        at,
+    )?;
+    Ok(token)
+}
+
+fn insert_session_token(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    device_id: Option<&str>,
+    mfa_verified: bool,
+    at: &str,
+) -> Result<String, AuthError> {
+    let token = new_token();
+    let token_hash = hash_token(&token);
+    let expires_at = session_expiry();
+    db::insert_session(
+        connection,
+        &NewSession {
+            id: &Uuid::now_v7().to_string(),
+            token_hash: &token_hash,
+            user_id,
+            expires_at: &expires_at,
+            created_at: at,
+            device_id,
+            mfa_pending: 0,
+            mfa_verified: if mfa_verified { 1 } else { 0 },
+        },
+    )?;
+    Ok(token)
+}
+
+fn verify_totp_step(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    secret: &str,
+    code: &str,
+) -> Result<bool, AuthError> {
+    let Some(step) = totp_step(secret, code) else {
+        return Ok(false);
+    };
+    Ok(db::mark_user_mfa_step(connection, user_id, step)? == 1)
+}
+
+fn issue_recovery_codes(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    at: &str,
+) -> Result<Vec<String>, AuthError> {
+    db::delete_recovery_codes_by_user(connection, user_id)?;
+    let mut codes = Vec::with_capacity(RECOVERY_CODE_COUNT);
+    for _ in 0..RECOVERY_CODE_COUNT {
+        let code = generate_recovery_code();
+        let hash = hash_recovery_code(&code);
+        db::insert_recovery_code(
+            connection,
+            &Uuid::now_v7().to_string(),
+            user_id,
+            &hash,
+            at,
+        )?;
+        codes.push(code);
+    }
+    Ok(codes)
+}
+
+fn generate_recovery_code() -> String {
+    let bytes = {
+        let mut bytes = Vec::with_capacity(10);
+        bytes.extend_from_slice(&Uuid::new_v4().into_bytes()[..10]);
+        bytes
+    };
+    let encoded = base32_encode(&bytes);
+    format!(
+        "{}-{}-{}",
+        &encoded[0..4],
+        &encoded[4..8],
+        &encoded[8..12]
     )
-    .await;
-    Ok(Json(json!({ "enabled": false })).into_response())
+}
+
+fn hash_recovery_code(code: &str) -> String {
+    let salt = Uuid::new_v4().simple().to_string();
+    let digest = Sha256::digest(format!("{salt}:{}", code.trim().to_uppercase()).as_bytes());
+    format!("sha256${salt}${}", hex::encode(digest))
+}
+
+fn recovery_code_matches(stored: &str, code: &str) -> bool {
+    let mut parts = stored.split('$');
+    if parts.next() != Some("sha256") {
+        return false;
+    }
+    let Some(salt) = parts.next() else {
+        return false;
+    };
+    let Some(expected) = parts.next() else {
+        return false;
+    };
+    let digest = Sha256::digest(format!("{salt}:{}", code.trim().to_uppercase()).as_bytes());
+    hex::encode(digest) == expected
+}
+
+fn json_no_store(value: Value) -> Response {
+    let mut response = Json(value).into_response();
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 pub async fn change_password(
@@ -691,10 +1060,12 @@ pub async fn change_password(
     let new_hash_ref = new_hash.clone();
     let profile_id = actor.profile.id.clone();
     let actor_email = actor.user.email.clone();
+    let mfa_verified = if required_role(actor.role()) { 1 } else { 0 };
     with_conn(&state.pool, move |connection| {
         db::immediate_transaction(connection, |connection| {
             db::update_user_password(connection, &user_id, &new_hash_ref, &created_at)?;
             db::delete_sessions_by_user(connection, &user_id)?;
+            db::delete_mfa_tickets_by_user(connection, &user_id)?;
             db::insert_session(
                 connection,
                 &NewSession {
@@ -705,6 +1076,7 @@ pub async fn change_password(
                     created_at: &created_at,
                     device_id: device_id.as_deref(),
                     mfa_pending: 0,
+                    mfa_verified,
                 },
             )?;
             service::record_audit(
@@ -720,72 +1092,39 @@ pub async fn change_password(
         })
     })
     .await?;
-    Ok(session_response(&token, &actor.user, &state))
+    Ok(session_response(&token, &actor.user, &state, &[]))
 }
 
 pub async fn get_session(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
-    let Some(token) = cookie_value(&headers, SESSION_COOKIE) else {
+    if cookie_value(&headers, SESSION_COOKIE).is_none() {
+        return Ok(Json(Value::Null).into_response());
+    }
+    let Some(actor) = service::resolve_actor(&state.pool, &headers).await? else {
         return Ok(Json(Value::Null).into_response());
     };
-
+    let token = cookie_value(&headers, SESSION_COOKIE)
+        .ok_or_else(|| AuthError::Internal)?;
     let token_hash = hash_token(&token);
-    let now = now();
-    let session = with_conn(&state.pool, move |connection| {
-        let Some(session) = db::find_session_by_token_hash(connection, &token_hash)? else {
-            return Ok(None);
-        };
-        if session.expires_at < now {
-            return Ok(None);
-        };
-        if session.mfa_pending != 0 {
-            return Ok(None);
-        }
-        if let Some(device_id) = session.device_id.as_deref() {
-            let valid = db::find_device_by_id(connection, device_id)?
-                .is_some_and(|device| device.revoked_at.is_none());
-            if !valid {
-                db::delete_session_by_token_hash(connection, &token_hash)?;
-                return Ok(None);
-            }
-        }
-        Ok(Some(session))
+    let expires_at = with_conn(&state.pool, move |connection| {
+        Ok(db::find_session_by_token_hash(connection, &token_hash)?
+            .filter(|session| session.mfa_pending == 0)
+            .map(|session| session.expires_at))
     })
     .await?;
-
-    let Some(session) = session else {
+    let Some(expires_at) = expires_at else {
         return Ok(Json(Value::Null).into_response());
     };
-    let session_id = session.id;
-    let user_id = session.user_id;
-    let expires_at = session.expires_at;
-
-    let user = with_conn(&state.pool, move |connection| {
-        db::find_user_by_id(connection, &user_id).map_err(AuthError::from)
-    })
-    .await?;
-
-    let Some(user) = user else {
-        let token_hash = hash_token(&token);
-        with_conn(&state.pool, move |connection| {
-            db::delete_session_by_token_hash(connection, &token_hash)?;
-            Ok(())
-        })
-        .await?;
-        return Ok(Json(Value::Null).into_response());
-    };
-
-    Ok(Json(json!({
+    Ok(json_no_store(json!({
         "session": {
-            "id": session_id,
-            "userId": user.id,
+            "id": actor.session_id,
+            "userId": actor.user.id,
             "expiresAt": expires_at,
         },
-        "user": user_json(&user),
-    }))
-    .into_response())
+        "user": user_json(&actor.user),
+    })))
 }
 
 pub async fn sign_out(
@@ -803,6 +1142,9 @@ pub async fn sign_out(
 
     let mut response = Json(json!({ "success": true })).into_response();
     add_cookie(&mut response, expired_cookie(state.cookie_secure));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(response)
 }
 
@@ -868,12 +1210,23 @@ fn user_json(user: &db::User) -> Value {
     })
 }
 
-fn session_response(token: &str, user: &db::User, state: &AppState) -> Response {
-    let mut response = Json(json!({
+fn session_response(
+    token: &str,
+    user: &db::User,
+    state: &AppState,
+    recovery_codes: &[String],
+) -> Response {
+    let mut body = json!({
         "user": user_json(user),
-    }))
-    .into_response();
+    });
+    if !recovery_codes.is_empty() {
+        body["recoveryCodes"] = json!(recovery_codes);
+    }
+    let mut response = Json(body).into_response();
     add_cookie(&mut response, session_cookie(token, state.cookie_secure));
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
@@ -989,22 +1342,109 @@ fn hotp(secret: &[u8], counter: u64) -> u32 {
     code % 1_000_000
 }
 
-fn totp_verify(secret: &str, code: &str) -> bool {
-    let Some(key) = base32_decode(secret) else {
-        return false;
-    };
-    let Ok(candidate) = code.trim().parse::<u32>() else {
-        return false;
-    };
+fn totp_step(secret: &str, code: &str) -> Option<i64> {
+    let key = base32_decode(secret)?;
+    let candidate = code.trim().parse::<u32>().ok()?;
     if code.trim().chars().count() != 6 {
-        return false;
+        return None;
     }
     let counter = Utc::now().timestamp() / TOTP_PERIOD_SECS;
-    for step in -1i64..=1 {
+    (-1i64..=1).find_map(|step| {
         let value = hotp(&key, (counter + step) as u64);
-        if value == candidate {
-            return true;
+        (value == candidate).then_some(counter + step)
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn totp_code_at(secret: &str, unix_seconds: i64) -> String {
+    let key = base32_decode(secret).unwrap_or_default();
+    let counter = unix_seconds / TOTP_PERIOD_SECS;
+    format!("{:06}", hotp(&key, counter as u64))
+}
+
+pub fn operator_recover(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    operator: &str,
+    approval: &str,
+    at: &str,
+) -> Result<(), AuthError> {
+    let user_id = user_id.trim();
+    let operator = operator.trim();
+    let approval = approval.trim();
+    if user_id.is_empty() || operator.is_empty() || approval.is_empty() {
+        return Err(AuthError::BadRequest(
+            "Se requieren --user, --operator y --approval.".to_owned(),
+        ));
+    }
+    if db::find_user_by_id(connection, user_id)?.is_none() {
+        return Err(AuthError::NotFound("Usuario no encontrado.".to_owned()));
+    }
+    connection
+        .batch_execute("BEGIN EXCLUSIVE")
+        .map_err(AuthError::from)?;
+    let result = (|| {
+        db::delete_user_mfa(connection, user_id)?;
+        db::delete_recovery_codes_by_user(connection, user_id)?;
+        db::delete_sessions_by_user(connection, user_id)?;
+        db::delete_mfa_tickets_by_user(connection, user_id)?;
+        service::record_audit(
+            connection,
+            None,
+            "operator_mfa_recovery",
+            "user",
+            user_id,
+            Some(json!({ "operator": operator, "approval": approval })),
+            at,
+        )?;
+        Ok::<_, AuthError>(())
+    })();
+    match result {
+        Ok(()) => {
+            connection.batch_execute("COMMIT").map_err(AuthError::from)?;
+            Ok(())
+        }
+        Err(error) => {
+            let _ = connection.batch_execute("ROLLBACK");
+            Err(error)
         }
     }
-    false
+}
+
+pub fn parse_operator_recovery_args(args: &[String]) -> Result<(String, String, String), String> {
+    let value = |flag: &str| {
+        args.iter()
+            .position(|arg| arg == flag)
+            .and_then(|index| args.get(index + 1))
+            .cloned()
+    };
+    let user = value("--user").ok_or_else(|| {
+        "Uso: persona-sanus --recover-mfa --user <id> --operator <id> --approval <ref>".to_owned()
+    })?;
+    let operator = value("--operator")
+        .ok_or_else(|| "Falta --operator con la identidad del operador.".to_owned())?;
+    let approval = value("--approval")
+        .ok_or_else(|| "Falta --approval con la referencia de aprobación.".to_owned())?;
+    Ok((user, operator, approval))
+}
+
+pub async fn run_operator_recovery(args: Vec<String>) -> Result<String, String> {
+    let (user, operator, approval) = parse_operator_recovery_args(&args)?;
+    let pool = db::connect().map_err(|error| error.to_string())?;
+    let mut connection = pool.get().map_err(|error| error.to_string())?;
+    connection
+        .batch_execute("PRAGMA locking_mode = EXCLUSIVE;")
+        .map_err(|error| error.to_string())?;
+    let at = now();
+    operator_recover(&mut connection, &user, &operator, &approval, &at)
+        .map_err(|error| match error {
+            AuthError::BadRequest(message)
+            | AuthError::NotFound(message)
+            | AuthError::Unauthorized(message)
+            | AuthError::Forbidden(message)
+            | AuthError::Conflict(message) => message,
+            AuthError::RateLimited => "Demasiadas solicitudes.".to_owned(),
+            _ => "No se pudo completar la recuperación administrativa.".to_owned(),
+        })?;
+    Ok(json!({ "status": "ok", "user": user }).to_string())
 }

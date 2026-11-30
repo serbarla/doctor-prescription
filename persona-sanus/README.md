@@ -81,7 +81,7 @@ Shared components live in `src/ui/` (design-token contract and reusable `.ui-*` 
 
 Product and operations documentation lives in the repository root: the runbook is [context/runbook.md](../context/runbook.md) and the full configuration reference is [context/architecture.md](../context/architecture.md) §14. Highlights:
 
-- **MFA**: TOTP enrolment/verification under `/api/auth/mfa/*` (spec 12-L), gated in `src/auth_server.rs`.
+- **MFA**: mandatory TOTP for doctors and administrators (spec 46-AT). Password sign-in returns only a short-lived enrollment or challenge ticket; `/api/auth/mfa/enroll` + `mfa/confirm` or `mfa/verify` mint the session. Recovery codes are shown once and stored hashed; `/api/auth/mfa/recover` consumes one and forces re-enrollment. Nursing and secretaries keep password-only sign-in. Lost factor and codes require the local operator command `persona-sanus --recover-mfa --user <id> --operator <id> --approval <ref>` with exclusive database access; it records a secret-free audit event. Migration `20261130000001_mandatory_mfa` revokes legacy privileged sessions; rolling it back relaxes enforcement and requires manual session revocation.
 - **Devices**: registration and revocation via `/api/devices*`, enforced through `sessions.device_id`.
 - **`/dev/db`**: debug-only SQLite browser (see above); never shipped in release.
 - **Backups**: encrypted daily `VACUUM INTO` snapshot plus MinIO `mc mirror`, scheduled by `src/jobs.rs`; failures are recorded in `audit_log` (`backup_daily`). Restore, key custody, and known backup gaps: [context/runbook.md](../context/runbook.md) §2–§3.
@@ -131,3 +131,15 @@ docker compose up --build
 Starts the fullstack app on port 8080 with SQLite persisted in the `persona-data` volume (`/data/app.db`). MinIO ports bind to `127.0.0.1` only. The image also carries a standalone bind contract (`IP=0.0.0.0`, `EXPOSE 8080`), so `docker run -p 8080:8080 <image>` reaches `/health` without Compose env.
 
 Production: copy the root `.env.example` to `.env`, set `PERSONA_ENV=production` with an HTTPS `PUBLIC_BASE_URL`, `PERSONA_COOKIE_SECURE=true`, and a browser-reachable `ASSETS_PUBLIC_ENDPOINT`, then terminate TLS in front of the app and route the public host through the proxy. The release server refuses to start when those values are missing, loopback, or insecure under `PERSONA_ENV=production`; the localhost defaults only apply to local development.
+
+## Offline draft conflicts
+
+Draft edits use server-issued revisions. Desktop keeps the acknowledged base, ordered pending operations and local content across reconnects and restarts. An older client or legacy queue without a trustworthy base requires review rather than silently overwriting another version. Upgrade the server and clients together; older mutation requests without an expected revision are rejected.
+
+If an older upload already created a different server identity before acknowledgment was lost, neither record is overwritten. Review both versions and use **Copiar cambios a un nuevo borrador** to recover intended changes under a fresh identity.
+
+Open **Recetas** and choose **Revisar conflicto**. Compare the complete local and server versions, including medication order and removed medications. **Aplicar versión local** submits the complete local draft against the displayed server revision. **Usar versión del servidor** requires confirmation before retiring superseded pending edits. **Cancelar** preserves both versions. If the server changes again, review the new conflict and choose again. A network interruption preserves the pending choice for a safe retry.
+
+An issued, voided or superseded server prescription always remains authoritative. Unsent edits and provisional issuance inputs remain a private, non-authoritative recovery copy, not an issued document or active QR. **Copiar cambios a un nuevo borrador** creates a fresh unsigned draft through the normal authorization rules. Review and sign explicitly; previous queued signatures are not automatically applied to a chosen version. Consumed provisional numbers are not reused.
+
+Conflict and recovery copies remain in private desktop storage and are not removed by normal cache retention. The existing FileVault/BitLocker and session requirements still apply. Do not delete the local database or outbox to resolve a conflict.

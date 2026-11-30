@@ -7,7 +7,7 @@
 | Route | `/login` (`Route::AuthPage {}`), declared `persona-sanus/src/main.rs:54-55`. Public: no session guard, no role guard, no query params, no path param. Signed-out submit posts to the auth API; a successful sign-in or MFA verification sets the session and pushes `/dashboard` (`Route::Dashboard {}`). `Panel` pushes `/dashboard`; `Cerrar sesión` posts sign-out, clears persisted state, and pushes `/` (`Route::Home {}`). No `next` parameter, no hash form |
 | Layout | Inside `#[layout(Navbar)]`, opened at `persona-sanus/src/main.rs:51` and never closed. `PageShell id="auth-page"` on every branch. Signed-out: `.ui-auth-shell` (max 440, centered vertically, 64px top margin) holding `.ui-auth-head`, `.ui-segmented`, and one `Card`. Signed-in: `PageHeader` plus one `Card`. All bands Paper; no tinted band, no full-bleed region, no sidebar. The navbar band renders above the page and is owned by `context/screens/done/Header.md` |
 | Locale | `es-EC` on every string. `receta`, `cédula` keep Ecuador Spanish spelling. Dates elsewhere use `DD-MM-AAAA`; times use 24-hour. This screen displays no dates or times |
-| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1 ships `/login` for all staff pre-auth ("Sign in / sign up (Diesel-backed auth module)") and ships the MFA step and device registration/revocation (MFA ✅, device registration/revocation ✅ per spec 04-D and sitemap §4). Shipped: email/password sign-in and sign-up, the MFA challenge, silent device registration after session success, the signed-in identity card, and sign-out. Shipped: §1–§7 presentation via adopted `PageShell`/`PageHeader`/`Card`/`FormGrid`/`TextField`/`ErrorText`/`ActionRow` primitives; no new route |
+| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1 ships `/login` for all staff pre-auth ("Sign in / sign up (Diesel-backed auth module)") and ships the MFA step and device registration/revocation (MFA ✅, device registration/revocation ✅ per spec 04-D and sitemap §4). Shipped: email/password sign-in and sign-up, forced enrollment for privileged accounts, the MFA challenge, one-time recovery-code display, recovery-by-code, silent device registration after session success, the signed-in identity card, and sign-out (spec 46-AT). Presentation uses `PageShell`/`PageHeader`/`Card`/`FormGrid`/`TextField`/`ErrorText`/`HintText`/`ActionRow`; no new route. |
 
 ## 1. Purpose
 
@@ -15,14 +15,15 @@
 
 1. Establish a session from an email and password so staff can reach `/dashboard`.
 2. Offer account creation with a display name, email, and password; the account is created with no clinic or role choice here.
-3. When the server answers `mfaRequired`, stop credential entry and collect the TOTP code before admitting the session.
+3. When the server answers `mfaSetupRequired`, stop credential entry and force TOTP enrollment; when it answers `mfaRequired`, collect the TOTP code. Neither response admits a normal session.
+4. Show recovery codes once after successful enrollment or challenge, and offer recovery with one unused code when the authenticator is lost.
 4. When a session already exists, show who is signed in and offer `Panel` to `/dashboard` and `Cerrar sesión` to `/`.
 
 It never renders patient or clinical content: no patient name, cédula, diagnosis, medication, photo, prescription number, or template. The only identity shown is the staff member's own account name and email.
 
 It never renders billing, price, trial, plan, or `sync_locked` copy (D-04); v1 is a free beta. It never renders signature or stamp imagery and never implies a digital signature; the doctor signs the printed paper (D-06). It never renders a rich-text editor, formatting toolbar, or `contenteditable` surface; every value is a plain input (D-21).
 
-It never renders password reset, email verification, SSO or social sign-in, role or clinic selection, a remember-me control, terms acceptance, invitation acceptance, MFA enrolment, a device list, device revocation, account deletion, or audit data. It never queues an auth attempt for later: offline sign-in is not a screen step.
+It never renders password reset, email verification, SSO or social sign-in, role or clinic selection, a remember-me control, terms acceptance, invitation acceptance, a device list, device revocation, account deletion, or audit data. It does render forced MFA enrollment, the challenge, one-time recovery codes, and recovery by code for privileged accounts (spec 46-AT). It never queues an auth attempt for later: offline sign-in is not a screen step, and a cached privileged desktop session is refused after the mandatory-MFA rollout.
 
 ## 2. Structure
 
@@ -34,7 +35,10 @@ It never renders password reset, email verification, SSO or social sign-in, role
 | 2.1 | Auth head | `.ui-auth-head` · `h1.ui-auth-title` | Paper | Centered `h1`; padding-top 8px, 24px bottom margin. No subtitle: `.ui-auth-sub` is not emitted |
 | 2.2 | Mode switch | `div.ui-segmented` | Paper | Sign-in only, no ticket. Two Ghost `Button`s, `Iniciar sesión` and `Crear cuenta`; active carries `is-active` (Cream, Ink, 500) |
 | 2.3 | Credentials card | `.ui-card` > `.ui-form-grid.ui-form-grid--one` | Paper | Sign-in or sign-up form. `Nombre` only in sign-up; `Correo`; `Contraseña`; `ErrorText` when non-empty; one Primary submit |
-| 2.4 | MFA card | `.ui-card` > `.ui-form-grid.ui-form-grid--one` | Paper | Only while `mfa_ticket` is non-empty. Replaces 2.2 and 2.3: `Código de verificación`, `ErrorText`, Primary `Verificar código`, Secondary `Volver` |
+| 2.4 | MFA challenge card | `.ui-card` > `.ui-form-grid.ui-form-grid--one` | Paper | Only while `mfa_ticket` is non-empty. Replaces 2.2 and 2.3: `Código de verificación`, `ErrorText`, Primary `Verificar código`, Secondary `Volver` |
+| 2.4a | Forced enrollment card | `.ui-card` > `.ui-stack` | Paper | Only while `mfa_setup_ticket` is non-empty. Explains that TOTP is mandatory; Primary `Comenzar configuración`, Secondary `Cancelar`; after `enroll_mfa` returns, shows the secret and URI as selectable text, a `Código de verificación` field, Primary `Confirmar activación`, Secondary `Cancelar` |
+| 2.4b | Recovery-code display | `.ui-card` > `.ui-stack` | Paper | After enrollment or challenge returns `recoveryCodes`; shows the 10 codes as plain text once, a sensitive/irrecoverable warning, and Primary `He guardado mis códigos` before `/dashboard` |
+| 2.4c | Recovery form | `.ui-card` > `.ui-stack` | Paper | From `¿Perdiste tu autenticador?`: `Correo`, `Contraseña`, `Código de recuperación`, Primary `Usar código de recuperación`, Secondary `Volver`; success enters 2.4a |
 | 3 | Signed-in stage | `#auth-page` > `PageHeader` + `.ui-card` | Paper | Only when `user()` is `Some`. Replaces 2. No form, no segmented control, no error surface |
 | 3.1 | Account header | `.ui-page-head` · `h1.ui-page-title` | Paper | `Sesión iniciada`; no subtitle, no header actions |
 | 3.2 | Account card | `.ui-card` > `DetailGrid` + `ActionRow` | Paper | `Nombre` and `Correo` items; Secondary `ButtonLink` `Panel`; Ghost `Button` `Cerrar sesión` |
@@ -67,6 +71,16 @@ A sign-in response with `mfaRequired` true and a non-empty `mfaTicket` enters th
 `Verificar código` is the sole Primary while the ticket exists; the credential submit is not in the DOM. An empty submit produces a client ErrorText and no request. A wrong code produces the server's invalid-code message, leaves the ticket and typed code in place, and keeps the same Primary, so the user can correct and retry. An expired five-minute ticket produces the same unauthorized message; the page holds no timer and cannot distinguish expiry from a wrong code. `Volver` clears the ticket and returns to sign-in credentials; it does not call the server and does not enter the signed-in stage.
 
 The challenge never infers MFA from role, email, or a remembered flag. Only the server response opens this state. The route, navbar, heading, and one-Primary rule do not change.
+
+### 2.4a Forced enrollment and recovery
+
+A sign-in or sign-up response with `mfaSetupRequired` true and a non-empty `mfaSetupTicket` opens forced enrollment for a doctor or administrator without an enabled factor. The page shows only the enrollment card: a mandatory-TOTP sentence, Primary `Comenzar configuración`, Secondary `Cancelar`, and `ErrorText` when present. `Comenzar configuración` calls `auth::enroll_mfa(ticket)` once and renders the returned `secret` and `uri` as selectable text with a once-only warning. The same card then shows `Código de verificación`, Primary `Confirmar activación`, and Secondary `Cancelar`. A successful confirm sets the session, displays any `recoveryCodes` from the response once, and only after `He guardado mis códigos` navigates to `/dashboard`.
+
+A sign-in response with `mfaRequired` true keeps the 2.4 challenge. A successful verify also displays `recoveryCodes` when the server returns them (first successfully challenged session of an existing enabled account).
+
+`¿Perdiste tu autenticador?` in sign-in mode opens 2.4c. It posts email, password, and one recovery code to `/api/auth/mfa/recover`. Success returns `mfaSetupRequired` and enters 2.4a; the server has already consumed the code, revoked all sessions and tickets, and removed the old factor. Failure is the generic `El correo, la contraseña o el código de recuperación no son válidos.` and never states which value failed. `Volver` clears the recovery fields without a request.
+
+The secret, URI, tickets, and recovery codes stay in memory only; they are never written to `localStorage`, `sessionStorage`, cookies, URLs, desktop cache, analytics, or logs. `Cancelar` best-effort posts `mfa_cancel` and clears the restricted state. An expired ticket produces the same invalid-ticket sentence as a wrong code; reauthentication is required.
 
 ### 2.5 Signed-in
 
@@ -194,7 +208,7 @@ The three client-authored strings are `Completa todos los campos.`, `Ingresa el 
 
 ### 4.2 Hard rules
 
-- Server-side authorization is the boundary, never this page. `AuthPage` establishes a session; it does not decide what a role may read, write, or sign. The MFA gate lives in `auth_server::sign_in` and applies to `Administrator` and `Doctor` with MFA enabled; the client cannot skip, force, or infer it from an email, a role, or a stored flag.
+- Server-side authorization is the boundary, never this page. `AuthPage` establishes a session; it does not decide what a role may read, write, or sign. Since spec 46-AT the MFA gate is mandatory for `Administrator` and `Doctor`: `auth_server::sign_in` returns only `mfaRequired` or `mfaSetupRequired`, and `service::resolve_actor`/`get_session` reject unenrolled or unassured sessions. The client cannot skip, force, or infer the gate from an email, a role, or a stored flag.
 - The signed-in card is an identity surface, not a permission surface. It reads `SessionUser.name` and `SessionUser.email` only. It does not read `Me.role`, `Me.clinic_name`, or any patient field, and it never shows `Sin clínica asignada.`, `Rol`, or `Clínica`.
 - Absent `Me` or absent clinic data is legal. The signed-in card renders no clinic line; `Panel` stays available and `/dashboard` owns the explanation. Do not add profile-completion or clinic-selection controls here.
 - Client validation is presence only, after trimming name and email; the password is tested for non-empty but never trimmed. Email shape, password minimum 8, account uniqueness, MFA correctness, and rate limits are server rules. Do not add a client regex, strength meter, confirmation field, or different password length.
@@ -226,6 +240,9 @@ The three client-authored strings are `Completa todos los campos.`, `Ingresa el 
 | Server or transport failure | ErrorText `No se pudo iniciar la sesión.`; form remains; retry is a new explicit submit. No automatic retry, no queued attempt |
 | Rate limited | 429 sentence `Demasiadas solicitudes. Inténtalo de nuevo en un minuto.` in ErrorText; no countdown; after the server window a new submit is allowed. Default ceiling 20 auth POSTs per minute per IP |
 | MFA required | Credential fields submit, mode switch, and credential submit unmount; heading stays `Bienvenido de nuevo`; code field, Primary `Verificar código`, Secondary `Volver`. No error is seeded |
+| MFA setup required | Credential fields unmount; heading becomes `Protege tu cuenta`; mandatory-TOTP sentence, Primary `Comenzar configuración`, Secondary `Cancelar`; after enroll, secret/URI, code field, Primary `Confirmar activación` |
+| Recovery codes returned | Codes render once with the sensitive/irrecoverable warning and `He guardado mis códigos`; no dashboard navigation until acknowledged |
+| Recovery by code | `¿Perdiste tu autenticador?` opens the recovery form; success enters forced enrollment; failure shows the generic recovery sentence |
 | MFA code empty | Client stops before the request; ErrorText `Ingresa el código de verificación.`; ticket stays; Primary remains the sole filled action |
 | MFA invalid | Server unauthorized sentence in ErrorText; `submitting` false; ticket and typed code stay for correction; `Verificar código` remains the sole Primary; `Volver` remains available |
 | MFA expired | Same as invalid: the five-minute ticket is gone or refused and the server's unauthorized sentence appears. No timer and no distinct expired screen. Retrying unchanged code keeps failing; `Volver` restarts credentials |

@@ -122,7 +122,7 @@ struct PatientsResponse {
     patients: Vec<Patient>,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrescriptionItem {
     pub id: String,
@@ -235,7 +235,7 @@ impl IssuedSnapshot {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Prescription {
     pub id: String,
@@ -245,6 +245,8 @@ pub struct Prescription {
     pub clinic_id: String,
     pub template_version_id: Option<String>,
     pub status: String,
+    #[serde(default)]
+    pub revision: Option<i64>,
     pub rx_number: Option<i32>,
     pub rx_block_id: Option<String>,
     pub diagnosis: Option<String>,
@@ -329,6 +331,15 @@ pub async fn fetch_prescriptions(
 
 pub async fn fetch_prescription(id: &str) -> Result<Prescription, crate::http::RequestError> {
     let value = crate::http::get_json_typed(&format!("/api/prescriptions/{id}")).await?;
+    decode_prescription(value)
+}
+
+fn decode_prescription(value: Value) -> Result<Prescription, crate::http::RequestError> {
+    #[cfg(feature = "desktop")]
+    let value = {
+        let mut conn = crate::desktop_local::open_local_db().map_err(crate::http::RequestError::Response)?;
+        crate::desktop_local::observe_server_draft(&mut conn, &value).map_err(crate::http::RequestError::Response)?
+    };
     serde_json::from_value(value).map_err(|_| crate::http::RequestError::Response("No se pudo leer la receta.".to_owned()))
 }
 
@@ -403,16 +414,18 @@ pub async fn create_prescription(
 
 pub async fn update_prescription(
     id: &str,
+    expected_revision: Option<i64>,
     diagnosis: &str,
     validity: &str,
     recetario_type: &str,
     validity_days: &str,
     warning_signs: &str,
     instructions: &str,
-) -> Result<Prescription, String> {
-    let value = put_json(
+) -> Result<Prescription, crate::http::RequestError> {
+    let value = crate::http::put_json_typed(
         &format!("/api/prescriptions/{id}"),
         json!({
+            "expectedRevision": expected_revision,
             "diagnosis": diagnosis,
             "validity": validity,
             "recetarioType": recetario_type,
@@ -422,7 +435,7 @@ pub async fn update_prescription(
         }),
     )
     .await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer la receta.".to_owned())
+    decode_prescription(value)
 }
 
 fn item_body(form: &PrescriptionItemForm) -> Value {
@@ -442,63 +455,51 @@ fn item_body(form: &PrescriptionItemForm) -> Value {
 pub async fn upsert_prescription_item(
     prescription_id: &str,
     form: &PrescriptionItemForm,
-) -> Result<PrescriptionItem, String> {
-    let value = post_json(
+    expected_revision: Option<i64>,
+) -> Result<Prescription, crate::http::RequestError> {
+    let mut body = item_body(form);
+    body["expectedRevision"] = expected_revision.into();
+    let value = crate::http::post_json_typed(
         &format!("/api/prescriptions/{prescription_id}/items"),
-        item_body(form),
+        body,
     )
     .await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer el medicamento.".to_owned())
+    decode_prescription(value)
 }
 
-pub async fn delete_prescription_item(prescription_id: &str, item_id: &str) -> Result<(), String> {
-    delete_json(&format!(
-        "/api/prescriptions/{prescription_id}/items/{item_id}"
-    ))
-    .await
-    .map(|_| ())
+pub async fn delete_prescription_item(prescription_id: &str, item_id: &str, expected_revision: Option<i64>) -> Result<Prescription, crate::http::RequestError> {
+    crate::http::delete_json_body(
+        &format!("/api/prescriptions/{prescription_id}/items/{item_id}"),
+        json!({"expectedRevision": expected_revision}),
+    ).await.and_then(decode_prescription)
 }
 
 pub async fn reorder_prescription_items(
     prescription_id: &str,
     item_ids: &[String],
-) -> Result<Vec<PrescriptionItem>, String> {
-    let value = post_json(
+    expected_revision: Option<i64>,
+) -> Result<Prescription, crate::http::RequestError> {
+    let value = crate::http::post_json_typed(
         &format!("/api/prescriptions/{prescription_id}/items/reorder"),
-        json!({ "itemIds": item_ids }),
+        json!({ "itemIds": item_ids, "expectedRevision": expected_revision }),
     )
     .await?;
-    let items = value.get("items").cloned().unwrap_or_else(|| json!([]));
-    serde_json::from_value(items)
-        .map_err(|_| "No se pudo leer el orden de medicamentos.".to_owned())
+    decode_prescription(value)
 }
 
 pub async fn sign_prescription(
     id: &str,
     acknowledge_warnings: bool,
+    expected_revision: Option<i64>,
 ) -> Result<Prescription, String> {
     let value = post_json(
         &format!("/api/prescriptions/{id}/sign"),
-        json!({ "acknowledgeWarnings": acknowledge_warnings }),
+        json!({ "acknowledgeWarnings": acknowledge_warnings, "expectedRevision": expected_revision }),
     )
     .await?;
     serde_json::from_value(value).map_err(|_| "No se pudo leer la receta firmada.".to_owned())
 }
 
-#[cfg(feature = "desktop")]
-pub async fn reconcile_sign_prescription(
-    id: &str,
-    rx_number: i64,
-    rx_block_id: &str,
-    issued_snapshot: &IssuedSnapshot,
-) -> Result<Prescription, String> {
-    let value = post_json(
-        &format!("/api/prescriptions/{id}/sign"),
-        json!({ "acknowledgeWarnings": true, "rxNumber": rx_number, "rxBlockId": rx_block_id, "issuedSnapshot": issued_snapshot }),
-    )
-    .await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer la receta firmada.".to_owned())
-}
 
 pub async fn void_prescription(id: &str, reason: &str) -> Result<Prescription, String> {
     let value = post_json(

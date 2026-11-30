@@ -113,6 +113,12 @@ pub struct RevokeDeviceRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BurnRxBlockRequest {
+    through_number: i32,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TemplateCreateRequest {
     name: String,
     #[serde(default, alias = "owner_type")]
@@ -174,6 +180,8 @@ pub struct ProfileUpdateRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrescriptionCreateRequest {
+    #[serde(default, alias = "prescription_id")]
+    prescription_id: Option<String>,
     #[serde(alias = "patient_id")]
     patient_id: String,
     #[serde(alias = "template_version_id")]
@@ -192,11 +200,16 @@ pub struct PrescriptionCreateRequest {
     warning_signs: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
+    #[serde(default)]
+    seed_template_medications: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrescriptionUpdateRequest {
+    expected_revision: i64,
+    #[serde(default)]
+    operation_id: Option<String>,
     #[serde(default)]
     diagnosis: Option<String>,
     #[serde(default)]
@@ -214,6 +227,9 @@ pub struct PrescriptionUpdateRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrescriptionItemRequest {
+    expected_revision: i64,
+    #[serde(default)]
+    operation_id: Option<String>,
     #[serde(default, alias = "item_id")]
     item_id: Option<String>,
     #[serde(alias = "med_name")]
@@ -237,13 +253,25 @@ pub struct PrescriptionItemRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrescriptionReorderRequest {
+    expected_revision: i64,
+    #[serde(default)]
+    operation_id: Option<String>,
     #[serde(alias = "item_ids")]
     item_ids: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct PrescriptionDeleteItemRequest {
+    expected_revision: i64,
+    #[serde(default)]
+    operation_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PrescriptionSignRequest {
+    expected_revision: i64,
     #[serde(default, alias = "acknowledge_warnings")]
     acknowledge_warnings: bool,
     #[serde(default, alias = "rx_number")]
@@ -357,6 +385,7 @@ fn prescription_json(prescription: &db::Prescription, patient_name: &str) -> Val
         "clinicId": prescription.clinic_id,
         "templateVersionId": prescription.template_version_id,
         "status": prescription.status,
+        "revision": prescription.revision,
         "rxNumber": prescription.rx_number,
         "rxBlockId": prescription.rx_block_id,
         "diagnosis": prescription.diagnosis,
@@ -403,7 +432,7 @@ fn verification_json(code: &db::VerificationCode) -> Value {
     })
 }
 
-fn prescription_detail_json(detail: &service::PrescriptionDetail) -> Value {
+pub(crate) fn prescription_detail_json(detail: &service::PrescriptionDetail) -> Value {
     let mut value = prescription_json(&detail.prescription, &detail.patient_name);
     if let Some(object) = value.as_object_mut() {
         object.insert(
@@ -808,6 +837,7 @@ pub async fn create_prescription(
         &state.pool,
         &actor,
         PrescriptionInput {
+            prescription_id: request.prescription_id,
             patient_id: request.patient_id,
             template_version_id: request.template_version_id,
             client_id: request.client_id,
@@ -817,6 +847,7 @@ pub async fn create_prescription(
             validity_days: request.validity_days,
             warning_signs: request.warning_signs,
             instructions: request.instructions,
+            seed_template_medications: request.seed_template_medications,
         },
     )
     .await?;
@@ -841,11 +872,13 @@ pub async fn update_prescription(
     Json(request): Json<PrescriptionUpdateRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    let prescription = service::update_prescription(
+    let detail = service::update_prescription(
         &state.pool,
         &actor,
         id,
         PrescriptionUpdate {
+            expected_revision: request.expected_revision,
+            operation_id: request.operation_id,
             diagnosis: request.diagnosis,
             validity: request.validity,
             recetario_type: request.recetario_type,
@@ -855,7 +888,6 @@ pub async fn update_prescription(
         },
     )
     .await?;
-    let detail = service::get_prescription(&state.pool, &actor, prescription.id).await?;
     Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
@@ -866,11 +898,13 @@ pub async fn upsert_prescription_item(
     Json(request): Json<PrescriptionItemRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    let item = service::upsert_prescription_item(
+    let detail = service::upsert_prescription_item(
         &state.pool,
         &actor,
         id,
         PrescriptionItemInput {
+            expected_revision: request.expected_revision,
+            operation_id: request.operation_id,
             item_id: request.item_id,
             med_name: request.med_name,
             dose: request.dose,
@@ -883,17 +917,19 @@ pub async fn upsert_prescription_item(
         },
     )
     .await?;
-    Ok(Json(prescription_item_json(&item)).into_response())
+    Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
 pub async fn delete_prescription_item(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path((prescription_id, item_id)): Path<(String, String)>,
+    Json(request): Json<PrescriptionDeleteItemRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    service::delete_prescription_item(&state.pool, &actor, prescription_id, item_id).await?;
-    Ok(Json(json!({ "ok": true })).into_response())
+    let detail = service::delete_prescription_item(&state.pool, &actor, prescription_id, item_id,
+        request.expected_revision, request.operation_id).await?;
+    Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
 pub async fn reorder_prescription_items(
@@ -903,12 +939,31 @@ pub async fn reorder_prescription_items(
     Json(request): Json<PrescriptionReorderRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    let items =
-        service::reorder_prescription_items(&state.pool, &actor, id, request.item_ids).await?;
-    Ok(Json(json!({
-        "items": items.iter().map(prescription_item_json).collect::<Vec<Value>>(),
-    }))
-    .into_response())
+    let detail = service::reorder_prescription_items(&state.pool, &actor, id, request.item_ids,
+        request.expected_revision, request.operation_id).await?;
+    Ok(Json(prescription_detail_json(&detail)).into_response())
+}
+
+pub async fn resolve_prescription_draft(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<service::PrescriptionDraftResolution>,
+) -> Result<Response, AuthError> {
+    let actor = require_actor(&state, &headers).await?;
+    let detail = service::resolve_prescription_draft(&state.pool, &actor, id, request).await?;
+    Ok(Json(prescription_detail_json(&detail)).into_response())
+}
+
+pub async fn burn_rx_block_numbers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<BurnRxBlockRequest>,
+) -> Result<Response, AuthError> {
+    let actor = require_actor(&state, &headers).await?;
+    let block = service::burn_rx_block_numbers(&state.pool, &actor, id, request.through_number).await?;
+    Ok(Json(rx_block_json(&block)).into_response())
 }
 
 pub async fn sign_prescription(
@@ -923,6 +978,7 @@ pub async fn sign_prescription(
         &actor,
         id,
         PrescriptionSignInput {
+            expected_revision: request.expected_revision,
             acknowledge_warnings: request.acknowledge_warnings,
             rx_number: request.rx_number,
             rx_block_id: request.rx_block_id,
@@ -1395,6 +1451,10 @@ pub fn router(state: AppState) -> Router {
             get(get_prescription).put(update_prescription),
         )
         .route(
+            "/api/prescriptions/{id}/draft-resolution",
+            put(resolve_prescription_draft),
+        )
+        .route(
             "/api/prescriptions/{id}/items",
             post(upsert_prescription_item),
         )
@@ -1413,6 +1473,7 @@ pub fn router(state: AppState) -> Router {
             post(supersede_prescription),
         )
         .route("/api/rx/blocks", post(allocate_rx_block))
+        .route("/api/rx/blocks/{id}/burn", post(burn_rx_block_numbers))
         .route("/api/rx/block-status", get(rx_block_status))
         .merge(asset_router)
         .with_state(state)

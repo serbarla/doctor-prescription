@@ -9,6 +9,8 @@ mod desktop_local;
 #[cfg(all(test, feature = "desktop"))]
 mod prescription_cache_authorization_tests;
 #[cfg(all(test, feature = "server"))]
+mod mfa_enforcement_tests;
+#[cfg(all(test, feature = "server"))]
 mod prescription_authorization_tests;
 mod device;
 
@@ -65,7 +67,6 @@ use api::Me;
 use auth::SessionUser;
 use dioxus::prelude::*;
 use dioxus::router::Navigator;
-#[cfg(feature = "desktop")]
 use serde_json::Value;
 
 #[derive(Debug, Clone, Routable, PartialEq)]
@@ -134,6 +135,19 @@ fn main() {
 #[cfg(feature = "server")]
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--recover-mfa") {
+        match auth_server::run_operator_recovery(args).await {
+            Ok(output) => {
+                println!("{output}");
+                return Ok(());
+            }
+            Err(message) => {
+                eprintln!("{message}");
+                std::process::exit(2);
+            }
+        }
+    }
     let addr = dioxus::cli_config::fullstack_address_or_localhost();
     let router = server::router().await?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -178,7 +192,7 @@ fn persist_local_session(token: Option<String>, user: &SessionUser, profile: Opt
 fn restore_local_session() -> Option<(SessionUser, Option<Me>)> {
     let stored = desktop_local::load_local_session()?;
     let user = auth::parse_session_user(&stored.user)?;
-    let profile = stored
+    let profile: Option<Me> = stored
         .profile
         .as_ref()
         .and_then(|value| serde_json::from_value(value.clone()).ok());
@@ -359,65 +373,12 @@ fn populate_local_cache(profile: &Me) {
                     || desktop_local::get_meta(&mut conn, "session_profile").ok().flatten() != session_profile {
                     return;
                 }
-                let mut value = serde_json::json!({
-                    "id": prescription.id,
-                    "patient_id": prescription.patient_id,
-                    "doctor_id": prescription.doctor_id,
-                    "clinic_id": prescription.clinic_id,
-                    "template_version_id": prescription.template_version_id,
-                    "status": prescription.status,
-                    "rx_number": prescription.rx_number,
-                    "rx_block_id": prescription.rx_block_id,
-                    "diagnosis": prescription.diagnosis,
-                    "validity": prescription.validity,
-                    "recetario_type": prescription.recetario_type.as_deref().unwrap_or("ambulatorio"),
-                    "validity_days": prescription.validity_days,
-                    "warning_signs": prescription.warning_signs,
-                    "instructions": prescription.instructions,
-                    "signed_at": prescription.signed_at,
-                    "synced_at": Value::Null,
-                    "voided_at": prescription.voided_at,
-                    "void_reason": prescription.void_reason,
-                    "client_id": prescription.client_id,
-                    "supersedes_id": prescription.supersedes_id,
-                    "created_at": prescription.created_at,
-                    "updated_at": prescription.updated_at,
-                    "created_by": prescription.created_by,
-                });
-                if prescription.status != "draft" {
-                    value["synced_at"] = serde_json::json!("1970-01-01T00:00:00Z");
-                }
-                if let Ok(detail) = api::fetch_prescription(&prescription.id).await {
+                if let Ok(detail) = http::get_json_typed(&format!("/api/prescriptions/{}", prescription.id)).await {
                     if desktop_local::get_meta(&mut conn, "session_token").ok().flatten() != session_token
                         || desktop_local::get_meta(&mut conn, "session_profile").ok().flatten() != session_profile {
                         return;
                     }
-                    value["issued_snapshot"] = serde_json::to_value(&detail.issued_snapshot).unwrap_or(Value::Null);
-                    value["verification"] = serde_json::to_value(&detail.verification).unwrap_or(Value::Null);
-                    if !desktop_local::has_pending_outbox(&mut conn, &prescription.id).unwrap_or(true)
-                        && desktop_local::cache_prescription(&mut conn, &value).is_ok()
-                        && desktop_local::clear_prescription_items(&mut conn, &prescription.id).is_ok()
-                    {
-                        for item in &detail.items {
-                            let item_value = serde_json::json!({
-                                "id": item.id,
-                                "prescription_id": item.prescription_id,
-                                "position": item.position,
-                                "med_name": item.med_name,
-                                "dose": item.dose,
-                                "route": item.route,
-                                "frequency": item.frequency,
-                                "duration": item.duration,
-                                "quantity": item.quantity,
-                                "quantity_number": item.quantity_number,
-                                "notes": item.notes,
-                                "created_at": detail.created_at,
-                                "updated_at": detail.updated_at,
-                                "created_by": actor_id,
-                            });
-                            let _ = desktop_local::cache_prescription_item(&mut conn, &item_value);
-                        }
-                    }
+                    let _ = desktop_local::observe_server_draft(&mut conn, &detail);
                 }
             }
         }
@@ -553,12 +514,18 @@ async fn replay_outbox_row(operation: &str, payload: &serde_json::Value) -> Resu
             Ok(())
         }
         "create_template" => {
-            api::create_template_with_client_id(
+            let client_id = payload_text(payload, "clientId");
+            let created = api::create_template_with_client_id(
                 &payload_text(payload, "name"),
                 &payload_text(payload, "ownerType"),
-                &payload_text(payload, "clientId"),
+                &client_id,
             )
             .await?;
+            if let Ok(mut conn) = desktop_local::open_local_db() {
+                if created.id != client_id {
+                    let _ = desktop_local::reconcile_template_creation(&mut conn, &client_id, &created);
+                }
+            }
             Ok(())
         }
         "publish_template_version" => {
@@ -574,7 +541,7 @@ async fn replay_outbox_row(operation: &str, payload: &serde_json::Value) -> Resu
 }
 
 #[cfg(feature = "desktop")]
-async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<(), http::RequestError> {
+async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<Value, http::RequestError> {
     let id = payload_text(payload, "prescriptionId");
     let path = format!("/api/prescriptions/{id}");
     if matches!(operation, "sign_prescription" | "supersede_prescription")
@@ -586,16 +553,22 @@ async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<
         "diagnosis": payload_text(payload, "diagnosis"),
         "validity": payload_text(payload, "validity"),
         "recetarioType": payload_text(payload, "recetarioType"),
-        "validityDays": payload_number(payload, "validityDays").to_string().parse::<i32>().ok(),
+        "validityDays": payload.get("validityDays"),
         "warningSigns": payload_text(payload, "warningSigns"),
-        "instructions": payload_text(payload, "instructions")
+        "instructions": payload_text(payload, "instructions"),
+        "expectedRevision": payload.get("expectedRevision"),
+        "operationId": payload.get("operationId"),
     });
     let value = match operation {
         "create_prescription" => {
             let mut body = fields();
             body["patientId"] = payload_text(payload, "patientId").into();
+            body["prescriptionId"] = payload_text(payload, "prescriptionId").into();
             body["templateVersionId"] = payload_text(payload, "templateVersionId").into();
             body["clientId"] = payload_text(payload, "clientId").into();
+            if let Some(seed) = payload.get("seedTemplateMedications") {
+                body["seedTemplateMedications"] = seed.clone();
+            }
             http::post_json_typed("/api/prescriptions", body).await?
         }
         "update_prescription" => http::put_json_typed(&path, fields()).await?,
@@ -608,16 +581,24 @@ async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<
                 "frequency": payload_text(payload, "frequency"),
                 "duration": payload_text(payload, "duration"),
                 "quantity": payload_text(payload, "quantity"),
-                "quantityNumber": payload_text(payload, "quantityNumber").trim().parse::<i32>().ok(),
-                "notes": payload_text(payload, "notes")
+                "quantityNumber": payload.get("quantityNumber"),
+                "notes": payload_text(payload, "notes"),
+                "expectedRevision": payload.get("expectedRevision"),
+                "operationId": payload.get("operationId"),
             });
-            let value = http::post_json_typed(&format!("{path}/items"), body).await?;
-            serde_json::from_value::<api::PrescriptionItem>(value)
-                .map_err(|_| http::RequestError::Response("No se pudo leer el medicamento.".to_owned()))?;
-            return Ok(());
+            http::post_json_typed(&format!("{path}/items"), body).await?
         }
+        "delete_prescription_item" => http::delete_json_body(
+            &format!("{path}/items/{}", payload_text(payload, "itemId")),
+            serde_json::json!({"expectedRevision":payload.get("expectedRevision"),"operationId":payload.get("operationId")})
+        ).await?,
+        "reorder_prescription_items" => http::post_json_typed(
+            &format!("{path}/items/reorder"),
+            serde_json::json!({"itemIds":payload.get("itemIds"),"expectedRevision":payload.get("expectedRevision"),"operationId":payload.get("operationId")})
+        ).await?,
         "sign_prescription" => http::post_json_typed(&format!("{path}/sign"), serde_json::json!({
             "acknowledgeWarnings": true,
+            "expectedRevision": payload.get("expectedRevision"),
             "rxNumber": payload_number(payload, "rxNumber"),
             "rxBlockId": payload_text(payload, "rxBlockId"),
             "issuedSnapshot": payload.get("issuedSnapshot"),
@@ -642,9 +623,9 @@ async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<
         desktop_local::apply_issued_snapshot_reconciliation(&mut conn, payload, &value)
             .map_err(http::RequestError::Response)?;
     }
-    serde_json::from_value::<api::Prescription>(value)
+    serde_json::from_value::<api::Prescription>(value.clone())
         .map_err(|_| http::RequestError::Response("No se pudo leer la receta.".to_owned()))?;
-    Ok(())
+    Ok(value)
 }
 
 #[cfg(feature = "desktop")]
@@ -660,6 +641,7 @@ fn finish_prescription_replay(
             let _ = desktop_local::mark_outbox_retry(conn, id, attempts, &error);
             true
         }
+        Err(http::RequestError::DraftConflict { .. }) => false,
         Err(http::RequestError::Response(error)) => {
             let _ = desktop_local::mark_outbox_failed(conn, id, &error);
             false
@@ -669,11 +651,15 @@ fn finish_prescription_replay(
 
 #[cfg(feature = "desktop")]
 async fn drain_outbox() {
+    static DRAIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = DRAIN.lock().await;
     let mut conn = match desktop_local::open_local_db() {
         Ok(conn) => conn,
         Err(_) => return,
     };
+    let _ = reconcile_recovery_numbers().await;
     let rows = desktop_local::pending_outbox_rows(&mut conn).unwrap_or_default();
+    let mut blocked_prescriptions = std::collections::HashSet::new();
     for row in rows {
         let id = row
             .get("id")
@@ -710,9 +696,39 @@ async fn drain_outbox() {
             }
         }
         if operation.contains("prescription") {
-            let result = replay_prescription_outbox(&operation, &payload).await;
-            if finish_prescription_replay(&mut conn, &id, attempts, result) {
-                return;
+            let prescription_id = payload_text(&payload, "prescriptionId");
+            if blocked_prescriptions.contains(&prescription_id) { continue; }
+            let current = match http::get_json_typed(&format!("/api/prescriptions/{prescription_id}")).await {
+                Ok(current) => current,
+                Err(http::RequestError::Network(_)) => return,
+                Err(_) if operation == "create_prescription" => Value::Null,
+                Err(error) => {
+                    let _ = desktop_local::mark_outbox_failed(&mut conn, &id, error.message());
+                    blocked_prescriptions.insert(prescription_id);
+                    continue;
+                }
+            };
+            let prepared = match desktop_local::prepare_draft_replay(&mut conn, &row, &current) {
+                Ok(Some(prepared)) => prepared,
+                _ => continue,
+            };
+            let payload = prepared.get("payloadJson").and_then(Value::as_str)
+                .and_then(|text| serde_json::from_str::<Value>(text).ok()).unwrap_or(Value::Null);
+            match replay_prescription_outbox(&operation, &payload).await {
+                Ok(response) => {
+                    if desktop_local::acknowledge_draft_replay(&mut conn, &prepared, &response).is_err() {
+                        return;
+                    }
+                }
+                Err(http::RequestError::DraftConflict { current, .. }) => {
+                    let _ = desktop_local::record_draft_conflict(&mut conn, &prescription_id, &current);
+                }
+                Err(error) => {
+                    blocked_prescriptions.insert(prescription_id);
+                    if finish_prescription_replay(&mut conn, &id, attempts, Err(error)) {
+                        return;
+                    }
+                }
             }
             continue;
         }
@@ -960,7 +976,19 @@ async fn sign_prescription_dispatch(
     fallback: Option<(api::Prescription, Me)>,
 ) -> Result<api::Prescription, String> {
     if http::is_server_reachable().await {
-        return api::sign_prescription(id, acknowledge_warnings).await;
+        let revision = fallback.as_ref().map(|(prescription, _)| prescription.revision)
+            .ok_or_else(|| "Vuelve a abrir la receta antes de firmar.".to_owned())?;
+        #[cfg(feature = "desktop")]
+        {
+            let mut conn = desktop_local::open_local_db()?;
+            if desktop_local::draft_conflict_state(&mut conn, id)?.is_some_and(|state| {
+                matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "legacy_review" | "resolving" | "recovery"))
+            }) {
+                return Err("Resuelve el conflicto y revisa el borrador antes de firmar.".to_owned());
+            }
+            reconcile_recovery_numbers().await?;
+        }
+        return api::sign_prescription(id, acknowledge_warnings, revision).await;
     }
     #[cfg(feature = "desktop")]
     {
@@ -1033,6 +1061,227 @@ async fn update_patient_dispatch(
         let _ = fallback;
         Err("Sin conexión.".to_owned())
     }
+}
+
+#[cfg(feature = "desktop")]
+fn cache_template_value(template: &api::Template) -> Value {
+    serde_json::json!({
+        "id": template.id,
+        "owner_type": template.owner_type,
+        "owner_id": template.owner_id,
+        "name": template.name,
+        "current_version_id": template.current_version_id,
+        "status": template.status,
+        "client_id": Value::Null,
+        "created_at": template.created_at,
+        "updated_at": template.updated_at,
+        "created_by": Value::Null,
+    })
+}
+
+#[cfg(feature = "desktop")]
+fn cache_version_value(template_id: &str, version: &api::TemplateVersion) -> Value {
+    serde_json::json!({
+        "id": version.id,
+        "template_id": template_id,
+        "version_no": version.version_no,
+        "doc_json": version.doc_json,
+        "variables_spec": version.variables_spec,
+        "theme": version.theme,
+        "status": version.status,
+        "created_at": version.created_at,
+        "updated_at": version.updated_at,
+        "created_by": Value::Null,
+    })
+}
+
+#[cfg(feature = "desktop")]
+fn cache_template_for_offline(conn: &mut diesel::sqlite::SqliteConnection, template: &api::Template) {
+    let _ = desktop_local::cache_template(conn, &cache_template_value(template));
+    let mut versions = template.versions.clone();
+    if let Some(current) = template.current_version.as_ref() {
+        if !versions.iter().any(|version| version.id == current.id) {
+            versions.push(current.clone());
+        }
+    }
+    for version in &versions {
+        let _ = desktop_local::cache_template_version(
+            conn,
+            &cache_version_value(&template.id, version),
+        );
+        let _ = desktop_local::upsert_pinned_assets(
+            conn,
+            &version.id,
+            &desktop_local::doc_asset_ids(&version.doc_json),
+        );
+    }
+}
+
+#[cfg(feature = "desktop")]
+fn local_draft_for(template_id: &str) -> Option<desktop_local::LocalTemplateDraft> {
+    let mut conn = desktop_local::open_local_db().ok()?;
+    desktop_local::load_template_draft(&mut conn, template_id)
+        .ok()
+        .flatten()
+}
+
+#[cfg(feature = "desktop")]
+fn is_transport_error(error: &str) -> bool {
+    error.starts_with("No se pudo contactar")
+        || error.starts_with("No se pudo leer la respuesta")
+        || error.starts_with("La solicitud falló")
+}
+
+#[cfg(feature = "desktop")]
+async fn save_local_template_to_server(
+    template: &api::Template,
+    profile: &Me,
+) -> Result<(String, api::TemplateVersion), String> {
+    let draft = local_draft_for(&template.id)
+        .ok_or_else(|| "No hay un borrador local para guardar.".to_owned())?;
+    if draft.actor_id != profile.profile.id {
+        return Err("El borrador local pertenece a otra sesión.".to_owned());
+    }
+    let (link, client_created) = {
+        let mut conn = desktop_local::open_local_db()?;
+        (
+            desktop_local::server_template_link(&mut conn, &draft.template_id)?,
+            desktop_local::local_template_is_client_created(&mut conn, &draft.template_id)?,
+        )
+    };
+    let server_template_id = match link {
+        Some(id) => id,
+        None if client_created => {
+            let created = api::create_template_with_client_id(
+                &template.name,
+                &template.owner_type,
+                &template.id,
+            )
+            .await
+            .map_err(|error| {
+                if is_transport_error(&error) {
+                    "Sin conexión. El borrador local se conserva.".to_owned()
+                } else {
+                    error
+                }
+            })?;
+            if let Ok(mut conn) = desktop_local::open_local_db() {
+                let _ = desktop_local::reconcile_template_creation(
+                    &mut conn,
+                    &template.id,
+                    &created,
+                );
+            }
+            created.id
+        }
+        None => template.id.clone(),
+    };
+    let current = api::fetch_template(&server_template_id)
+        .await
+        .map_err(|error| {
+            if is_transport_error(&error) {
+                "Sin conexión. El borrador local se conserva.".to_owned()
+            } else {
+                error
+            }
+        })?;
+    if current.status == "archived" {
+        return Err(
+            "La plantilla está archivada en el servidor. El borrador local se conserva.".to_owned(),
+        );
+    }
+    let version = match draft.base_version_id.as_deref() {
+        Some(base_id) => {
+            let found = current
+                .versions
+                .iter()
+                .find(|version| version.id == base_id)
+                .ok_or_else(|| {
+                    "El borrador del servidor ya no está disponible. El borrador local se conserva."
+                        .to_owned()
+                })?;
+            if draft.base_updated_at.as_deref() != Some(found.updated_at.as_str()) {
+                return Err(
+                    "El borrador del servidor cambió desde tu copia local. Conserva tu copia y revisa antes de volver a guardar."
+                        .to_owned(),
+                );
+            }
+            match found.status.as_str() {
+                "draft" => {
+                    api::update_template_version(
+                        &server_template_id,
+                        base_id,
+                        &draft.doc_json,
+                        &draft.theme,
+                    )
+                    .await
+                }
+                "published" => {
+                    if current.current_version_id.as_deref() != Some(base_id) {
+                        return Err(
+                            "La versión vigente del servidor cambió desde tu copia local. Conserva tu copia y revisa antes de volver a guardar."
+                                .to_owned(),
+                        );
+                    }
+                    if current
+                        .versions
+                        .iter()
+                        .any(|version| version.status == "draft")
+                    {
+                        return Err(
+                            "El servidor ya tiene un borrador distinto. Conserva tu copia local y revisa la versión."
+                                .to_owned(),
+                        );
+                    }
+                    api::create_template_version(
+                        &server_template_id,
+                        &draft.doc_json,
+                        &draft.theme,
+                    )
+                    .await
+                }
+                _ => Err(
+                    "El borrador del servidor se publicó o archivó. El borrador local se conserva."
+                        .to_owned(),
+                ),
+            }
+        }
+        None => {
+            if current
+                .versions
+                .iter()
+                .any(|version| version.status == "draft")
+            {
+                return Err(
+                    "El servidor ya tiene un borrador distinto. Conserva tu copia local y revisa la versión."
+                        .to_owned(),
+                );
+            }
+            api::create_template_version(&server_template_id, &draft.doc_json, &draft.theme).await
+        }
+    }
+    .map_err(|error| {
+        if is_transport_error(&error) {
+            "Sin conexión. El borrador local se conserva.".to_owned()
+        } else {
+            error
+        }
+    })?;
+    {
+        let mut conn = desktop_local::open_local_db()?;
+        desktop_local::mark_template_draft_synced(
+            &mut conn,
+            &draft.template_id,
+            &server_template_id,
+            &version.id,
+            &version.updated_at,
+        )?;
+        let _ = desktop_local::cache_template_version(
+            &mut conn,
+            &cache_version_value(&server_template_id, &version),
+        );
+    }
+    Ok((server_template_id, version))
 }
 
 #[cfg(feature = "desktop")]
@@ -1523,7 +1772,47 @@ fn AuthPage() -> Element {
     let mut submitting = use_signal(|| false);
     let mut mfa_ticket = use_signal(String::new);
     let mut mfa_code = use_signal(String::new);
+    let mut mfa_setup_ticket = use_signal(String::new);
+    let mut mfa_secret = use_signal(String::new);
+    let mut mfa_uri = use_signal(String::new);
+    let mut recovery_codes = use_signal(Vec::<String>::new);
+    let mut recovery_mode = use_signal(|| false);
+    let mut recovery_code = use_signal(String::new);
     let current = user();
+
+    if !recovery_codes().is_empty() {
+        return rsx! {
+            PageShell { id: "auth-page".to_owned(),
+                div { class: "ui-auth-shell",
+                    div { class: "ui-auth-head",
+                        h1 { class: "ui-auth-title", "Guarda tus códigos de recuperación" }
+                    }
+                    Card {
+                        div { class: "ui-stack",
+                            HintText { text: "Estos códigos se muestran una sola vez. Guárdalos en un lugar seguro y sin conexión. Si los pierdes, la recuperación requiere verificación de identidad fuera de línea.".to_owned() }
+                            pre { class: "ui-break",
+                                for code in recovery_codes() {
+                                    "{code}\n"
+                                }
+                            }
+                            HintText { text: "Cada código funciona una sola vez. No los compartas ni los guardes en este equipo.".to_owned() }
+                            ActionRow {
+                                Button {
+                                    variant: ButtonVariant::Primary,
+                                    onclick: move |_| {
+                                        recovery_codes.set(Vec::new());
+                                        navigator.push(Route::Dashboard {});
+                                    },
+                                    "He guardado mis códigos"
+                                }
+                            }
+                        }
+                    }
+                }
+                Footer { surface: FooterSurface::Auth }
+            }
+        };
+    }
 
     if let Some(session) = current {
         return rsx! {
@@ -1562,6 +1851,48 @@ fn AuthPage() -> Element {
         };
     }
 
+    let apply_session = move |value: Value| async move {
+        #[cfg(feature = "desktop")]
+        let token = http::current_session_token();
+        #[cfg(not(feature = "desktop"))]
+        let token: Option<String> = None;
+        let codes = auth::recovery_codes(&value);
+        let from_response = auth::parse_session_user(&value);
+        let refreshed = auth::fetch_session().await;
+        let session = refreshed.or(from_response);
+        let profile = match session {
+            Some(_) => {
+                let _ = api::register_current_device().await;
+                api::fetch_me().await.ok()
+            }
+            None => None,
+        };
+        if let Some(found) = &session {
+            #[cfg(feature = "desktop")]
+            persist_local_session(token.clone(), found, profile.as_ref());
+            #[cfg(not(feature = "desktop"))]
+            {
+                let _ = found;
+                let _ = &token;
+            }
+        }
+        actor.set(profile);
+        user.set(session.clone());
+        checked.set(true);
+        submitting.set(false);
+        if session.is_none() {
+            error.set("No se pudo iniciar la sesión.".to_string());
+            return;
+        }
+        if !codes.is_empty() {
+            recovery_codes.set(codes);
+            mfa_ticket.set(String::new());
+            mfa_setup_ticket.set(String::new());
+            return;
+        }
+        navigator.push(Route::Dashboard {});
+    };
+
     let submit = move |_| {
         if submitting() {
             return;
@@ -1586,6 +1917,16 @@ fn AuthPage() -> Element {
             };
             match result {
                 Ok(value) => {
+                    if auth::is_mfa_setup_required(&value) {
+                        if let Some(ticket) = auth::mfa_setup_ticket(&value) {
+                            mfa_setup_ticket.set(ticket);
+                            mfa_secret.set(String::new());
+                            mfa_uri.set(String::new());
+                            mfa_code.set(String::new());
+                        }
+                        submitting.set(false);
+                        return;
+                    }
                     if auth::is_mfa_required(&value) {
                         if let Some(ticket) = auth::mfa_ticket(&value) {
                             mfa_ticket.set(ticket);
@@ -1593,38 +1934,7 @@ fn AuthPage() -> Element {
                         submitting.set(false);
                         return;
                     }
-                    #[cfg(feature = "desktop")]
-                    let token = http::current_session_token();
-                    #[cfg(not(feature = "desktop"))]
-                    let token: Option<String> = None;
-                    let from_response = auth::parse_session_user(&value);
-                    let refreshed = auth::fetch_session().await;
-                    let session = refreshed.or(from_response);
-                    let profile = match session {
-                        Some(_) => {
-                            let _ = api::register_current_device().await;
-                            api::fetch_me().await.ok()
-                        }
-                        None => None,
-                    };
-                    if let Some(found) = &session {
-                        #[cfg(feature = "desktop")]
-                        persist_local_session(token.clone(), found, profile.as_ref());
-                        #[cfg(not(feature = "desktop"))]
-                        {
-                            let _ = found;
-                            let _ = &token;
-                        }
-                    }
-                    actor.set(profile);
-                    user.set(session.clone());
-                    checked.set(true);
-                    submitting.set(false);
-                    if session.is_some() {
-                        navigator.push(Route::Dashboard {});
-                    } else {
-                        error.set("No se pudo iniciar la sesión.".to_string());
-                    }
+                    apply_session(value).await;
                 }
                 Err(message) => {
                     submitting.set(false);
@@ -1649,38 +1959,110 @@ fn AuthPage() -> Element {
         spawn(async move {
             match auth::verify_mfa(&ticket, &code).await {
                 Ok(value) => {
-                    #[cfg(feature = "desktop")]
-                    let token = http::current_session_token();
-                    #[cfg(not(feature = "desktop"))]
-                    let token: Option<String> = None;
-                    let from_response = auth::parse_session_user(&value);
-                    let refreshed = auth::fetch_session().await;
-                    let session = refreshed.or(from_response);
-                    let profile = match session {
-                        Some(_) => {
-                            let _ = api::register_current_device().await;
-                            api::fetch_me().await.ok()
-                        }
-                        None => None,
-                    };
-                    if let Some(found) = &session {
-                        #[cfg(feature = "desktop")]
-                        persist_local_session(token.clone(), found, profile.as_ref());
-                        #[cfg(not(feature = "desktop"))]
-                        {
-                            let _ = found;
-                            let _ = &token;
-                        }
-                    }
-                    actor.set(profile);
-                    user.set(session.clone());
-                    checked.set(true);
+                    apply_session(value).await;
+                }
+                Err(message) => {
                     submitting.set(false);
-                    if session.is_some() {
-                        navigator.push(Route::Dashboard {});
-                    } else {
-                        error.set("No se pudo iniciar la sesión.".to_string());
+                    error.set(message);
+                }
+            }
+        });
+    };
+
+    let start_enrollment = move |_| {
+        if submitting() {
+            return;
+        }
+        let ticket = mfa_setup_ticket();
+        if ticket.is_empty() {
+            return;
+        }
+        error.set(String::new());
+        submitting.set(true);
+        spawn(async move {
+            match auth::enroll_mfa(&ticket).await {
+                Ok(value) => {
+                    if let Some(secret) = http::string_field(&value, &["secret"]) {
+                        mfa_secret.set(secret);
                     }
+                    if let Some(uri) = http::string_field(&value, &["uri"]) {
+                        mfa_uri.set(uri);
+                    }
+                    submitting.set(false);
+                }
+                Err(message) => {
+                    submitting.set(false);
+                    error.set(message);
+                }
+            }
+        });
+    };
+
+    let confirm_enrollment = move |_| {
+        if submitting() {
+            return;
+        }
+        let ticket = mfa_setup_ticket();
+        let code = mfa_code().trim().to_string();
+        if ticket.is_empty() || code.is_empty() {
+            error.set("Ingresa el código de verificación.".to_string());
+            return;
+        }
+        error.set(String::new());
+        submitting.set(true);
+        spawn(async move {
+            match auth::confirm_mfa(&ticket, &code).await {
+                Ok(value) => {
+                    apply_session(value).await;
+                }
+                Err(message) => {
+                    submitting.set(false);
+                    error.set(message);
+                }
+            }
+        });
+    };
+
+    let cancel_enrollment = move |_| {
+        let ticket = mfa_setup_ticket();
+        if !ticket.is_empty() {
+            spawn(async move {
+                let _ = auth::cancel_mfa(&ticket).await;
+            });
+        }
+        mfa_setup_ticket.set(String::new());
+        mfa_secret.set(String::new());
+        mfa_uri.set(String::new());
+        mfa_code.set(String::new());
+        error.set(String::new());
+    };
+
+    let recover = move |_| {
+        if submitting() {
+            return;
+        }
+        let email_value = email().trim().to_string();
+        let password_value = password();
+        let code_value = recovery_code().trim().to_string();
+        if email_value.is_empty() || password_value.is_empty() || code_value.is_empty() {
+            error.set("Completa todos los campos.".to_string());
+            return;
+        }
+        error.set(String::new());
+        submitting.set(true);
+        spawn(async move {
+            match auth::recover_mfa(&email_value, &password_value, &code_value).await {
+                Ok(value) => {
+                    if let Some(ticket) = auth::mfa_setup_ticket(&value) {
+                        mfa_setup_ticket.set(ticket);
+                    }
+                    recovery_mode.set(false);
+                    recovery_code.set(String::new());
+                    password.set(String::new());
+                    mfa_secret.set(String::new());
+                    mfa_uri.set(String::new());
+                    mfa_code.set(String::new());
+                    submitting.set(false);
                 }
                 Err(message) => {
                     submitting.set(false);
@@ -1701,10 +2083,177 @@ fn AuthPage() -> Element {
             div { class: "ui-auth-shell",
                 div { class: "ui-auth-head",
                     h1 { class: "ui-auth-title",
-                        if sign_up_mode() { "Crea tu cuenta" } else { "Bienvenido de nuevo" }
+                        if !mfa_setup_ticket().is_empty() || recovery_mode() {
+                            "Protege tu cuenta"
+                        } else if sign_up_mode() {
+                            "Crea tu cuenta"
+                        } else {
+                            "Bienvenido de nuevo"
+                        }
                     }
                 }
-                if mfa_ticket().is_empty() {
+                if !mfa_setup_ticket().is_empty() {
+                    Card {
+                        div { class: "ui-stack",
+                            HintText { text: "La verificación en dos pasos es obligatoria para tu rol. Debes configurarla antes de continuar.".to_owned() }
+                            if mfa_secret().is_empty() {
+                                ActionRow {
+                                    Button {
+                                        variant: ButtonVariant::Primary,
+                                        disabled: submitting(),
+                                        loading: submitting(),
+                                        onclick: start_enrollment,
+                                        if submitting() { "Procesando..." } else { "Comenzar configuración" }
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Secondary,
+                                        disabled: submitting(),
+                                        onclick: cancel_enrollment,
+                                        "Cancelar"
+                                    }
+                                }
+                            } else {
+                                p { class: "ui-break", "Secreto: {mfa_secret}" }
+                                p { class: "ui-break", "URI: {mfa_uri}" }
+                                HintText { text: "Escanea el URI o copia el secreto en tu aplicación de autenticación. Estos datos se muestran una sola vez.".to_owned() }
+                                TextField {
+                                    label: "Código de verificación".to_owned(),
+                                    value: mfa_code(),
+                                    oninput: move |next| mfa_code.set(next),
+                                    placeholder: String::new(),
+                                    hint: None,
+                                    error: None,
+                                    autocomplete: "one-time-code".to_owned(),
+                                    spellcheck: false,
+                                    required: false,
+                                    disabled: false,
+                                    readonly: false,
+                                    min: None,
+                                    max: None,
+                                    step: None,
+                                    wide: true,
+                                    hide_label: false,
+                                }
+                                ActionRow {
+                                    Button {
+                                        variant: ButtonVariant::Primary,
+                                        disabled: submitting() || mfa_code().trim().is_empty(),
+                                        loading: submitting(),
+                                        onclick: confirm_enrollment,
+                                        if submitting() { "Procesando..." } else { "Confirmar activación" }
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Secondary,
+                                        disabled: submitting(),
+                                        onclick: cancel_enrollment,
+                                        "Cancelar"
+                                    }
+                                }
+                            }
+                            if !error().is_empty() {
+                                ErrorText { text: error() }
+                            }
+                        }
+                    }
+                } else if !mfa_ticket().is_empty() {
+                    Card {
+                        FormGrid { columns: FormColumns::One,
+                            TextField {
+                                label: "Código de verificación".to_owned(),
+                                value: mfa_code(),
+                                oninput: move |next| mfa_code.set(next),
+                                placeholder: String::new(),
+                                hint: None,
+                                error: None,
+                                autocomplete: "one-time-code".to_owned(),
+                                spellcheck: false,
+                                required: false,
+                                disabled: false,
+                                readonly: false,
+                                min: None,
+                                max: None,
+                                step: None,
+                                wide: true,
+                                hide_label: false,
+                            }
+                        }
+                        if !error().is_empty() {
+                            ErrorText { text: error() }
+                        }
+                        ActionRow {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                disabled: submitting(),
+                                loading: submitting(),
+                                onclick: verify_mfa,
+                                if submitting() {
+                                    "Procesando..."
+                                } else {
+                                    "Verificar código"
+                                }
+                            }
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    mfa_ticket.set(String::new());
+                                    error.set(String::new());
+                                },
+                                "Volver"
+                            }
+                        }
+                    }
+                } else if recovery_mode() {
+                    Card {
+                        div { class: "ui-stack",
+                            HintText { text: "Usa uno de los códigos de recuperación que guardaste al activar la verificación. Se consumirá y deberás configurar un nuevo autenticador.".to_owned() }
+                            FormGrid { columns: FormColumns::One,
+                                TextField {
+                                    label: "Correo".to_owned(),
+                                    value: email(),
+                                    oninput: move |next| email.set(next),
+                                    input_type: "email".to_owned(),
+                                    autocomplete: "email".to_owned(),
+                                }
+                                TextField {
+                                    label: "Contraseña".to_owned(),
+                                    value: password(),
+                                    oninput: move |next| password.set(next),
+                                    input_type: "password".to_owned(),
+                                    autocomplete: "current-password".to_owned(),
+                                }
+                                TextField {
+                                    label: "Código de recuperación".to_owned(),
+                                    value: recovery_code(),
+                                    oninput: move |next| recovery_code.set(next),
+                                    autocomplete: "one-time-code".to_owned(),
+                                }
+                            }
+                            if !error().is_empty() {
+                                ErrorText { text: error() }
+                            }
+                            ActionRow {
+                                Button {
+                                    variant: ButtonVariant::Primary,
+                                    disabled: submitting(),
+                                    loading: submitting(),
+                                    onclick: recover,
+                                    if submitting() { "Procesando..." } else { "Usar código de recuperación" }
+                                }
+                                Button {
+                                    variant: ButtonVariant::Secondary,
+                                    disabled: submitting(),
+                                    onclick: move |_| {
+                                        recovery_mode.set(false);
+                                        recovery_code.set(String::new());
+                                        error.set(String::new());
+                                    },
+                                    "Volver"
+                                }
+                            }
+                        }
+                    }
+                } else {
                     div { class: "ui-segmented", aria_label: "Tipo de acceso",
                         Button {
                             variant: ButtonVariant::Ghost,
@@ -1805,53 +2354,16 @@ fn AuthPage() -> Element {
                                     "Iniciar sesión"
                                 }
                             }
-                        }
-                    }
-                } else {
-                    Card {
-                        FormGrid { columns: FormColumns::One,
-                            TextField {
-                                label: "Código de verificación".to_owned(),
-                                value: mfa_code(),
-                                oninput: move |next| mfa_code.set(next),
-                                placeholder: String::new(),
-                                hint: None,
-                                error: None,
-                                autocomplete: "one-time-code".to_owned(),
-                                spellcheck: false,
-                                required: false,
-                                disabled: false,
-                                readonly: false,
-                                min: None,
-                                max: None,
-                                step: None,
-                                wide: true,
-                                hide_label: false,
-                            }
-                        }
-                        if !error().is_empty() {
-                            ErrorText { text: error() }
-                        }
-                        ActionRow {
-                            Button {
-                                variant: ButtonVariant::Primary,
-                                disabled: submitting(),
-                                loading: submitting(),
-                                onclick: verify_mfa,
-                                if submitting() {
-                                    "Procesando..."
-                                } else {
-                                    "Verificar código"
+                            if !sign_up_mode() {
+                                Button {
+                                    variant: ButtonVariant::Ghost,
+                                    disabled: submitting(),
+                                    onclick: move |_| {
+                                        recovery_mode.set(true);
+                                        error.set(String::new());
+                                    },
+                                    "¿Perdiste tu autenticador?"
                                 }
-                            }
-                            Button {
-                                variant: ButtonVariant::Secondary,
-                                disabled: submitting(),
-                                onclick: move |_| {
-                                    mfa_ticket.set(String::new());
-                                    error.set(String::new());
-                                },
-                                "Volver"
                             }
                         }
                     }
@@ -2949,11 +3461,8 @@ fn SettingsProfile() -> Element {
     let mut message = use_signal(String::new);
     let mut saving = use_signal(|| false);
     let mut mfa_enabled = use_signal(|| false);
-    let mut mfa_secret = use_signal(String::new);
-    let mut mfa_uri = use_signal(String::new);
-    let mut mfa_code = use_signal(String::new);
     let mut mfa_message = use_signal(String::new);
-    let mut mfa_password = use_signal(String::new);
+    let mut mfa_codes = use_signal(Vec::<String>::new);
     let mut current_password = use_signal(String::new);
     let mut new_password = use_signal(String::new);
     let mut password_message = use_signal(String::new);
@@ -3108,38 +3617,35 @@ fn SettingsProfile() -> Element {
                     SectionCard { title: "Verificación en dos pasos".to_owned(), description: None,
                         HintText {
                             text: if mfa_enabled() {
-                                "Activada. Se pedirá el código al iniciar sesión.".to_owned()
+                                "Activada. Es obligatoria para tu rol y se pedirá el código en cada inicio de sesión.".to_owned()
                             } else {
-                                "Sin activar. Actívala para proteger tu cuenta.".to_owned()
+                                "Obligatoria para tu rol. Cierra sesión y vuelve a entrar para configurarla antes de usar la aplicación.".to_owned()
                             }
                         }
-                        if !mfa_secret().is_empty() {
-                            p { class: "ui-break", "Secreto: {mfa_secret}" }
-                            p { class: "ui-break", "URI: {mfa_uri}" }
-                            TextField {
-                                label: "Código de 6 dígitos".to_owned(),
-                                value: mfa_code(),
-                                oninput: move |next| mfa_code.set(next),
-                                autocomplete: "one-time-code".to_owned(),
-                                inputmode: Some("numeric".to_owned()),
+                        if mfa_enabled() {
+                            HintText { text: "Los códigos de recuperación permiten volver a entrar si pierdes el autenticador. Regenerarlos invalida todos los códigos anteriores.".to_owned() }
+                            if !mfa_codes().is_empty() {
+                                pre { class: "ui-break",
+                                    for code in mfa_codes() {
+                                        "{code}\n"
+                                    }
+                                }
+                                HintText { text: "Se muestran una sola vez. Guárdalos sin conexión y no los compartas.".to_owned() }
                             }
                             ActionRow {
                                 Button {
                                     variant: ButtonVariant::Secondary,
-                                    disabled: mfa_code().trim().is_empty() || mfa_busy() == "confirm",
+                                    disabled: mfa_busy() == "codes",
                                     onclick: move |_| {
-                                        if mfa_code().trim().is_empty() || mfa_busy() == "confirm" {
+                                        if mfa_busy() == "codes" {
                                             return;
                                         }
-                                        mfa_busy.set("confirm".to_string());
+                                        mfa_busy.set("codes".to_string());
                                         spawn(async move {
-                                            match auth::confirm_mfa(&mfa_code()).await {
-                                                Ok(_) => {
-                                                    mfa_enabled.set(true);
-                                                    mfa_secret.set(String::new());
-                                                    mfa_uri.set(String::new());
-                                                    mfa_code.set(String::new());
-                                                    mfa_message.set("Verificación activada.".to_string());
+                                            match auth::regenerate_recovery_codes().await {
+                                                Ok(codes) => {
+                                                    mfa_codes.set(codes);
+                                                    mfa_message.set("Nuevos códigos de recuperación generados.".to_string());
                                                     mfa_message_error.set(false);
                                                 }
                                                 Err(error) => {
@@ -3150,70 +3656,7 @@ fn SettingsProfile() -> Element {
                                             mfa_busy.set(String::new());
                                         });
                                     },
-                                    if mfa_busy() == "confirm" { "Confirmando..." } else { "Confirmar activación" }
-                                }
-                            }
-                        } else if mfa_enabled() {
-                            TextField {
-                                label: "Contraseña para desactivar".to_owned(),
-                                value: mfa_password(),
-                                oninput: move |next| mfa_password.set(next),
-                                input_type: "password".to_owned(),
-                                autocomplete: "current-password".to_owned(),
-                            }
-                            ActionRow {
-                                Button {
-                                    variant: ButtonVariant::Danger,
-                                    disabled: mfa_password().trim().is_empty() || mfa_busy() == "disable",
-                                    onclick: move |_| {
-                                        if mfa_password().trim().is_empty() || mfa_busy() == "disable" {
-                                            return;
-                                        }
-                                        mfa_busy.set("disable".to_string());
-                                        spawn(async move {
-                                            match auth::disable_mfa(&mfa_password()).await {
-                                                Ok(_) => {
-                                                    mfa_enabled.set(false);
-                                                    mfa_password.set(String::new());
-                                                    mfa_message.set("Verificación desactivada.".to_string());
-                                                    mfa_message_error.set(false);
-                                                }
-                                                Err(error) => {
-                                                    mfa_message.set(error);
-                                                    mfa_message_error.set(true);
-                                                }
-                                            }
-                                            mfa_busy.set(String::new());
-                                        });
-                                    },
-                                    if mfa_busy() == "disable" { "Desactivando..." } else { "Desactivar verificación" }
-                                }
-                            }
-                        } else {
-                            ActionRow {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    onclick: move |_| {
-                                        spawn(async move {
-                                            match auth::enroll_mfa().await {
-                                                Ok(value) => {
-                                                    if let Some(secret) = http::string_field(&value, &["secret"]) {
-                                                        mfa_secret.set(secret);
-                                                    }
-                                                    if let Some(uri) = http::string_field(&value, &["uri"]) {
-                                                        mfa_uri.set(uri);
-                                                    }
-                                                    mfa_message.set("Escanea el URI o copia el secreto en tu app de autenticación.".to_string());
-                                                    mfa_message_error.set(false);
-                                                }
-                                                Err(error) => {
-                                                    mfa_message.set(error);
-                                                    mfa_message_error.set(true);
-                                                }
-                                            }
-                                        });
-                                    },
-                                    "Activar verificación"
+                                    if mfa_busy() == "codes" { "Generando..." } else { "Regenerar códigos de recuperación" }
                                 }
                             }
                         }
@@ -4601,12 +5044,33 @@ fn Templates() -> Element {
             return;
         }
         spawn(async move {
-            match api::fetch_templates().await {
-                Ok(rows) => {
-                    message.set(String::new());
-                    templates.set(rows);
+            match http::get_json_typed("/api/templates").await {
+                Ok(value) => match serde_json::from_value::<Vec<api::Template>>(value["templates"].clone()) {
+                    Ok(rows) => {
+                        message.set(String::new());
+                        templates.set(rows);
+                    }
+                    Err(_) => message.set("No se pudo leer la lista de plantillas.".to_owned()),
+                },
+                Err(error) => {
+                    #[cfg(feature = "desktop")]
+                    if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                        match desktop_local::list_templates(&mut conn).and_then(|rows| {
+                            rows.into_iter()
+                                .map(|row| serde_json::from_value(row).map_err(|error| error.to_string()))
+                                .collect::<Result<Vec<api::Template>, String>>()
+                        }) {
+                            Ok(rows) => {
+                                templates.set(rows);
+                                message.set(String::new());
+                                loaded.set(true);
+                                return;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    message.set("No se pudo cargar la lista de plantillas.".to_owned());
                 }
-                Err(_) => message.set("No se pudo cargar la lista de plantillas.".to_owned()),
             }
             loaded.set(true);
         });
@@ -4902,6 +5366,13 @@ fn TemplateEdit(id: String) -> Element {
     let mut archiving = use_signal(|| false);
     let mut message = use_signal(String::new);
     let mut generation = use_signal(|| 0);
+    let mut local_unsynced = use_signal(|| false);
+    let mut local_doc = use_signal(|| None::<String>);
+    let mut local_margin_mm = use_signal(|| None::<u32>);
+    let mut local_base_version = use_signal(|| None::<String>);
+    let mut local_base_updated_at = use_signal(|| None::<String>);
+    let mut local_base_status = use_signal(|| None::<String>);
+    let mut saving_server = use_signal(|| false);
     let load_id = id.clone();
     let template_id = id.clone();
 
@@ -4924,59 +5395,79 @@ fn TemplateEdit(id: String) -> Element {
                         .find(|version| version.status == "draft")
                         .map(|version| version.id.clone());
                     saved_draft.set(draft);
+                    #[cfg(feature = "desktop")]
+                    if let Ok(mut conn) = desktop_local::open_local_db() {
+                        cache_template_for_offline(&mut conn, &found);
+                        if let Ok(Some(draft)) =
+                            desktop_local::load_template_draft(&mut conn, &load_id)
+                        {
+                            local_unsynced.set(draft.unsynced);
+                            local_margin_mm
+                                .set(Some(forms::template_theme_margin(Some(&draft.theme))));
+                            local_doc.set(Some(draft.doc_json));
+                            local_base_version.set(draft.base_version_id);
+                            local_base_updated_at.set(draft.base_updated_at);
+                            local_base_status.set(draft.base_status);
+                        }
+                    }
                     template.set(Some(found));
                 }
                 Err(error) => {
                     #[cfg(feature = "desktop")]
                     if let Ok(mut conn) = desktop_local::open_local_db() {
-                        if let Ok(found) = desktop_local::list_templates(&mut conn) {
-                            for value in found {
-                                if value.get("id").and_then(Value::as_str) != Some(load_id.as_str())
-                                {
-                                    continue;
-                                }
-                                if let Ok(mut mapped) =
-                                    serde_json::from_value::<api::Template>(value)
-                                {
-                                    if mapped.versions.is_empty() {
-                                        if let Ok(versions) = desktop_local::list_template_versions(
-                                            &mut conn, &load_id,
-                                        ) {
-                                            for version in versions {
-                                                let version_id = version
-                                                    .get("id")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned();
-                                                if version_id.is_empty() {
-                                                    continue;
-                                                }
-                                                if let Ok(Some(full)) =
-                                                    desktop_local::get_template_version(
-                                                        &mut conn,
-                                                        &version_id,
+                        if let Ok(Some(value)) =
+                            desktop_local::get_local_template(&mut conn, &load_id)
+                        {
+                            if let Ok(mut mapped) = serde_json::from_value::<api::Template>(value) {
+                                if mapped.versions.is_empty() {
+                                    if let Ok(versions) =
+                                        desktop_local::list_template_versions(&mut conn, &load_id)
+                                    {
+                                        for version in versions {
+                                            let version_id = version
+                                                .get("id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default()
+                                                .to_owned();
+                                            if version_id.is_empty() {
+                                                continue;
+                                            }
+                                            if let Ok(Some(full)) =
+                                                desktop_local::get_template_version(
+                                                    &mut conn,
+                                                    &version_id,
+                                                )
+                                            {
+                                                if let Ok(parsed) =
+                                                    serde_json::from_value::<api::TemplateVersion>(
+                                                        full,
                                                     )
                                                 {
-                                                    if let Ok(parsed) = serde_json::from_value::<
-                                                        api::TemplateVersion,
-                                                    >(
-                                                        full
-                                                    ) {
-                                                        mapped.versions.push(parsed);
-                                                    }
+                                                    mapped.versions.push(parsed);
                                                 }
                                             }
                                         }
                                     }
-                                    let draft = mapped
-                                        .versions
-                                        .iter()
-                                        .find(|version| version.status == "draft")
-                                        .map(|version| version.id.clone());
-                                    saved_draft.set(draft);
-                                    template.set(Some(mapped));
                                 }
-                                break;
+                                let draft = mapped
+                                    .versions
+                                    .iter()
+                                    .find(|version| version.status == "draft")
+                                    .map(|version| version.id.clone());
+                                saved_draft.set(draft);
+                                if let Ok(Some(draft)) =
+                                    desktop_local::load_template_draft(&mut conn, &load_id)
+                                {
+                                    local_unsynced.set(draft.unsynced);
+                                    local_margin_mm.set(Some(forms::template_theme_margin(Some(
+                                        &draft.theme,
+                                    ))));
+                                    local_doc.set(Some(draft.doc_json));
+                                    local_base_version.set(draft.base_version_id);
+                                    local_base_updated_at.set(draft.base_updated_at);
+                                    local_base_status.set(draft.base_status);
+                                }
+                                template.set(Some(mapped));
                             }
                         }
                     }
@@ -5053,14 +5544,20 @@ fn TemplateEdit(id: String) -> Element {
     let base = draft
         .or(model.current_version.as_ref())
         .or(model.versions.first());
-    let initial_doc = base
-        .map(|version| version.doc_json.clone())
+    let server_base_updated_at = base.map(|version| version.updated_at.clone());
+    let server_base_status = base.map(|version| version.status.clone());
+    let initial_doc = local_doc()
+        .or_else(|| base.map(|version| version.doc_json.clone()))
         .unwrap_or_else(forms::default_document_json);
-    let initial_margin = base
-        .map(|version| forms::template_theme_margin(version.theme.as_deref()))
-        .unwrap_or(15);
-    let version_id = draft.map(|version| version.id.clone());
+    let initial_margin = local_margin_mm().unwrap_or_else(|| {
+        base.map(|version| forms::template_theme_margin(version.theme.as_deref()))
+            .unwrap_or(15)
+    });
+    let version_id = local_base_version().or_else(|| draft.map(|version| version.id.clone()));
+    let base_updated_at = local_base_updated_at().or(server_base_updated_at);
+    let base_status = local_base_status().or(server_base_status);
     let archived = model.status == "archived";
+    let profile_for_server = profile.clone();
 
     rsx! {
         PageShell { id: "templates-page".to_owned(),
@@ -5091,21 +5588,86 @@ fn TemplateEdit(id: String) -> Element {
                     p { "La plantilla está archivada y no admite cambios." }
                 }
             } else {
-                forms::TemplateDocumentForm {
-                    key: "{model.id}-{generation}",
+                div { class: "ui-stack", key: "{model.id}-{generation}",
+                    forms::TemplateDocumentForm {
                     template_id: template_id.clone(),
                     version_id,
                     initial_doc,
                     initial_margin_mm: initial_margin,
+                    owner_type: model.owner_type.clone(),
+                    owner_id: model.owner_id.clone(),
+                    actor_id: profile.profile.id.clone(),
+                    base_updated_at,
+                    base_status,
                     on_saved: move |(version_id, _, _)| {
                         saved_draft.set(Some(version_id));
+                        local_unsynced.set(false);
                         message.set("Borrador guardado.".to_owned());
                     },
+                    on_local_saved: move |_| {
+                        local_unsynced.set(true);
+                        message.set("Borrador guardado localmente.".to_owned());
+                    },
+                    }
+                }
+                if local_unsynced() {
+                    Notice { tone: NoticeTone::Warning,
+                        p { strong { "Borrador local sin guardar en el servidor." } }
+                        p { "Esta copia no está publicada ni es definitiva. Guárdala en el servidor antes de publicar." }
+                    }
                 }
                 ActionRow {
+                    if cfg!(feature = "desktop") && local_unsynced() {
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            disabled: saving_server(),
+                            loading: saving_server(),
+                            onclick: move |_| {
+                                if saving_server() {
+                                    return;
+                                }
+                                let Some(current) = template() else {
+                                    return;
+                                };
+                                let profile = profile_for_server.clone();
+                                saving_server.set(true);
+                                spawn(async move {
+                                    #[cfg(feature = "desktop")]
+                                    {
+                                        match save_local_template_to_server(&current, &profile).await {
+                                            Ok((server_id, version)) => {
+                                                saving_server.set(false);
+                                                local_unsynced.set(false);
+                                                local_base_version.set(Some(version.id.clone()));
+                                                local_base_updated_at.set(Some(version.updated_at.clone()));
+                                                local_base_status.set(Some(version.status.clone()));
+                                                saved_draft.set(Some(version.id));
+                                                message.set("Borrador guardado en el servidor.".to_owned());
+                                                if server_id != current.id {
+                                                    navigator.push(Route::TemplateEdit { id: server_id });
+                                                } else {
+                                                    generation += 1;
+                                                }
+                                            }
+                                            Err(error) => {
+                                                saving_server.set(false);
+                                                message.set(error);
+                                            }
+                                        }
+                                    }
+                                    #[cfg(not(feature = "desktop"))]
+                                    {
+                                        let _ = (&current, &profile);
+                                        saving_server.set(false);
+                                    }
+                                });
+                            },
+                            if saving_server() { "Guardando en servidor..." } else { "Guardar en servidor" }
+                        }
+                    }
                     Button {
                         variant: ButtonVariant::Primary,
-                        disabled: saved_draft().is_none() || publishing(),
+                        disabled: saved_draft().is_none() || publishing() || local_unsynced(),
                         loading: publishing(),
                         onclick: {
                             let template_id = template_id.clone();
@@ -5196,7 +5758,7 @@ fn TemplateEdit(id: String) -> Element {
                 }
             }
             if !message().is_empty() {
-                if matches!(message().as_str(), "Borrador guardado." | "Versión publicada e inmutable." | "Plantilla archivada.") {
+                if matches!(message().as_str(), "Borrador guardado." | "Borrador guardado localmente." | "Borrador guardado en el servidor." | "Versión publicada e inmutable." | "Plantilla archivada.") {
                     Notice { tone: NoticeTone::Success,
                         p { "{message()}" }
                     }
@@ -5220,6 +5782,10 @@ fn TemplatePreview(id: String) -> Element {
     let mut margin_text = use_signal(|| "15".to_owned());
     let mut message = use_signal(String::new);
     let mut image_sources = use_signal(Vec::<(String, String)>::new);
+    let mut local_doc = use_signal(|| None::<String>);
+    let mut local_margin_mm = use_signal(|| None::<u32>);
+    let mut local_unsynced = use_signal(|| false);
+    let mut cached_images = use_signal(Vec::<(String, String)>::new);
     let load_id = id.clone();
 
     use_effect(move || {
@@ -5231,28 +5797,71 @@ fn TemplatePreview(id: String) -> Element {
             return;
         }
         let load_id = load_id.clone();
+        #[cfg(feature = "desktop")]
+        let local_state = desktop_local::open_local_db().ok().and_then(|mut conn| {
+            let draft = desktop_local::load_template_draft(&mut conn, &load_id)
+                .ok()
+                .flatten()?;
+            let template_value = desktop_local::get_local_template(&mut conn, &load_id)
+                .ok()
+                .flatten();
+            let images = desktop_local::cached_template_image_sources(&mut conn, &draft.doc_json)
+                .unwrap_or_default();
+            Some((draft, template_value, images))
+        });
         spawn(async move {
             match api::fetch_template(&load_id).await {
                 Ok(found) => {
-                    let chosen = found.current_version.as_ref().or(found.versions.first());
-                    selected.set(chosen.map(|version| version.id.clone()));
-                    let initial_margin = chosen
-                        .map(|version| forms::template_theme_margin(version.theme.as_deref()))
-                        .unwrap_or(15);
-                    margin.set(initial_margin);
-                    margin_text.set(initial_margin.to_string());
+                    #[cfg(feature = "desktop")]
+                    if let Some((draft, _, images)) = local_state.as_ref() {
+                        let draft_margin = forms::template_theme_margin(Some(&draft.theme));
+                        local_unsynced.set(draft.unsynced);
+                        local_margin_mm.set(Some(draft_margin));
+                        local_doc.set(Some(draft.doc_json.clone()));
+                        cached_images.set(images.clone());
+                        selected.set(Some("__local".to_owned()));
+                        margin.set(draft_margin);
+                        margin_text.set(draft_margin.to_string());
+                    }
+                    if selected().is_none() {
+                        let chosen = found.current_version.as_ref().or(found.versions.first());
+                        selected.set(chosen.map(|version| version.id.clone()));
+                        let initial_margin = chosen
+                            .map(|version| forms::template_theme_margin(version.theme.as_deref()))
+                            .unwrap_or(15);
+                        margin.set(initial_margin);
+                        margin_text.set(initial_margin.to_string());
+                    }
                     template.set(Some(found));
                 }
-                Err(error) => message.set(
-                    if error.starts_with("No se pudo contactar")
-                        || error.starts_with("No se pudo leer la respuesta")
-                        || error.starts_with("La solicitud falló")
-                    {
-                        "No se pudo cargar la vista previa.".to_owned()
-                    } else {
-                        error
-                    },
-                ),
+                Err(error) => {
+                    #[cfg(feature = "desktop")]
+                    if let Some((draft, Some(template_value), images)) = local_state {
+                        if let Ok(mapped) = serde_json::from_value::<api::Template>(template_value)
+                        {
+                            let draft_margin = forms::template_theme_margin(Some(&draft.theme));
+                            local_unsynced.set(draft.unsynced);
+                            local_margin_mm.set(Some(draft_margin));
+                            local_doc.set(Some(draft.doc_json.clone()));
+                            cached_images.set(images);
+                            selected.set(Some("__local".to_owned()));
+                            margin.set(draft_margin);
+                            margin_text.set(draft_margin.to_string());
+                            template.set(Some(mapped));
+                            return;
+                        }
+                    }
+                    message.set(
+                        if error.starts_with("No se pudo contactar")
+                            || error.starts_with("No se pudo leer la respuesta")
+                            || error.starts_with("La solicitud falló")
+                        {
+                            "No se pudo cargar la vista previa.".to_owned()
+                        } else {
+                            error
+                        },
+                    );
+                }
             }
         });
     });
@@ -5261,6 +5870,10 @@ fn TemplatePreview(id: String) -> Element {
         let Some(version_id) = selected() else {
             return;
         };
+        if version_id == "__local" {
+            image_sources.set(cached_images());
+            return;
+        }
         let Some(found) = template() else {
             return;
         };
@@ -5352,17 +5965,24 @@ fn TemplatePreview(id: String) -> Element {
             }
         };
     };
-    let version = selected()
-        .and_then(|id| {
-            model
-                .versions
-                .iter()
-                .find(|version| version.id == id)
-                .cloned()
-        })
-        .or(model.current_version.clone())
-        .or_else(|| model.versions.first().cloned());
-    let Some(version) = version else {
+    let draft_doc = local_doc();
+    let selected_local = selected().as_deref() == Some("__local")
+        || (selected().is_none() && draft_doc.is_some());
+    let version = if selected_local {
+        None
+    } else {
+        selected()
+            .and_then(|id| {
+                model
+                    .versions
+                    .iter()
+                    .find(|version| version.id == id)
+                    .cloned()
+            })
+            .or(model.current_version.clone())
+            .or_else(|| model.versions.first().cloned())
+    };
+    if version.is_none() && draft_doc.is_none() {
         return rsx! {
             PageShell { id: "templates-page".to_owned(),
                 PageHeader {
@@ -5379,14 +5999,37 @@ fn TemplatePreview(id: String) -> Element {
                 }
             }
         };
+    }
+    let effective_doc = if selected_local {
+        draft_doc.clone().unwrap_or_default()
+    } else {
+        version
+            .as_ref()
+            .map(|version| version.doc_json.clone())
+            .unwrap_or_default()
     };
-    let warnings = forms::parse_document(&version.doc_json)
+    let effective_margin = if selected_local {
+        local_margin_mm().unwrap_or_else(|| margin())
+    } else {
+        margin()
+    };
+    let effective_images = if selected_local {
+        cached_images()
+    } else {
+        image_sources()
+    };
+    let warnings = forms::parse_document(&effective_doc)
         .map(|document| forms::document_warnings(&document))
         .unwrap_or_default();
     let warnings_joined = warnings.join(", ");
     let versions = model.versions.clone();
     let versions_for_select = versions.clone();
     let versions_for_margin = versions.clone();
+    let local_label = if local_unsynced() {
+        "Borrador local sin sincronizar"
+    } else {
+        "Borrador local"
+    };
 
     rsx! {
         PageShell { id: "templates-page".to_owned(),
@@ -5414,7 +6057,11 @@ fn TemplatePreview(id: String) -> Element {
                         label: "Versión".to_owned(),
                         value: selected().unwrap_or_default(),
                         onchange: move |value| {
-                            if let Some(version) = versions_for_select.iter().find(|version| version.id == value) {
+                            if value == "__local" {
+                                let theme_margin = local_margin_mm().unwrap_or(15);
+                                margin.set(theme_margin);
+                                margin_text.set(theme_margin.to_string());
+                            } else if let Some(version) = versions_for_select.iter().find(|version| version.id == value) {
                                 let theme_margin = forms::template_theme_margin(version.theme.as_deref());
                                 margin.set(theme_margin);
                                 margin_text.set(theme_margin.to_string());
@@ -5426,6 +6073,9 @@ fn TemplatePreview(id: String) -> Element {
                         error: None,
                         disabled: false,
                         hide_label: false,
+                        if draft_doc.is_some() {
+                            option { value: "__local", "{local_label}" }
+                        }
                         for version in versions {
                             option {
                                 value: "{version.id}",
@@ -5447,11 +6097,15 @@ fn TemplatePreview(id: String) -> Element {
                         },
                         onblur: move |_| {
                             if margin_text().parse::<u32>().is_err() {
-                                let fallback = versions_for_margin
-                                    .iter()
-                                    .find(|version| Some(&version.id) == selected().as_ref())
-                                    .map(|version| forms::template_theme_margin(version.theme.as_deref()))
-                                    .unwrap_or(15);
+                                let fallback = if selected().as_deref() == Some("__local") {
+                                    local_margin_mm().unwrap_or(15)
+                                } else {
+                                    versions_for_margin
+                                        .iter()
+                                        .find(|version| Some(&version.id) == selected().as_ref())
+                                        .map(|version| forms::template_theme_margin(version.theme.as_deref()))
+                                        .unwrap_or(15)
+                                };
                                 margin.set(fallback);
                                 margin_text.set(fallback.to_string());
                             }
@@ -5473,6 +6127,14 @@ fn TemplatePreview(id: String) -> Element {
                     }
                 }
             }
+            if selected_local && local_unsynced() {
+                Notice { tone: NoticeTone::Warning,
+                    div {
+                        p { strong { "Borrador local sin sincronizar" } }
+                        p { "Esta vista previa no está publicada ni es definitiva. Usa imágenes disponibles en la caché local." }
+                    }
+                }
+            }
             if !warnings.is_empty() {
                 Notice { tone: NoticeTone::Warning,
                     div {
@@ -5484,10 +6146,10 @@ fn TemplatePreview(id: String) -> Element {
             }
             div { class: "ui-preview-canvas",
                 forms::A4Preview {
-                    doc_json: version.doc_json.clone(),
+                    doc_json: effective_doc,
                     values: forms::sample_values(),
-                    margin_mm: margin(),
-                    image_sources: image_sources(),
+                    margin_mm: effective_margin,
+                    image_sources: effective_images,
                 }
             }
         }
@@ -5737,6 +6399,7 @@ fn Prescriptions(status: Option<String>) -> Element {
                     }
                 }
             }
+            DraftConflictLinks {}
             FilterBar {
                 SearchField {
                     label: "Paciente".to_owned(),
@@ -7174,7 +7837,26 @@ fn PrescriptionDetail(id: String) -> Element {
     let mut void_reason = use_signal(String::new);
     let mut show_void = use_signal(|| false);
     let mut voiding = use_signal(|| false);
-    let prescription_id = use_signal(|| id.clone());
+    let mut prescription_id = use_signal(|| id.clone());
+
+    use_effect(use_reactive((&id,), move |(current_id,)| {
+        prescription_id.set(current_id);
+        prescription.set(None);
+        items.set(Vec::new());
+        initialized.set(false);
+        message.set(String::new());
+    }));
+
+    use_effect(move || {
+        if let Some(found) = prescription() {
+            draft_diagnosis.set(found.diagnosis.unwrap_or_default());
+            draft_legacy_validity.set(found.validity.unwrap_or_default());
+            draft_recetario_type.set(found.recetario_type.unwrap_or_else(|| "ambulatorio".to_owned()));
+            draft_validity_days.set(found.validity_days.map(|days| days.to_string()).unwrap_or_default());
+            draft_warning_signs.set(found.warning_signs.unwrap_or_default());
+            draft_instructions.set(found.instructions.unwrap_or_default());
+        }
+    });
 
     use_effect(move || {
         if !checked() {
@@ -7192,18 +7874,10 @@ fn PrescriptionDetail(id: String) -> Element {
         }
         let load_id = prescription_id();
         spawn(async move {
-            match api::fetch_prescription(&load_id).await {
+            let result = api::fetch_prescription(&load_id).await;
+            if prescription_id.peek().as_str() != load_id { return; }
+            match result {
                 Ok(found) => {
-                    draft_diagnosis.set(found.diagnosis.clone().unwrap_or_default());
-                    draft_legacy_validity.set(found.validity.clone().unwrap_or_default());
-                    draft_recetario_type.set(
-                        found
-                            .recetario_type
-                            .clone()
-                            .unwrap_or_else(|| "ambulatorio".to_owned()),
-                    );
-                    draft_warning_signs.set(found.warning_signs.clone().unwrap_or_default());
-                    draft_instructions.set(found.instructions.clone().unwrap_or_default());
                     items.set(
                         found
                             .items
@@ -7238,26 +7912,6 @@ fn PrescriptionDetail(id: String) -> Element {
                                 if let Ok(mapped) =
                                     serde_json::from_value::<api::Prescription>(value)
                                 {
-                                    draft_diagnosis
-                                        .set(mapped.diagnosis.clone().unwrap_or_default());
-                                    draft_legacy_validity
-                                        .set(mapped.validity.clone().unwrap_or_default());
-                                    draft_recetario_type.set(
-                                        mapped
-                                            .recetario_type
-                                            .clone()
-                                            .unwrap_or_else(|| "ambulatorio".to_owned()),
-                                    );
-                                    draft_validity_days.set(
-                                        mapped
-                                            .validity_days
-                                            .map(|days| days.to_string())
-                                            .unwrap_or_default(),
-                                    );
-                                    draft_warning_signs
-                                        .set(mapped.warning_signs.clone().unwrap_or_default());
-                                    draft_instructions
-                                        .set(mapped.instructions.clone().unwrap_or_default());
                                     let local_items = desktop_local::local_prescription_items(
                                         &mut conn, &load_id,
                                     )
@@ -7386,8 +8040,17 @@ fn PrescriptionDetail(id: String) -> Element {
     let profile_for_allocate = profile.clone();
     let profile_for_supersede = profile.clone();
     let profile_for_void = profile.clone();
-    let can_edit = is_draft && profile.can_create_prescriptions();
-    let can_sign = is_draft
+    let _ = sync();
+    #[cfg(feature = "desktop")]
+    let unresolved_conflict = desktop_local::open_local_db()
+        .and_then(|mut conn| desktop_local::draft_conflict_state(&mut conn, &current.id))
+        .map(|state| state.is_some_and(|state| {
+            matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "legacy_review" | "resolving" | "recovery"))
+        })).unwrap_or(true);
+    #[cfg(not(feature = "desktop"))]
+    let unresolved_conflict = false;
+    let can_edit = is_draft && !unresolved_conflict && profile.can_create_prescriptions();
+    let can_sign = is_draft && !unresolved_conflict
         && profile.can_sign_prescriptions()
         && current.doctor_id.as_ref().is_none_or(|owner| {
             profile
@@ -7439,6 +8102,11 @@ fn PrescriptionDetail(id: String) -> Element {
                     extra_class: String::new(),
                     "Volver"
                 }
+            }
+            DraftConflictPanel {
+                id: current.id.clone(),
+                actor_id: profile.profile.id.clone(),
+                on_resolved: move |_| reload_prescription(prescription, items, message, prescription_id()),
             }
             RxBlockIndicator {
                 status: block_state.clone(),
@@ -7630,6 +8298,7 @@ fn PrescriptionDetail(id: String) -> Element {
                                 spawn(async move {
                                     match api::update_prescription(
                                         &current.id,
+                                        current.revision,
                                         &diagnosis,
                                         &validity,
                                         &recetario_type,
@@ -7645,6 +8314,7 @@ fn PrescriptionDetail(id: String) -> Element {
                                         }
                                         Err(error) => {
                                             #[cfg(feature = "desktop")]
+                                            if matches!(error, http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }) {
                                             match update_prescription_offline(
                                                 &current,
                                                 &profile,
@@ -7656,6 +8326,11 @@ fn PrescriptionDetail(id: String) -> Element {
                                                 &instructions,
                                             ) {
                                                 Ok(updated) => {
+                                                    if let http::RequestError::DraftConflict { ref current, .. } = error {
+                                                        if let Ok(mut conn) = desktop_local::open_local_db() {
+                                                            let _ = desktop_local::record_draft_conflict(&mut conn, &updated.id, current);
+                                                        }
+                                                    }
                                                     saving.set(false);
                                                     prescription.set(Some(updated));
                                                     sync.set(probe_sync_status().await);
@@ -7663,8 +8338,9 @@ fn PrescriptionDetail(id: String) -> Element {
                                                 }
                                                 Err(_) => {}
                                             }
+                                            }
                                             saving.set(false);
-                                            message.set(error);
+                                            message.set(error.to_string());
                                         }
                                     }
                                 });
@@ -7987,7 +8663,7 @@ fn PrescriptionDetail(id: String) -> Element {
                                                 let _ = &profile;
                                             }
                                             spawn(async move {
-                                                match api::upsert_prescription_item(&id, &form).await {
+                                                match api::upsert_prescription_item(&id, &form, current.revision).await {
                                                     Ok(_) => reload_prescription(
                                                         prescription,
                                                         items,
@@ -7996,10 +8672,16 @@ fn PrescriptionDetail(id: String) -> Element {
                                                     ),
                                                     Err(error) => {
                                                         #[cfg(feature = "desktop")]
+                                                        if matches!(error, http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }) {
                                                         match upsert_prescription_item_offline(
                                                             &current, &profile, &form,
                                                         ) {
                                                             Ok(()) => {
+                                                                if let http::RequestError::DraftConflict { ref current, .. } = error {
+                                                                    if let Ok(mut conn) = desktop_local::open_local_db() {
+                                                                        let _ = desktop_local::record_draft_conflict(&mut conn, &id, current);
+                                                                    }
+                                                                }
                                                                 sync.set(probe_sync_status().await);
                                                                 reload_prescription(
                                                                     prescription,
@@ -8011,7 +8693,8 @@ fn PrescriptionDetail(id: String) -> Element {
                                                             }
                                                             Err(_) => {}
                                                         }
-                                                        message.set(error);
+                                                        }
+                                                        message.set(error.to_string());
                                                     }
                                                 }
                                             });
@@ -8024,6 +8707,8 @@ fn PrescriptionDetail(id: String) -> Element {
                                     disabled: index == 0,
                                     onclick: {
                                         let id = prescription_id();
+                                        let revision = current.revision;
+                                        let actor_id = profile.profile.id.clone();
                                         move |_| {
                                             let mut order = items()
                                                 .iter()
@@ -8034,15 +8719,16 @@ fn PrescriptionDetail(id: String) -> Element {
                                             }
                                             order.swap(index, index - 1);
                                             let id = id.clone();
+                                            let actor_id = actor_id.clone();
                                             spawn(async move {
-                                                match api::reorder_prescription_items(&id, &order).await {
+                                                match reorder_prescription_dispatch(&id, &order, revision, &actor_id).await {
                                                     Ok(_) => reload_prescription(
                                                         prescription,
                                                         items,
                                                         message,
                                                         id,
                                                     ),
-                                                    Err(error) => message.set(error),
+                                                    Err(error) => message.set(error.to_string()),
                                                 }
                                             });
                                         }
@@ -8054,6 +8740,8 @@ fn PrescriptionDetail(id: String) -> Element {
                                     disabled: index + 1 >= items().len(),
                                     onclick: {
                                         let id = prescription_id();
+                                        let revision = current.revision;
+                                        let actor_id = profile.profile.id.clone();
                                         move |_| {
                                             let mut order = items()
                                                 .iter()
@@ -8064,15 +8752,16 @@ fn PrescriptionDetail(id: String) -> Element {
                                             }
                                             order.swap(index, index + 1);
                                             let id = id.clone();
+                                            let actor_id = actor_id.clone();
                                             spawn(async move {
-                                                match api::reorder_prescription_items(&id, &order).await {
+                                                match reorder_prescription_dispatch(&id, &order, revision, &actor_id).await {
                                                     Ok(_) => reload_prescription(
                                                         prescription,
                                                         items,
                                                         message,
                                                         id,
                                                     ),
-                                                    Err(error) => message.set(error),
+                                                    Err(error) => message.set(error.to_string()),
                                                 }
                                             });
                                         }
@@ -8083,6 +8772,8 @@ fn PrescriptionDetail(id: String) -> Element {
                                     variant: ButtonVariant::Danger,
                                     onclick: {
                                         let id = prescription_id();
+                                        let revision = current.revision;
+                                        let actor_id = profile.profile.id.clone();
                                         let item_id = item.id.clone().unwrap_or_default();
                                         move |_| {
                                             if item_id.is_empty() {
@@ -8090,15 +8781,16 @@ fn PrescriptionDetail(id: String) -> Element {
                                             }
                                             let id = id.clone();
                                             let item_id = item_id.clone();
+                                            let actor_id = actor_id.clone();
                                             spawn(async move {
-                                                match api::delete_prescription_item(&id, &item_id).await {
-                                                    Ok(()) => reload_prescription(
+                                                match delete_prescription_item_dispatch(&id, &item_id, revision, &actor_id).await {
+                                                    Ok(_) => reload_prescription(
                                                         prescription,
                                                         items,
                                                         message,
                                                         id,
                                                     ),
-                                                    Err(error) => message.set(error),
+                                                    Err(error) => message.set(error.to_string()),
                                                 }
                                             });
                                         }
@@ -8242,4 +8934,276 @@ fn PrescriptionDetail(id: String) -> Element {
             }
         }
     }
+}
+
+#[component]
+fn DraftConflictLinks() -> Element {
+    #[cfg(feature = "desktop")]
+    {
+        let sync = use_context::<Signal<SyncStatus>>();
+        let _ = sync();
+        let conflicts = desktop_local::open_local_db()
+            .and_then(|mut conn| desktop_local::list_draft_conflicts(&mut conn)).unwrap_or_default();
+        return rsx! {
+            if !conflicts.is_empty() {
+                Notice { tone: NoticeTone::Warning,
+                    p { "Hay conflictos o copias locales de recuperación. Tus datos siguen guardados." }
+                    for conflict in conflicts {
+                        if let Some(id) = conflict.get("prescriptionId").and_then(Value::as_str) {
+                            ButtonLink {
+                                to: Route::PrescriptionDetail { id: id.to_owned() },
+                                variant: ButtonVariant::Secondary,
+                                if conflict.get("state").and_then(Value::as_str) == Some("clean") {
+                                    "Inspeccionar copia de recuperación"
+                                } else {
+                                    "Revisar conflicto"
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
+    }
+    #[cfg(not(feature = "desktop"))]
+    rsx! {}
+}
+
+#[component]
+fn ConflictDraftValues(title: String, draft: Value) -> Element {
+    let text = |key: &str| draft.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
+    let diagnosis = text("diagnosis");
+    let validity = text("validity");
+    let kind = text("recetarioType");
+    let warnings = text("warningSigns");
+    let instructions = text("instructions");
+    let validity_days = draft.get("validityDays").filter(|value| !value.is_null()).map(Value::to_string).unwrap_or_default();
+    let medications = draft.get("items").and_then(Value::as_array).cloned().unwrap_or_default();
+    rsx! {
+        SectionCard { title, description: None,
+            dl {
+                dt { "Diagnóstico" } dd { "{diagnosis}" }
+                dt { "Validez" } dd { "{validity}" }
+                dt { "Días de validez" } dd { "{validity_days}" }
+                dt { "Tipo de recetario" } dd { "{kind}" }
+                dt { "Signos de alarma" } dd { "{warnings}" }
+                dt { "Instrucciones" } dd { "{instructions}" }
+            }
+            ol {
+                for medication in medications {
+                    li {
+                        for (key, label) in [("medName","Medicamento"),("dose","Dosis"),("route","Vía"),("frequency","Frecuencia"),("duration","Duración"),("quantity","Cantidad"),("notes","Notas")] {
+                            p { strong { "{label}: " } "{medication.get(key).and_then(Value::as_str).unwrap_or(\"\")}" }
+                        }
+                        p { strong { "Cantidad (número): " } "{medication.get(\"quantityNumber\").filter(|value| !value.is_null()).map(Value::to_string).unwrap_or_default()}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn DraftConflictPanel(id: String, actor_id: String, on_resolved: EventHandler<()>) -> Element {
+    #[cfg(feature = "desktop")]
+    {
+        let mut sync = use_context::<Signal<SyncStatus>>();
+        let _ = sync();
+        let mut generation = use_signal(|| 0u64);
+        let _ = generation();
+        let mut message = use_signal(String::new);
+        let mut confirm_server = use_signal(|| false);
+        let mut busy = use_signal(|| false);
+        let navigator = use_navigator();
+        let state = desktop_local::open_local_db()
+            .and_then(|mut conn| desktop_local::draft_conflict_state(&mut conn, &id)).ok().flatten();
+        let Some(state) = state else { return rsx! {}; };
+        let clean = state.get("state").and_then(Value::as_str) == Some("clean");
+        let identity_mismatch = state.get("identityMismatch").and_then(Value::as_bool).unwrap_or(false);
+        if clean && state.get("recovery").is_none_or(Value::is_null) { return rsx! {}; }
+        let authoritative = state.pointer("/current/status").and_then(Value::as_str).is_some_and(|status| status != "draft");
+        let current = state.get("current").cloned().unwrap_or(Value::Null);
+        let local = if clean { state.pointer("/recovery/local") } else { state.get("local") }.cloned().unwrap_or(Value::Null);
+        let recovery_history = state.get("recoveryHistory").and_then(Value::as_array).cloned().unwrap_or_default();
+        let consumed_number = state.pointer("/recovery/consumedRxNumber").filter(|value| !value.is_null()).map(Value::to_string).unwrap_or_default();
+        return rsx! {
+            section { class: "ui-stack", "aria-label": "Conflicto de borrador",
+                Notice { tone: NoticeTone::Warning,
+                    h2 { if clean { "Copia local de recuperación" } else { "Revisa las dos versiones" } }
+                    if authoritative {
+                        p { "La receta del servidor ya fue emitida y es la única autorizada. Tu copia local es solo para recuperación, sin QR activo." }
+                        p { "El número provisional consumido no se reutiliza. Las operaciones y la firma anteriores no se enviarán." }
+                    } else if identity_mismatch {
+                        p { "Esta carga antigua tiene otra identidad en el servidor. Compara ambas copias y copia los cambios a un nuevo borrador; no se reemplazará ninguna." }
+                    } else if clean {
+                        p { "La elección ya se aplicó. Conservamos la copia anterior para inspección y recuperación, sin emitirla ni firmarla." }
+                    } else {
+                        p { "Otro cliente cambió este borrador o falta una revisión base fiable. Nada se reemplaza hasta que elijas." }
+                    }
+                }
+                ConflictDraftValues { title: "Versión local guardada".to_owned(), draft: local }
+                ConflictDraftValues { title: (if clean { "Versión del servidor al revisar" } else { "Versión actual del servidor" }).to_owned(), draft: current.clone() }
+                if !consumed_number.is_empty() {
+                    p { "Número provisional consumido: {consumed_number}. No es un número de emisión autorizado." }
+                }
+                for recovery in recovery_history {
+                    ConflictDraftValues { title: "Copia anterior de recuperación (no emitida)".to_owned(), draft: recovery.get("local").cloned().unwrap_or(Value::Null) }
+                }
+                if !message().is_empty() { p { role: "status", "{message()}" } }
+                ActionRow {
+                    if !authoritative && !clean && !identity_mismatch {
+                        Button { variant: ButtonVariant::Primary, disabled: busy(), onclick: {
+                            let id = id.clone();
+                            move |_| {
+                                let id = id.clone();
+                                busy.set(true);
+                                spawn(async move {
+                                    let request = desktop_local::open_local_db()
+                                        .and_then(|mut conn| desktop_local::begin_draft_resolution(&mut conn, &id, "local"));
+                                    let result = match request {
+                                        Ok(request) => http::put_json_typed(&format!("/api/prescriptions/{id}/draft-resolution"), request).await,
+                                        Err(error) => Err(http::RequestError::Response(error)),
+                                    };
+                                    match result {
+                                        Ok(response) => {
+                                            match desktop_local::open_local_db().and_then(|mut conn| desktop_local::commit_draft_resolution(&mut conn, &id, &response)) {
+                                                Ok(_) => { message.set("Versión local aplicada. Revisa el borrador antes de firmar.".to_owned()); on_resolved.call(()); }
+                                                Err(error) => message.set(error),
+                                            }
+                                        }
+                                        Err(http::RequestError::DraftConflict { current, .. }) => {
+                                            if let Ok(mut conn) = desktop_local::open_local_db() {
+                                                let _ = desktop_local::record_draft_conflict(&mut conn, &id, &current);
+                                            }
+                                            message.set("El servidor volvió a cambiar. Revisa las nuevas versiones y elige otra vez.".to_owned());
+                                        }
+                                        Err(error) => message.set(error.to_string()),
+                                    }
+                                    busy.set(false);
+                                    generation += 1;
+                                    sync.set(probe_sync_status().await);
+                                });
+                            }
+                        }, "Aplicar versión local" }
+                        Button { variant: ButtonVariant::Secondary, disabled: busy(), onclick: move |_| confirm_server.set(true), "Usar versión del servidor" }
+                    }
+                    Button { variant: ButtonVariant::Secondary, disabled: busy(), onclick: {
+                        let id = id.clone();
+                        let actor_id = actor_id.clone();
+                        move |_| {
+                            match desktop_local::open_local_db().and_then(|mut conn| desktop_local::copy_draft_recovery(&mut conn, &id, &actor_id)) {
+                                Ok(created) => {
+                                    busy.set(true);
+                                    spawn(async move {
+                                        drain_outbox().await;
+                                        navigator.push(Route::PrescriptionDetail { id: created.id });
+                                        busy.set(false);
+                                    });
+                                }
+                                Err(error) => message.set(error),
+                            }
+                        }
+                    }, "Copiar cambios a un nuevo borrador" }
+                    Button { variant: ButtonVariant::Secondary, disabled: busy(), onclick: move |_| {
+                        confirm_server.set(false);
+                        message.set("Revisión cancelada. Ambas versiones siguen guardadas.".to_owned());
+                    }, "Cancelar" }
+                }
+                if confirm_server() {
+                    div { role: "group", "aria-label": "Confirmar versión del servidor",
+                        p { "¿Confirmas usar la versión del servidor y retirar los cambios pendientes de este borrador?" }
+                        Button { variant: ButtonVariant::Secondary, disabled: busy(), onclick: {
+                            let id = id.clone();
+                            move |_| {
+                                let id = id.clone();
+                                let current = current.clone();
+                                busy.set(true);
+                                spawn(async move {
+                                    let result = http::get_json_typed(&format!("/api/prescriptions/{id}")).await;
+                                    match result {
+                                        Ok(fresh) if fresh == current => {
+                                            match desktop_local::open_local_db().and_then(|mut conn| desktop_local::resolve_draft_use_server(&mut conn, &id, &fresh)) {
+                                                Ok(_) => { confirm_server.set(false); on_resolved.call(()); }
+                                                Err(error) => message.set(error),
+                                            }
+                                        }
+                                        Ok(fresh) => {
+                                            if let Ok(mut conn) = desktop_local::open_local_db() {
+                                                let _ = desktop_local::record_draft_conflict(&mut conn, &id, &fresh);
+                                            }
+                                            confirm_server.set(false);
+                                            message.set("El servidor cambió. Revisa la versión nueva antes de confirmar.".to_owned());
+                                        }
+                                        Err(error) => message.set(error.to_string()),
+                                    }
+                                    busy.set(false);
+                                    generation += 1;
+                                    sync.set(probe_sync_status().await);
+                                });
+                            }
+                        }, "Confirmar versión del servidor" }
+                    }
+                }
+            }
+        };
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        let _ = (id, actor_id, on_resolved);
+        rsx! {}
+    }
+}
+
+async fn reorder_prescription_dispatch(id: &str, order: &[String], revision: Option<i64>, actor_id: &str) -> Result<(), String> {
+    match api::reorder_prescription_items(id, order, revision).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            #[cfg(feature = "desktop")]
+            if matches!(error, http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }) {
+                let mut conn = desktop_local::open_local_db()?;
+                desktop_local::reorder_local_prescription_items(&mut conn, id, order, actor_id)?;
+                if let http::RequestError::DraftConflict { current, .. } = error {
+                    desktop_local::record_draft_conflict(&mut conn, id, &current)?;
+                }
+                return Ok(());
+            }
+            let _ = actor_id;
+            Err(error.to_string())
+        }
+    }
+}
+
+async fn delete_prescription_item_dispatch(id: &str, item_id: &str, revision: Option<i64>, actor_id: &str) -> Result<(), String> {
+    match api::delete_prescription_item(id, item_id, revision).await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            #[cfg(feature = "desktop")]
+            if matches!(error, http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }) {
+                let mut conn = desktop_local::open_local_db()?;
+                desktop_local::delete_local_prescription_item(&mut conn, id, item_id, actor_id)?;
+                if let http::RequestError::DraftConflict { current, .. } = error {
+                    desktop_local::record_draft_conflict(&mut conn, id, &current)?;
+                }
+                return Ok(());
+            }
+            let _ = actor_id;
+            Err(error.to_string())
+        }
+    }
+}
+
+#[cfg(feature = "desktop")]
+async fn reconcile_recovery_numbers() -> Result<(), String> {
+    let burns = {
+        let mut conn = desktop_local::open_local_db()?;
+        desktop_local::pending_recovery_number_burns(&mut conn)?
+    };
+    for burn in burns {
+        let block_id = payload_text(&burn, "rxBlockId");
+        let number = payload_number(&burn, "rxNumber") as i32;
+        http::post_json(&format!("/api/rx/blocks/{block_id}/burn"), serde_json::json!({"throughNumber": number})).await?;
+        let mut conn = desktop_local::open_local_db()?;
+        desktop_local::acknowledge_recovery_number_burn(&mut conn, &payload_text(&burn, "prescriptionId"), &block_id, number)?;
+    }
+    Ok(())
 }

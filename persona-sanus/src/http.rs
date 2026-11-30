@@ -92,12 +92,14 @@ fn error_message(value: &Value, status: reqwest::StatusCode) -> String {
 pub enum RequestError {
     Network(String),
     Response(String),
+    DraftConflict { message: String, current: Value },
 }
 
 impl RequestError {
     pub fn message(&self) -> &str {
         match self {
             Self::Network(message) | Self::Response(message) => message,
+            Self::DraftConflict { message, .. } => message,
         }
     }
 }
@@ -138,10 +140,18 @@ pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value
     let text = response
         .text()
         .await
-        .map_err(|error| RequestError::Response(format!("No se pudo leer la respuesta del servidor: {error}")))?;
-    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        .map_err(|error| RequestError::Network(format!("No se pudo leer la respuesta del servidor: {error}")))?;
+    let mut value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
     if status.is_success() {
         Ok(value)
+    } else if status == reqwest::StatusCode::CONFLICT
+        && value.get("code").and_then(Value::as_str) == Some("draft_conflict")
+        && value.get("current").is_some_and(Value::is_object)
+    {
+        Err(RequestError::DraftConflict {
+            message: error_message(&value, status),
+            current: value["current"].take(),
+        })
     } else {
         Err(RequestError::Response(error_message(&value, status)))
     }
@@ -191,12 +201,12 @@ pub async fn post_json(path: &str, body: Value) -> Result<Value, String> {
     send(with_credentials(client().post(url(path)).json(&body))).await
 }
 
-#[cfg(feature = "desktop")]
+#[allow(dead_code)]
 pub async fn post_json_typed(path: &str, body: Value) -> Result<Value, RequestError> {
     send_typed(with_credentials(client().post(url(path)).json(&body))).await
 }
 
-#[cfg(feature = "desktop")]
+#[allow(dead_code)]
 pub async fn put_json_typed(path: &str, body: Value) -> Result<Value, RequestError> {
     send_typed(with_credentials(client().put(url(path)).json(&body))).await
 }
@@ -207,6 +217,10 @@ pub async fn put_json(path: &str, body: Value) -> Result<Value, String> {
 
 pub async fn delete_json(path: &str) -> Result<Value, String> {
     send(with_credentials(client().delete(url(path)))).await
+}
+
+pub async fn delete_json_body(path: &str, body: Value) -> Result<Value, RequestError> {
+    send_typed(with_credentials(client().delete(url(path)).json(&body))).await
 }
 
 pub async fn post_file(path: &str, file_name: String, bytes: Vec<u8>) -> Result<Value, String> {

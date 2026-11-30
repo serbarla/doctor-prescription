@@ -12,8 +12,9 @@ use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 
 use crate::schema::{
     assets, audit_log, clinic_members, clinics, devices, doctors, patients, prescription_items,
-    prescriptions, profiles, rx_blocks, rx_counters, sessions, template_version_assets,
-    template_versions, templates, user_mfa, users, verification_codes,
+    prescription_draft_operations, prescriptions, profiles, rx_blocks, rx_counters, sessions, template_version_assets,
+    mfa_recovery_codes, mfa_tickets, template_versions, templates, user_mfa, users,
+    verification_codes,
 };
 
 pub const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
@@ -149,6 +150,7 @@ pub struct NewSession<'a> {
     pub created_at: &'a str,
     pub device_id: Option<&'a str>,
     pub mfa_pending: i32,
+    pub mfa_verified: i32,
 }
 
 #[derive(Debug, Queryable, Selectable)]
@@ -159,6 +161,7 @@ pub struct SessionRow {
     pub expires_at: String,
     pub device_id: Option<String>,
     pub mfa_pending: i32,
+    pub mfa_verified: i32,
 }
 
 #[allow(dead_code)]
@@ -961,6 +964,30 @@ pub struct UserMfa {
     pub enabled: i32,
     pub created_at: String,
     pub updated_at: String,
+    pub last_step: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = mfa_tickets)]
+pub struct MfaTicket {
+    pub id: String,
+    pub token_hash: String,
+    pub user_id: String,
+    pub purpose: String,
+    pub expires_at: String,
+    pub created_at: String,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Queryable, Selectable)]
+#[diesel(table_name = mfa_recovery_codes)]
+pub struct MfaRecoveryCode {
+    pub id: String,
+    pub user_id: String,
+    pub code_hash: String,
+    pub created_at: String,
+    pub used_at: Option<String>,
 }
 
 pub fn find_user_mfa(
@@ -1015,24 +1042,141 @@ pub fn delete_user_mfa(connection: &mut SqliteConnection, user_id: &str) -> Quer
         .execute(connection)
 }
 
+pub fn mark_user_mfa_step(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    step: i64,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "UPDATE user_mfa SET last_step = :step WHERE user_id = :user_id AND last_step < :step",
+    )
+    .bind::<BigInt, _>(step)
+    .bind::<Text, _>(user_id)
+    .execute(connection)
+}
+
+pub fn insert_mfa_ticket(
+    connection: &mut SqliteConnection,
+    id: &str,
+    token_hash: &str,
+    user_id: &str,
+    purpose: &str,
+    expires_at: &str,
+    created_at: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "INSERT INTO mfa_tickets (id, token_hash, user_id, purpose, expires_at, created_at) \
+         VALUES (:id, :token_hash, :user_id, :purpose, :expires_at, :created_at)",
+    )
+    .bind::<Text, _>(id)
+    .bind::<Text, _>(token_hash)
+    .bind::<Text, _>(user_id)
+    .bind::<Text, _>(purpose)
+    .bind::<Text, _>(expires_at)
+    .bind::<Text, _>(created_at)
+    .execute(connection)
+}
+
+pub fn find_mfa_ticket_by_hash(
+    connection: &mut SqliteConnection,
+    token_hash: &str,
+) -> QueryResult<Option<MfaTicket>> {
+    mfa_tickets::table
+        .filter(mfa_tickets::token_hash.eq(token_hash))
+        .select(MfaTicket::as_select())
+        .first(connection)
+        .optional()
+}
+
+pub fn delete_mfa_ticket_by_hash(
+    connection: &mut SqliteConnection,
+    token_hash: &str,
+) -> QueryResult<usize> {
+    diesel::delete(mfa_tickets::table.filter(mfa_tickets::token_hash.eq(token_hash)))
+        .execute(connection)
+}
+
+pub fn delete_mfa_tickets_by_user(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+) -> QueryResult<usize> {
+    diesel::delete(mfa_tickets::table.filter(mfa_tickets::user_id.eq(user_id))).execute(connection)
+}
+
+#[allow(dead_code)]
+pub fn delete_expired_mfa_tickets(
+    connection: &mut SqliteConnection,
+    at: &str,
+) -> QueryResult<usize> {
+    diesel::delete(mfa_tickets::table.filter(mfa_tickets::expires_at.lt(at))).execute(connection)
+}
+
+pub fn insert_recovery_code(
+    connection: &mut SqliteConnection,
+    id: &str,
+    user_id: &str,
+    code_hash: &str,
+    created_at: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "INSERT INTO mfa_recovery_codes (id, user_id, code_hash, created_at) \
+         VALUES (:id, :user_id, :code_hash, :created_at)",
+    )
+    .bind::<Text, _>(id)
+    .bind::<Text, _>(user_id)
+    .bind::<Text, _>(code_hash)
+    .bind::<Text, _>(created_at)
+    .execute(connection)
+}
+
+pub fn list_unused_recovery_codes(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+) -> QueryResult<Vec<MfaRecoveryCode>> {
+    mfa_recovery_codes::table
+        .filter(mfa_recovery_codes::user_id.eq(user_id))
+        .filter(mfa_recovery_codes::used_at.is_null())
+        .select(MfaRecoveryCode::as_select())
+        .load(connection)
+}
+
+pub fn count_unused_recovery_codes(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+) -> QueryResult<i64> {
+    mfa_recovery_codes::table
+        .filter(mfa_recovery_codes::user_id.eq(user_id))
+        .filter(mfa_recovery_codes::used_at.is_null())
+        .count()
+        .get_result(connection)
+}
+
+pub fn consume_recovery_code(
+    connection: &mut SqliteConnection,
+    id: &str,
+    at: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "UPDATE mfa_recovery_codes SET used_at = :at WHERE id = :id AND used_at IS NULL",
+    )
+    .bind::<Text, _>(at)
+    .bind::<Text, _>(id)
+    .execute(connection)
+}
+
+pub fn delete_recovery_codes_by_user(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+) -> QueryResult<usize> {
+    diesel::delete(mfa_recovery_codes::table.filter(mfa_recovery_codes::user_id.eq(user_id)))
+        .execute(connection)
+}
+
 pub fn delete_sessions_by_user(
     connection: &mut SqliteConnection,
     user_id: &str,
 ) -> QueryResult<usize> {
     diesel::delete(sessions::table.filter(sessions::user_id.eq(user_id))).execute(connection)
-}
-
-pub fn promote_session(
-    connection: &mut SqliteConnection,
-    session_id: &str,
-    expires_at: &str,
-) -> QueryResult<usize> {
-    diesel::update(sessions::table.filter(sessions::id.eq(session_id)))
-        .set((
-            sessions::mfa_pending.eq(0),
-            sessions::expires_at.eq(expires_at),
-        ))
-        .execute(connection)
 }
 
 pub fn update_user_password(
@@ -1718,7 +1862,7 @@ pub fn set_clinic_logo(
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Queryable, Selectable)]
+#[derive(Debug, Clone, Queryable, Selectable, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = prescriptions)]
 pub struct Prescription {
     pub id: String,
@@ -1745,6 +1889,7 @@ pub struct Prescription {
     pub updated_at: String,
     pub created_by: Option<String>,
     pub issued_snapshot: Option<String>,
+    pub revision: i64,
 }
 
 #[derive(Debug, Insertable)]
@@ -1776,7 +1921,7 @@ pub struct NewPrescription<'a> {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Queryable, Selectable)]
+#[derive(Debug, Clone, Queryable, Selectable, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = prescription_items)]
 pub struct PrescriptionItem {
     pub id: String,
@@ -1815,7 +1960,7 @@ pub struct NewPrescriptionItem<'a> {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Queryable, Selectable)]
+#[derive(Debug, Clone, Queryable, Selectable, serde::Serialize, serde::Deserialize)]
 #[diesel(table_name = verification_codes)]
 pub struct VerificationCode {
     pub id: String,
@@ -1966,6 +2111,59 @@ pub fn insert_prescription(
 ) -> QueryResult<usize> {
     diesel::insert_into(prescriptions::table)
         .values(prescription)
+        .execute(connection)
+}
+
+pub fn advance_prescription_revision(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    id: &str,
+    expected_revision: i64,
+    at: &str,
+) -> QueryResult<usize> {
+    diesel::update(prescriptions::table
+        .filter(prescriptions::clinic_id.eq(clinic_id))
+        .filter(prescriptions::id.eq(id))
+        .filter(prescriptions::status.eq("draft"))
+        .filter(prescriptions::revision.eq(expected_revision)))
+        .set((
+            prescriptions::revision.eq(prescriptions::revision + 1_i64),
+            prescriptions::updated_at.eq(at),
+        ))
+        .execute(connection)
+}
+
+pub fn find_prescription_draft_operation(
+    connection: &mut SqliteConnection,
+    prescription_id: &str,
+    actor_id: &str,
+    operation_id: &str,
+) -> QueryResult<Option<(String, String)>> {
+    prescription_draft_operations::table
+        .filter(prescription_draft_operations::prescription_id.eq(prescription_id))
+        .filter(prescription_draft_operations::actor_id.eq(actor_id))
+        .filter(prescription_draft_operations::operation_id.eq(operation_id))
+        .select((prescription_draft_operations::request_json, prescription_draft_operations::response_json))
+        .first(connection)
+        .optional()
+}
+
+pub fn insert_prescription_draft_operation(
+    connection: &mut SqliteConnection,
+    prescription_id: &str,
+    actor_id: &str,
+    operation_id: &str,
+    request_json: &str,
+    response_json: &str,
+) -> QueryResult<usize> {
+    diesel::insert_into(prescription_draft_operations::table)
+        .values((
+            prescription_draft_operations::prescription_id.eq(prescription_id),
+            prescription_draft_operations::actor_id.eq(actor_id),
+            prescription_draft_operations::operation_id.eq(operation_id),
+            prescription_draft_operations::request_json.eq(request_json),
+            prescription_draft_operations::response_json.eq(response_json),
+        ))
         .execute(connection)
 }
 
@@ -2188,6 +2386,15 @@ pub fn delete_prescription_item(
             .filter(prescription_items::id.eq(id)),
     )
     .execute(connection)
+}
+
+pub fn delete_prescription_items(
+    connection: &mut SqliteConnection,
+    prescription_id: &str,
+) -> QueryResult<usize> {
+    diesel::delete(prescription_items::table
+        .filter(prescription_items::prescription_id.eq(prescription_id)))
+        .execute(connection)
 }
 
 pub fn find_verification_code_by_prescription(

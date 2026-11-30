@@ -75,3 +75,6 @@ server = [
     "dep:ed25519-dalek",
     "dep:base64",
 ]
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

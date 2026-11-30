@@ -21,7 +21,7 @@ fn identity(conn: &mut SqliteConnection, user: &str, role: &str, doctor: Option<
 
 fn prescription(id: &str, clinic: &str, doctor: Option<&str>, status: &str) -> Value {
     json!({"id": id, "patient_id": "patient", "clinic_id": clinic,
-        "doctor_id": doctor, "template_version_id": "template", "status": status,
+        "doctor_id": doctor, "template_version_id": "template", "status": status, "revision": 0,
         "diagnosis": format!("diagnosis-{id}"), "client_id": id,
         "recetario_type": "ambulatorio", "created_at": "2026-01-01T00:00:00Z",
         "updated_at": "2026-01-01T00:00:00Z", "created_by": "author"})
@@ -111,9 +111,15 @@ fn draft_signing_and_transitions_require_owner_doctor() {
     let nursing_update = local::update_local_prescription(&mut conn, "handoff", "nursing", "", "", None, "", "", "nurse").unwrap();
     assert!(local::offline_sign(&mut conn, "handooff", "device", "a", "nurse").is_err());
     assert_eq!(local::active_block_remaining(&mut conn, "device").unwrap(), 11);
+    let operation = local::outbox_rows(&mut conn).unwrap().into_iter()
+        .find(|row| row["id"] == nursing_update).unwrap();
+    let mut acknowledged = local::get_prescription(&mut conn, "handoff").unwrap().unwrap();
+    acknowledged["revision"] = json!(1);
+    local::acknowledge_draft_replay(&mut conn, &operation, &acknowledged).unwrap();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
-    local::mark_outbox_synced(&mut conn, &nursing_update).unwrap();
-    cache(&mut conn, "handoff", None, "draft");
+    let mut handoff = prescription("handoff", "clinic", None, "draft");
+    handoff["revision"] = json!(1);
+    local::cache_prescription(&mut conn, &handoff).unwrap();
     assert!(local::offline_sign(&mut conn, "handoff", "device", "b", "doctor-a").is_err());
     assert_eq!(local::active_block_remaining(&mut conn, "device").unwrap(), 11);
     local::issued_snapshot_tests::seed_render_inputs(&mut conn, "doctor-a", "a");
@@ -144,7 +150,9 @@ fn pending_and_failed_item_operations_protect_prescription_from_refresh_and_evic
     diesel::sql_query("UPDATE prescriptions SET synced_at = '2026-01-01T00:00:00Z' WHERE id = 'draft'").execute(&mut conn).unwrap();
     assert!(!local::evict_local_cache_row(&mut conn, "prescriptions", "draft").unwrap());
     assert_eq!(local::local_prescription_items(&mut conn, "draft").unwrap().len(), 1);
-    local::mark_outbox_synced(&mut conn, outbox_id).unwrap();
+    let mut acknowledged = local::get_prescription(&mut conn, "draft").unwrap().unwrap();
+    acknowledged["revision"] = json!(1);
+    local::acknowledge_draft_replay(&mut conn, operation, &acknowledged).unwrap();
     assert!(!local::has_pending_outbox(&mut conn, "draft").unwrap());
 }
 
@@ -159,8 +167,16 @@ fn legacy_rows_require_reauthorization_without_deleting_work() {
     assert!(local::get_prescription(&mut conn, "legacy").unwrap().is_none());
     assert!(local::has_pending_outbox(&mut conn, "legacy").unwrap());
     assert!(local::outbox_rows(&mut conn).unwrap().iter().any(|row| row["id"] == outbox));
-    local::mark_outbox_synced(&mut conn, &outbox).unwrap();
-    cache(&mut conn, "legacy", Some("a"), "draft");
+    let operation = local::outbox_rows(&mut conn).unwrap().into_iter()
+        .find(|row| row["id"] == outbox).unwrap();
+    let acknowledged = json!({
+        "id":"legacy", "patientId":"patient", "clinicId":"clinic", "doctorId":"a",
+        "templateVersionId":"template", "status":"draft", "revision":1,
+        "diagnosis":"diagnosis-legacy", "clientId":"legacy", "recetarioType":"ambulatorio",
+        "createdAt":"2026-01-01T00:00:00Z", "updatedAt":"2026-01-01T00:00:00Z",
+        "createdBy":"author", "items":[]
+    });
+    local::acknowledge_draft_replay(&mut conn, &operation, &acknowledged).unwrap();
     assert_eq!(local::get_prescription(&mut conn, "legacy").unwrap().unwrap()["diagnosis"], "diagnosis-legacy");
     identity(&mut conn, "doctor-b", "doctor", Some("b"), "clinic");
     assert!(local::get_prescription(&mut conn, "legacy").unwrap().is_none());
@@ -177,6 +193,7 @@ fn refresh_never_overwrites_pending_or_failed_local_changes() {
     let outbox_id = operation["id"].as_str().unwrap();
     let mut remote = prescription("draft", "clinic", Some("a"), "draft");
     remote["diagnosis"] = json!("remote");
+    remote["revision"] = json!(2);
     assert_eq!(local::list_prescriptions(&mut conn, "pending_sync").unwrap().len(), 1);
     assert!(local::cache_prescription(&mut conn, &remote).is_err());
     assert_eq!(local::local_prescription_items(&mut conn, "draft").unwrap()[0]["medName"], "local medicine");
@@ -184,10 +201,15 @@ fn refresh_never_overwrites_pending_or_failed_local_changes() {
     assert_eq!(local::list_prescriptions(&mut conn, "failed").unwrap().len(), 1);
     assert!(local::cache_prescription(&mut conn, &remote).is_err());
     assert_eq!(local::get_prescription(&mut conn, "draft").unwrap().unwrap()["diagnosis"], "diagnosis-draft");
+    let mut acknowledged = local::get_prescription(&mut conn, "draft").unwrap().unwrap();
+    acknowledged["revision"] = json!(1);
     identity(&mut conn, "nurse", "nursing", None, "clinic");
     assert!(local::cache_prescription(&mut conn, &remote).is_err());
     assert!(local::get_prescription(&mut conn, "draft").unwrap().is_none());
-    local::mark_outbox_synced(&mut conn, outbox_id).unwrap();
+    assert!(local::acknowledge_draft_replay(&mut conn, &operation, &acknowledged).is_err());
+    identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
+    local::acknowledge_draft_replay(&mut conn, &operation, &acknowledged).unwrap();
+    identity(&mut conn, "nurse", "nursing", None, "clinic");
     local::cache_prescription(&mut conn, &remote).unwrap();
     assert_eq!(local::get_prescription(&mut conn, "draft").unwrap().unwrap()["diagnosis"], "remote");
 }

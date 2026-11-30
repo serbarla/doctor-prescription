@@ -18,6 +18,7 @@ diesel::table! {
         created_at -> Text,
         device_id -> Nullable<Text>,
         mfa_pending -> Integer,
+        mfa_verified -> Integer,
     }
 }
 
@@ -221,6 +222,17 @@ diesel::table! {
         updated_at -> Text,
         created_by -> Nullable<Text>,
         issued_snapshot -> Nullable<Text>,
+        revision -> BigInt,
+    }
+}
+
+diesel::table! {
+    prescription_draft_operations (prescription_id, actor_id, operation_id) {
+        prescription_id -> Text,
+        actor_id -> Text,
+        operation_id -> Text,
+        request_json -> Text,
+        response_json -> Text,
     }
 }
 
@@ -275,6 +287,28 @@ diesel::table! {
         enabled -> Integer,
         created_at -> Text,
         updated_at -> Text,
+        last_step -> BigInt,
+    }
+}
+
+diesel::table! {
+    mfa_tickets (id) {
+        id -> Text,
+        token_hash -> Text,
+        user_id -> Text,
+        purpose -> Text,
+        expires_at -> Text,
+        created_at -> Text,
+    }
+}
+
+diesel::table! {
+    mfa_recovery_codes (id) {
+        id -> Text,
+        user_id -> Text,
+        code_hash -> Text,
+        created_at -> Text,
+        used_at -> Nullable<Text>,
     }
 }
 
@@ -301,8 +335,11 @@ diesel::allow_tables_to_appear_in_same_query!(
     rx_counters,
     rx_blocks,
     prescriptions,
+    prescription_draft_operations,
     prescription_items,
     verification_codes,
     audit_log,
     user_mfa,
+    mfa_tickets,
+    mfa_recovery_codes,
 );

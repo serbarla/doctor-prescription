@@ -35,7 +35,7 @@ The server process is the unit of deployment. There is no separate API service, 
 | Billing + scheduler (v1.1) | ⬜ | PRD §5.7, D-04 |
 | Image library (1 image in v1; MinIO, 15-min signed URLs) | ✅ | `src/assets.rs`, `/api/assets*` |
 | Branding asset upload (logo only) | ✅ | `/api/clinic/logo`, `/settings/clinic` |
-| Audit, MFA, rate limiting, backups | ✅ | `src/jobs.rs`, `src/verify_server.rs`, `migrations/20261113000000_hardening_mfa_audit`, specs 12-L/13-M; client-IP trust via `PERSONA_TRUSTED_PROXY_CIDRS` (§14) |
+| Audit, MFA, rate limiting, backups | ✅ | `src/jobs.rs`, `src/verify_server.rs`, `migrations/20261113000000_hardening_mfa_audit`, `migrations/20261130000001_mandatory_mfa`, specs 12-L/13-M/46-AT; client-IP trust via `PERSONA_TRUSTED_PROXY_CIDRS` (§14) |
 
 ```mermaid
 flowchart LR
@@ -164,12 +164,18 @@ Per request:
 
 | Method | Path | Credential | Request | Response |
 |---|---|---|---|---|
-| `POST` | `/api/auth/sign-up/email` | none | `name`, `email`, `password` | `200 {token, user}` + `Set-Cookie`; `400` validation; `409` duplicate |
-| `POST` | `/api/auth/sign-in/email` | none | `email`, `password` | `200 {token, user}` + `Set-Cookie`; `401` |
-| `GET` | `/api/auth/get-session` | `persona_session` cookie | — | `200 {session, user}` or `null` |
+| `POST` | `/api/auth/sign-up/email` | none | `name`, `email`, `password` | `200 {user}` + `Set-Cookie` for an account without a privileged role; the first clinic administrator receives `200 {mfaSetupRequired, mfaSetupTicket, user}` and no session; `400` validation; `409` duplicate |
+| `POST` | `/api/auth/sign-in/email` | none | `email`, `password` | Nursing/secretary: `200 {user}` + `Set-Cookie`; doctor/administrator with an enabled factor: `200 {mfaRequired, mfaTicket, user}`; without one: `200 {mfaSetupRequired, mfaSetupTicket, user}`; `401` generic |
+| `GET` | `/api/auth/get-session` | `persona_session` cookie | — | `200 {session, user}` or `null`; privileged sessions must also be MFA-verified |
 | `POST` | `/api/auth/sign-out` | `persona_session` cookie | — | `200 {success:true}` + expired cookie |
-| `POST` | `/api/auth/mfa/enroll` · `mfa/confirm` · `mfa/disable` · `mfa/verify` · `GET mfa/status` | `persona_session` cookie (enroll/confirm/disable/status); `mfaTicket` (verify) | TOTP setup or `code` | enrollment in `user_mfa`; verify clears `sessions.mfa_pending` and sets the real session cookie |
-| `POST` | `/api/auth/change-password` | `persona_session` cookie | current + new password | `200` after verifying the current password; the session rotates to a new token |
+| `POST` | `/api/auth/mfa/enroll` | short-lived enrollment ticket | `ticket` | `200 {secret, uri, enabled:false}`; refuses an enabled factor with `409` |
+| `POST` | `/api/auth/mfa/confirm` | short-lived enrollment ticket | `ticket`, `code` | one-use confirmation: enables the factor, returns a fresh normal session cookie and `recoveryCodes` once |
+| `POST` | `/api/auth/mfa/verify` | short-lived challenge ticket | `ticket`, `code` | one-use challenge: returns a fresh normal session cookie; `recoveryCodes` once for accounts without codes |
+| `POST` | `/api/auth/mfa/recover` | password + recovery code | `email`, `password`, `recoveryCode` | consumes one code, revokes sessions/tickets, removes the factor, returns `{mfaSetupRequired, mfaSetupTicket, user}`; no session |
+| `POST` | `/api/auth/mfa/recovery-codes` | fully MFA-verified `persona_session` | — | replaces and returns new recovery codes once |
+| `POST` | `/api/auth/mfa/setup-status` · `mfa/cancel` | short-lived ticket | `ticket` | status or cancellation of the restricted enrollment state |
+| `GET` | `/api/auth/mfa/status` | `persona_session` cookie | — | `{enabled, required}` |
+| `POST` | `/api/auth/change-password` | `persona_session` cookie | current + new password | `200` after verifying the current password; rotates the session and deletes outstanding tickets |
 | `GET` | `/health` | none | — | `200 {"ok":true,"foreign_keys":true,"journal_mode":"wal"}` |
 
 ```mermaid
@@ -179,16 +185,21 @@ sequenceDiagram
     participant P as Diesel pool
     participant D as SQLite
 
-    U->>H: POST /api/auth/sign-up/email
-    H->>H: validate, Argon2 hash in spawn_blocking
-    H->>P: transaction
-    P->>D: SELECT users by email
-    P->>D: INSERT users, INSERT sessions
+    U->>H: POST /api/auth/sign-in/email
+    H->>H: validate password in spawn_blocking
+    H->>P: read role + enabled factor
+    P-->>H: doctor/administrator without an enabled factor
+    H->>D: INSERT mfa_tickets(purpose = enroll)
+    H-->>U: 200 mfaSetupRequired + mfaSetupTicket, no session cookie
+    U->>H: POST /api/auth/mfa/enroll {ticket}
+    H->>D: INSERT user_mfa(enabled = 0), return secret once
+    U->>H: POST /api/auth/mfa/confirm {ticket, code}
+    H->>D: BEGIN IMMEDIATE, check ticket, consume TOTP step, enable factor
+    H->>D: INSERT sessions(mfa_verified = 1), consume ticket, INSERT recovery code hashes
     P-->>H: commit
-    H-->>U: 200 token + user, Set-Cookie persona_session
+    H-->>U: 200 user + recoveryCodes once, Set-Cookie persona_session
     U->>H: GET /api/auth/get-session with cookie
-    H->>P: DELETE expired sessions
-    P->>D: SELECT sessions by token_hash, SELECT users by id
+    H->>P: resolve_actor checks role + enabled factor + sessions.mfa_verified
     H-->>U: 200 session + user
 ```
 
@@ -198,7 +209,16 @@ Rules:
 - Passwords require at least 8 characters and are hashed with Argon2 defaults. `user_json` omits `password_hash`; the hash never leaves the server.
 - A session token is two concatenated UUID v4 values (64 hex characters). Only `SHA-256(token)` is stored, under a unique index, so a database leak yields no usable token.
 - Sessions expire after 30 days. The cookie is `persona_session; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`, plus `Secure` when `PERSONA_COOKIE_SECURE` is true.
-- Sign-out deletes only the presented session; revoking a device invalidates the sessions carrying its `sessions.device_id`. TOTP MFA (`user_mfa`, `sessions.mfa_pending`) gates doctor/administrator sign-in once enrolled; `/api/auth/change-password` rotates the session. Email verification, self-service password reset, and account lockout do not exist. Auth and verification traffic carry per-IP limits (`AUTH_RATE_LIMIT_PER_MINUTE`, `VERIFY_RATE_LIMIT_PER_MINUTE`) keyed by the client IP from `PERSONA_TRUSTED_PROXY_CIDRS` (§14) — the socket peer unless the peer is a trusted proxy supplying `X-Forwarded-For`.
+- Sign-out deletes only the presented session; revoking a device invalidates the sessions carrying its `sessions.device_id`.
+- **Mandatory privileged MFA (spec 46-AT).** Doctors and administrators cannot obtain a normal session, call `/api/me`, data, PDF, sync, device registration, or mutations until TOTP is enrolled and confirmed. `resolve_actor` and `get_session` require `clinic_members.role` ∈ {doctor, administrator}, an enabled `user_mfa` factor, and `sessions.mfa_verified = 1`; role is read server-side on every request, never inferred from client state. Nursing and secretary keep the password-only policy.
+- **Authorized offline resumption (spec 47-AU amendment).** Desktop may restore a previously MFA-authenticated, unexpired cached session without a new challenge after restart. Legacy privileged caches without token-bound local assurance are denied. First login, enrollment, challenge and recovery still require the server. A reachable server refusal clears cached authentication; remote revocation and membership changes cannot be detected while disconnected. Local assurance metadata relies on app-data permissions and OS disk encryption, not on server-verifiable offline credentials.
+- Password authentication for a privileged account returns only a short-lived (5-minute), purpose-bound `mfa_tickets` credential. `purpose='challenge'` is single-use at `mfa/verify`; `purpose='enroll'` drives `mfa/enroll` + `mfa/confirm`. Both are bound to the user, stored as SHA-256 hashes, rate-limited by `AUTH_RATE_LIMIT_PER_MINUTE`, and consumed inside `BEGIN IMMEDIATE` transactions. Successful challenge or confirmation mints a fresh `persona_session`; the old ticket never becomes a cookie.
+- TOTP steps are recorded in `user_mfa.last_step` with a conditional update, so a code replayed across concurrent challenges or enrollment confirmation fails. Recovery codes are 10 single-use values shown once, stored as salted SHA-256 hashes; registration requires a fully MFA-verified session and invalidates the old set.
+- Recovery uses password + one unused recovery code, atomically consumes the code, revokes every session and ticket, deletes the factor, and returns only an enrollment ticket. There is no password-only disable endpoint. Lost factor **and** lost codes require the operator-only offline command below; it does not verify identity itself.
+- `/api/auth/change-password` rotates the session, deletes outstanding tickets, and preserves `mfa_verified` only from a fully verified privileged actor.
+- **Operator recovery (offline, local only):** on the server host with exclusive database access, run `cargo run --no-default-features --features server -- --recover-mfa --user <user-id> --operator <operator-id> --approval <reference>` (or the built binary with the same flags). Independent identity verification and written approval happen outside the command. The command takes a `BEGIN EXCLUSIVE` lock with `PRAGMA locking_mode=EXCLUSIVE`, clears the factor and recovery codes, revokes all sessions/tickets, appends a secret-free `operator_mfa_recovery` audit event, and exits non-zero without partial changes on failure. The next password login enters restricted enrollment, never a normal session.
+- **Rollout and rollback:** `20261130000001_mandatory_mfa` deletes existing doctor/administrator sessions (including sessions created before assurance was tracked), preserves enabled TOTP secrets, and invalidates pending setups. Its `down.sql` drops the ticket/recovery tables and the assurance columns; rolling back **relaxes enforcement** and leaves privileged sessions without assurance, so operators must revoke privileged sessions after any rollback.
+- Email verification, self-service password reset, and account lockout do not exist. Auth and verification traffic carry per-IP limits (`AUTH_RATE_LIMIT_PER_MINUTE`, `VERIFY_RATE_LIMIT_PER_MINUTE`) keyed by the client IP from `PERSONA_TRUSTED_PROXY_CIDRS` (§14) — the socket peer unless the peer is a trusted proxy supplying `X-Forwarded-For`.
 
 Security findings in the current implementation:
 
@@ -484,7 +504,7 @@ MinIO runs as a Compose service; `ASSETS_ENDPOINT` points at it and the bucket s
 | Card token | `ctoken` stored after consent; AES-256-CBC `cardHolder`; no PAN/CVV; revoked on cancel (v1.1) | ⬜ |
 | Audit | sensitive reads; append-only enforced by DB triggers; billing transitions are v1.1 | ✅ |
 | Abuse controls | rate limits on auth and `/verify/:code`; PayPhone polling is v1.1 | ✅ |
-| Device control and MFA | `devices` registered and revocable through `sessions.device_id`; TOTP MFA for enrolled doctors/administrators | ✅ |
+| Device control and MFA | `devices` registered and revocable through `sessions.device_id`; mandatory TOTP MFA for doctors/administrators, purpose-bound tickets, one-use recovery codes, operator-only offline recovery | ✅ |
 
 ## 16. Invariants
 

@@ -454,6 +454,15 @@ select {
   cursor: not-allowed;
 }
 
+.ui-button:disabled[aria-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
+
+.ui-button--secondary:disabled[aria-busy="true"] {
+  background-color: transparent;
+}
+
 .ui-button:disabled:hover {
   background-color: transparent;
   border-color: transparent;

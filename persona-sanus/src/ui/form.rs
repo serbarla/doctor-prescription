@@ -56,6 +56,7 @@ pub fn TextField(
     #[props(default)] hide_label: bool,
 ) -> Element {
     let invalid = error.is_some();
+    let description = error.clone();
     rsx! {
         Field { label, hint, error, wide, hide_label,
             input {
@@ -69,6 +70,7 @@ pub fn TextField(
                 disabled,
                 readonly,
                 aria_invalid: "{invalid}",
+                "aria-description": description,
                 min: min.unwrap_or_default(),
                 max: max.unwrap_or_default(),
                 step: step.unwrap_or_default(),
@@ -100,6 +102,7 @@ pub fn TextAreaField(
     rows: Option<u32>,
 ) -> Element {
     let invalid = error.is_some();
+    let description = error.clone();
     let row_count = rows.unwrap_or(2) as usize;
     rsx! {
         Field { label, hint, error, wide, hide_label,
@@ -112,6 +115,7 @@ pub fn TextAreaField(
                 disabled,
                 readonly,
                 aria_invalid: "{invalid}",
+                "aria-description": description,
                 oninput: move |event| oninput.call(event.value()),
             }
         }
@@ -131,6 +135,7 @@ pub fn SelectField(
     children: Element,
 ) -> Element {
     let invalid = error.is_some();
+    let description = error.clone();
     rsx! {
         Field { label, hint, error, wide, hide_label,
             select {
@@ -138,6 +143,7 @@ pub fn SelectField(
                 value,
                 disabled,
                 aria_invalid: "{invalid}",
+                "aria-description": description,
                 onchange: move |event| onchange.call(event.value()),
                 {children}
             }

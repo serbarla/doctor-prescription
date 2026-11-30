@@ -123,7 +123,10 @@ enum Route {
 }
 
 const FAVICON: Asset = asset!("/assets/favicon.ico");
+#[cfg(not(feature = "desktop"))]
 const MAIN_CSS: Asset = asset!("/assets/main.css");
+#[cfg(feature = "desktop")]
+const MAIN_CSS: &str = include_str!("../assets/main.css");
 
 #[cfg(not(feature = "server"))]
 fn main() {
@@ -1524,9 +1527,14 @@ fn App() -> Element {
         });
     });
 
+    #[cfg(not(feature = "desktop"))]
+    let stylesheet = rsx! { document::Link { rel: "stylesheet", href: MAIN_CSS } };
+    #[cfg(feature = "desktop")]
+    let stylesheet = rsx! { document::Style { "{MAIN_CSS}" } };
+
     rsx! {
         document::Link { rel: "icon", href: FAVICON }
-        document::Link { rel: "stylesheet", href: MAIN_CSS }
+        {stylesheet}
         Router::<Route> {}
     }
 }

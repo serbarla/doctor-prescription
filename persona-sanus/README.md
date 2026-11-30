@@ -46,6 +46,14 @@ dx serve --fullstack
 
 Open `http://127.0.0.1:8080`, sign up at `/login`, then visit the protected `/dashboard` route.
 
+### Desktop
+
+```bash
+cargo run --no-default-features --features desktop
+```
+
+Desktop embeds `assets/main.css` at compile time, using the same styling and responsive breakpoints as web without a separately staged CSS file. Rebuild the desktop client after changing the stylesheet. Set `PERSONA_SERVER_ORIGIN` when the API is not at `http://127.0.0.1:8080`.
+
 ### Serve over the network
 
 Bind `dx serve` to a non-loopback address to reach it from another device (for example, a Tailscale interface):

@@ -359,6 +359,10 @@ pub async fn resolve_actor(
         let Some(user) = db::find_user_by_id(connection, &user_id)? else {
             return Ok(None);
         };
+        if user.id == auth_server::STAGING_ADMIN_USER_ID && !auth_server::staging_admin_enabled() {
+            db::delete_session_by_token_hash(connection, &token_hash)?;
+            return Ok(None);
+        }
         let profile = match db::find_profile_by_auth_user_id(connection, &user.id)? {
             Some(profile) => profile,
             None => {
@@ -393,7 +397,9 @@ pub async fn resolve_actor(
         let role = member
             .as_ref()
             .and_then(|member| Role::parse(&member.role));
-        if matches!(role, Some(Role::Administrator | Role::Doctor)) {
+        if matches!(role, Some(Role::Administrator | Role::Doctor))
+            && !(auth_server::staging_admin_enabled() && auth_server::is_staging_admin(&user))
+        {
             let enrolled = db::find_user_mfa(connection, &user.id)?
                 .is_some_and(|mfa| mfa.enabled == 1);
             if !enrolled || session.mfa_verified != 1 {

@@ -434,6 +434,7 @@ select {
 }
 
 .ui-button--ghost:hover {
+  background-color: transparent;
   color: var(--color-deep-teal);
 }
 

@@ -44,4 +44,4 @@ Read project instructions first. If a dependency is incomplete or required work 
 
 ### Divergences
 
-None.
+- Blocked before implementation: dependency `specs/47-AU-offline-template-editing.md` is incomplete. Its section 3 desktop workflows and user-interface verification remain unchecked; section 4 records unverified offline draft, failure, authorization and reconciliation workflows, plus an unresolved screen-document ownership divergence. Spec 48-AV depends on that editor and requires preservation of its unsaved/offline state. No application changes or verification commands were run for 48-AV. All objectives and acceptance criteria remain unchecked. Owner: project owner / scope-change approver. Decision needed: complete 47-AU first, or explicitly authorize proceeding with 48-AV despite the incomplete dependency.

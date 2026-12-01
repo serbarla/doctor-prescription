@@ -1863,6 +1863,18 @@ pub fn evict_local_cache_row(
     if has_pending_outbox(conn, row_id)? {
         return Ok(false);
     }
+    if table == "templates" {
+        let drafts = diesel::sql_query(
+            "SELECT COUNT(*) AS value FROM template_drafts WHERE template_id = ? OR server_template_id = ?",
+        )
+        .bind::<Text, _>(row_id)
+        .bind::<Text, _>(row_id)
+        .load::<IntRow>(conn)
+        .map_err(|error| error.to_string())?;
+        if drafts.iter().any(|row| row.value > 0) {
+            return Ok(false);
+        }
+    }
     if table == "prescriptions" {
         let unsynced = diesel::sql_query(&format!(
             "SELECT COUNT(*) AS value FROM prescriptions WHERE id = '{}' AND synced_at IS NULL",

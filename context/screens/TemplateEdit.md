@@ -72,12 +72,12 @@ The client gate only selects the visible screen (`Me::can_manage_templates()`, `
 | Published, no draft | Base is `current_version`, else the first version, else `forms::default_document_json`; `saved_draft` is `None`; Publish disabled | First Save creates a new draft; Publish never promotes the current one |
 | Draft template, no versions | Default document (default letterhead, variable sample text, one empty medication row), margin 15; Publish disabled | Save creates version 1 with status `draft` |
 | Unrecognized version status | Base is the first version; `saved_draft` stays `None`; Publish disabled | No guessed draft |
-| Malformed `doc_json` | The form substitutes `TemplateDocument::default()`; Publish stays governed by `saved_draft` | The editor paints no parse error; preview paints `ErrorText` |
+| Malformed `doc_json` | `ErrorText` replaces the editor; no editable default or Save action | The saved document is not overwritten |
 | Unknown variables | No editor warning, no inline mark, no publish block; text is stored as typed | Warning belongs to preview and pre-signing (`Variables no válidas`) |
 | Asset pending or missing | Row can be selected or paints blank; no library error line | Publish refuses a non-ready or unavailable id with the server message |
 | Quota full | No prompt, rejection, or effect on Save and Publish here | The 1-image v1 quota is counted by `/api/assets` and enforced at upload on `/settings/clinic` |
 
-Initial selection is `draft.or(current_version).or(versions.first())`. `forms::template_theme_margin` clamps the base theme's `margin_mm` to 5–40 and defaults to 15. Parse failure is silent and replaced, never displayed inflated. Zero medications or zero image slots is valid; the section and its add button remain, with no EmptyState invented.
+A saved desktop draft takes precedence over `draft.or(current_version).or(versions.first())`. `forms::template_theme_margin` clamps the saved theme's `margin_mm` to 5–40 and defaults to 15 only when no theme exists. Parse failure shows an error. Zero medications or zero image slots is valid.
 
 ### 2.3 Save, publish, and archive
 
@@ -94,12 +94,17 @@ Publish sends exactly `saved_draft`, never `current_version_id` and never a new 
 | Surface | Behaviour |
 |---|---|
 | Web/wasm | Load, save, publish, and archive call the API. Transport failure paints in the feedback slot; no queue |
-| Desktop online | Identical to web. `fetch_assets` feeds the same selects; API results are authoritative |
-| Desktop load failure | `fetch_template` failure falls back to `desktop_local::open_local_db` and `list_templates`, matches `id`, fills empty `versions` through `list_template_versions` plus `get_template_version`, and paints the cached template with no offline badge. No match leaves the API error plus `Volver a plantillas` |
-| Desktop save failure or offline | No local template-version save, no outbox entry, no provisional draft. The API error paints; typed values live only in the form signals |
-| Desktop publish offline | `publish_template_dispatch` calls `desktop_local::publish_local_template`: marks the draft `published`, sets `current_version_id` and template `published`, enqueues `publish_template_version`, returns the local clone. The page reports success, clears `saved_draft`, and reloads from cache. This is a queued publish; no provisional marker exists here |
+| Desktop online | `Guardar borrador` saves the actor-scoped local draft. `Guardar en servidor` explicitly reconciles the saved local copy through the authorized version API |
+| Desktop load failure | An authorized local template and saved draft can reopen without the server. The restored session and local clinic/owner checks remain required |
+| Desktop save failure or offline | An atomic local save retains document, margin and captured server baseline without a version mutation in the outbox. A write failure keeps the unsaved form and prior durable draft |
+| Desktop publish offline | A local unsynced draft cannot publish or enqueue publication. An existing server-saved version still uses the existing publish dispatch; existing outbox rows are retained |
 | Desktop archive offline | `api::archive_template` is called directly. There is no local archive branch or outbox operation; it fails with the transport message and nothing changes |
 | Loading and denial | Loading renders `PageShell` plus `Cargando...`; `actor == None` renders `Redirigiendo...`; denial renders the `PageHeader` and `Volver a plantillas`. None paints a form or page action row. Load failure without cache paints `ErrorText` and that back link, with no `h1` |
+
+Spec 47-AU supersedes the earlier desktop behavior described elsewhere in this document. A saved local draft takes precedence over server versions in the editor. `Borrador guardado localmente.` and `Borrador local sin guardar en el servidor.` distinguish local persistence from server acceptance. The local draft survives navigation, restart and cache eviction. Reload waits for the saved document before mounting the form. Malformed documents show an error instead of an editable default.
+
+Explicit server save compares the captured version identity and revision before updating or creating a server draft. Changed, unavailable or archived server state preserves the local copy and reports an actionable error. Only successful server save clears the local unsynced marker. The local preview uses that same saved document and margin; it is not a published or final version. Full desktop acceptance evidence remains tracked in spec 47-AU.
+
 
 ## 3. Copy text
 
@@ -145,6 +150,10 @@ Variable labels come from `forms::variable_label` for the 14 supported keys. No 
 | Archive confirm / cancel | `Confirmar archivounces` / `Cancelar` | confirm / cancel |
 | Archived notice | `La plantilla está archivada y no admite cambios.` | Warning |
 | Success messages | `Borrador guardado.` / `Versión publicada e inmutable.` / `Plantilla archivada.` | success |
+| Desktop local-save success | `Borrador guardado localmente.` | local persistence, not server acceptance |
+| Desktop unsynced status | `Borrador local sin guardar en el servidor.` | Warning |
+| Explicit server save | `Guardar en servidor` / `Borrador guardado en el servidor.` | Secondary action / success |
+| Desktop cache-read error | `No se pudo leer el borrador local: {error}` | Error; no form |
 | Session check / actor resolution | `Cargando...` / `Redirigiendo...` | status |
 | Denial title / body | `Acceso denegado` / `Solo doctor y administrador pueden editar plantillas.` | heading / sentence |
 | Denied or load-error back link | `Volver a plantillas` | Secondary link |
@@ -170,7 +179,7 @@ Neither string paints here. Publishing does not check variables; the warning exi
 | Page title and subtitle | `model.name`; `template_owner_label(&model.owner_type)` plus `template_status_label(&model.status)` | The stored name, then the two labels from §3.1 joined by ` · ` |
 | Draft id | `model.versions.iter().find(status == "draft")` | `saved_draft: Signal<Option<String>>`; also the form's `version_id` prop |
 | Base version | `draft.or(model.current_version).or(model.versions.first())` | Source of `initial_doc` and margin |
-| Initial document | `base.doc_json`, else `forms::default_document_json()` (`forms.rs:101`) | Parsed `TemplateDocument`; malformed JSON becomes default |
+| Initial document | saved local draft on desktop, otherwise `base.doc_json`, otherwise `forms::default_document_json()` for a template without versions | Parsed `TemplateDocument`; malformed JSON shows an error without an editable default |
 | Initial margin | `base.theme` via `forms::template_theme_margin` (`forms.rs:966`) | 5–40 mm; default 15 |
 | Archived flag | `model.status == "archived"` | Hides the form and the page action row |
 | Form key | `{model.id}-{generation}` | Remount key; `generation` increments on Reload and publish success |
@@ -194,7 +203,7 @@ The base is `doc_json` only. `variables_spec` is neither painted nor editable; t
 - Images are selected from the existing clinic library only. There is no upload, file input, delete, asset endpoint, or quota prompt here. V1 allows 1 library image per clinic; the logo is excluded. Upload and delete live on `/settings/clinic` and are online-only.
 - Archive is irreversible here: it sets `templates.status = "archived"`. There is no unarchive endpoint or control; versions and pins are not deleted. An archived template cannot save, publish, or archive again because the state hides every control.
 - One filled action per viewport: `Publicar versión`, only while non-archived and `saved_draft` is `Some`. It is disabled, not hidden, when no saved draft exists. `Recargar` is Secondary; Save themes and every add/remove are Secondary except each remove, which is Danger.
-- Save truth: saving is an online API call on web and desktop. A desktop save failure or offline Save is not queued or written locally and is not labeled provisional; it paints the API error and keeps values only in form signals. Publish truth: an offline desktop publish writes the local version and outbox and returns success, but this screen carries no provisional marker; `Header.md` owns pending and failed sync (FR-043).
+- Save truth: web saves through the API; desktop saves atomically to an actor-scoped durable local draft without queuing a version mutation. Explicit server save reconciles the captured baseline and clears the unsynced marker only on success. An unsynced draft cannot publish. Existing server-saved publication and queued operations retain their existing dispatch and server authorization.
 - Unknown-variable warnings are not this screen's job. The editor accepts any `{{key}}` text, and Publish never calls `forms::document_warnings`. `/templates/:id/preview` and the pre-signing check paint the warning.
 - No version picker, history, diff, duplicate, rename, delete, unarchive, preview canvas, patient field, or PDF action. Reload is the only recovery control, and it still needs the API or desktop cache.
 
@@ -211,7 +220,7 @@ The base is `doc_json` only. `variables_spec` is neither painted nor editable; t
 | Administrator, clinic master | Full edit; publish and archive accepted |
 | Administrator, doctor-owned template | Load refusal plus back. A desktop cached copy may paint, but every write is refused; no local success is faked |
 | Load failure, no cache | `ErrorText` with the API message; `Volver a plantillas`; no `h1`, form, or actions |
-| Load failure, desktop cache hit | Cached template paints as the editor with no offline badge; writes still hit the server and fail when unreachable |
+| Load failure, desktop cache hit | Authorized cached template and saved local draft reopen; local/unsynced state stays explicit; local Save does not need the server |
 | Archived | Header subtitle ends `Archivada`; Cream Warning notice; no form, Save, Publish, Reload, Archive, confirm, or unarchive. `Vista previa` remains |
 | Published with a draft | Draft is the base; `saved_draft` some; Publish enabled; Save updates that draft |
 | Published, no draft | Current is the base, else the first version; `saved_draft` none; Publish disabled with unchanged label; first Save creates a draft |
@@ -220,14 +229,14 @@ The base is `doc_json` only. `variables_spec` is neither painted nor editable; t
 | `saved_draft` none or some | None: Primary disabled, Save enabled. Some: Primary enabled and publishes that exact id |
 | Saving, save success, save failure | `Guardando...` and Save disabled; then in-form `Borrador guardado.` and a set or updated draft id; or validation or API text, the old draft id, and unsaved fields still in the form |
 | Publish cycle | Busy: target `Publicando...`, disabled, `aria-busy`; shipped has no signal. Success: `Versión publicada e inmutable.`, `saved_draft = None`, `generation += 1`, refetch, form remounts on the new current document, Publish disabled. Failure: error text, draft retained, Publish enabled, document unmodified |
-| Reload | `generation += 1` without clearing `message` or `saved_draft`; fetch resets the draft id and template. Disabled unless status is `draft` or `published` |
+| Reload | Unmounts the old form while the template and durable draft reload, then mounts the saved content and margin. Disabled unless status is `draft` or `published` |
 | Archive idle and confirm | Danger `Archivar plantilla`; then `ConfirmPanel` with `La plantilla archivada no admite cambios.`, `Confirmar archivo`, `Cancelar`; no request until confirm |
 | Archive busy, success, failure | Busy: target confirm and cancel disabled under `busy`; shipped has none. Success: archived template replaces the model, `saved_draft = None`, form and page actions disappear, Warning plus `Plantilla archivada.` Failure: error text, target panel remains open, model unchanged |
 | Unknown variables | Accepted and saved; no inline mark; no publish block; warning only in preview or before signing |
-| Parse error in initial doc | Form shows the default document with no error; Save would overwrite the malformed draft. Only preview paints `ErrorText` |
+| Parse error in initial doc | `ErrorText` and back navigation replace the editor. No default document can overwrite the malformed saved copy |
 | Assets, library, and quota | Pending or missing asset is selectable or blank here; Publish refuses a non-ready or unavailable id. A failed library leaves empty options and no error; `Agregar imagen` appends a blank slot. Quota full has no prompt or effect here: `/api/assetsenge` counts 1 and `/settings/clinic` refuses the upload |
-| Desktop offline save | Save fails with the transport message; typed values stay only in form memory; no outbox entry, provisional draft, or local version |
-| Desktop offline publish | Local publish, outbox entry, and local current version; the page reports `Versión publicada e inmutable.` and reloads from cache; server confirmation is pending under Header's sync indicator |
+| Desktop offline save | Atomic durable draft save; `Borrador guardado localmente.`; no version mutation in the outbox. Failure retains unsaved fields and the previous durable copy |
+| Desktop offline publish | Disabled for an unsynced local draft. Publication of an existing server-saved version retains the existing dispatch; no new publication targets a local-only version |
 | Desktop offline archive | No local branch; transport error; editor and actions stay |
 | Medication empty, add, remove, reorder | The section and `Agregar medicamento` remain for zero rows; add appends an empty seven-field row; remove drops that row and later rows shift up; no reorder control exists, so order is array order |
 
@@ -297,11 +306,11 @@ Line icons only, 1.5px stroke, Ink or Deep Teal. `ErrorText` carries its Alert g
 
 ## 7. Implementation notes
 
-- Shipped: `#[component] fn TemplateEdit(id: String)` at `main.rs:4742-4743`, closing at `:5054`. Signals: `template`, `saved_draft`, `confirming_archive`, `publishing`, `archiving`, `message`, `generation` (`:4748-4754`). The effect (`:4758-4843`) reruns on `generation`, returns while `!checked()`, replaces to `AuthPage` when `user` is `None`, then calls `api::fetch_template(&load_id)`. Success finds the draft version, writes `saved_draft`, and stores the template (`:4770-4778`). Failure falls back on desktop to the local cache (`list_templates`, filling empty `versions` via `list_template_versions` + `get_template_version`, `:4780-4832`); the API error paints only if `template()` is still `None`, with English transport lines (`Could not…` / `Request failed…`) mapped to `No se pudo cargar la plantilla.` (`:4833-4839`).
-- Markup: `PageShell id="templates-page"`; gates use `LoadingState` (`:4845-4858`); denial is `PageHeader` `Acceso denegado` / `Solo doctor y administrador pueden editar plantillas.` plus Secondary `Volver a plantillas` (`:4859-4875`); load failure is `ErrorText` + that back link (`:4876-4893`). The settled view renders `PageHeader` with title `model.name`, subtitle `{owner} · {status}`, Secondary `Vista previa` and `Volver` (`:4910-4933`), archived Warning `Notice` `La plantilla está archivada y no admite cambios.` replacing form and actions (`:4934-4937`), else `forms::TemplateDocumentForm` (`forms.rs:644-1091`) keyed `"{model.id}-{generation}"` (`:4939-4949`).
-- Page actions (`:4950-5041`): Primary `Publicar versión` disabled until `saved_draft` is `Some`, with `publishing` signal and busy label `Publicando...` (`:4951-4989`); Secondary `Recargar` (`:4990-4997`); Danger `Archivar plantilla` opening `ConfirmPanel` (`La plantilla archivada no admite cambios.` / `Confirmar archivo` / `Cancelar`, `busy: archiving()`, busy label `Archivando...`) (`:4998-5041`). Publish calls `publish_template_dispatch(&template_id, &version_id, template().map(|found| (found, profile.clone())))` (`main.rs:1061-1083`); on success it clears `saved_draft`, bumps `generation`, replaces `template`, and sets `Versión publicada e inmutable.` (`:4968-4975`). Archive calls `api::archive_template` directly (`:5019`); on success it clears `saved_draft`, bumps `generation`, replaces `template`, and sets `Plantilla archivada.` (`:5020-5027`).
-- Feedback (`:5043-5051`): the three positive strings (`Borrador guardado.`, `Versión publicada e inmutable.`, `Plantilla archivada.`) paint in a Success `Notice`; everything else paints in `ErrorText`. Inside the form, `Borrador guardado.` is excluded from its `ErrorText` (`forms.rs:1066-1068`), so it paints once.
-- `forms::TemplateDocumentForm` (`forms.rs:644-1091`) is the only editor, built from `SectionCard`/`TextField`/`TextAreaField`/`SelectField`/`Button`/`HintText`; sections `Membrete`, `Cuerpo`, `Imágenes`, `Medicamentos` with the §3.2 labels. Save is `forms::save_document` (`forms.rs:593-641`): validate, serialize with theme `{ "margin_mm": margin }`, then `api::update_template_version` when a saved version exists else `api::create_template_version`; `on_saved` receives `(version.id, doc_json, margin)` and the page sets `saved_draft` plus `Borrador guardado.` (`:4945-4948`). Transport failures map to `No se pudo guardar el borrador.` (`forms.rs:634-638`). Base selection is `draft.or(current_version).or(first)` with margin `forms::template_theme_margin` (`main.rs:4894-4907`; `forms.rs:1094-1101`). The library (`use_resource(api::fetch_assets)`, `forms.rs:658-662`) feeds selects only; a failed read leaves empty options.
+- `TemplateEdit` loads the authorized template and, on desktop, its actor-scoped durable draft. The saved local document and margin take precedence. Reload unmounts the form before fetching so signal initialization cannot retain the previous/default document.
+- `forms::parse_document` validates the initial document before the form mounts. A malformed saved document renders `ErrorText` plus `Volver a plantillas`, never an editable replacement.
+- `forms::TemplateDocumentForm` validates and serializes plain-text structured content. Web Save uses the version API; desktop Save uses `desktop_local::save_template_draft` and reports local persistence separately.
+- `Guardar en servidor` uses `save_local_template_to_server`, preserving local content on a changed revision, unavailable version, archived template or refused request. Successful server save records the actual returned version before publication becomes available.
+- `Publicar versión` requires a saved server version and no unsynced local draft. `Recargar`, archive confirmation and published-version immutability keep their existing roles.
 - Server publish pins and freezes the draft: it sets `current_version_id` and `status = "published"`, collects image-slot plus logo asset ids, and requires each to belong to the actor's clinic and be `status == "ready"`, else `La plantilla referencia una imagen que no está disponible.` Publishing never checks variables; `forms::document_warnings` is preview-owned.
 - §3.4's warning detail is now verbatim where owned: the TemplatePreview `Notice` paints `Variables no válidas: {keys}` (`main.rs:5281`); the `A4Preview` header/footer line (`forms.rs:586`) belongs to `PrescriptionPreview.md` §3's wording and stays. The frozen library fallback `No se pudo cargar la biblioteca de imágenes.` stays clinic-only; this editor's failed library read is silent per §2.2.
 - Verify, in order: `cd persona-sanus && cargo check`; `dx build --release --fullstack`; `caveman-blocks run persona-smoke --dir persona-sanus --port 8091`; `python3 .blocks/markdown-table-check.py --path context/screens/done/TemplateEdit.md --strict`. These are commands to run; this file records no pass claim.

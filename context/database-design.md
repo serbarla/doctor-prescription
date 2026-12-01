@@ -71,7 +71,7 @@ App-owned tables (this design):
 | `payment_transactions` | One row per collection attempt; `id` = PayPhone `clientTransactionId` | §5.7 FR-063–065 |
 | `payment_events` | Idempotent confirmation payloads (first charge + renewals) | §5.7 FR-064/068 |
 
-The seven billing tables (`tax_rates`, `plans`, `billing_accounts`, `payment_methods`, `subscriptions`, `payment_transactions`, `payment_events`) are v1.1-only. Desktop-local (not in server DB): `outbox`, `sync_meta`, `asset_cache`, plus cache mirrors of the clinical tables above. Billing/payment tables are server-only; the desktop caches only entitlement fields in `sync_meta` (v1.1).
+The seven billing tables (`tax_rates`, `plans`, `billing_accounts`, `payment_methods`, `payment_transactions`, `payment_events`) are v1.1-only. Desktop-local (not in server DB): `outbox`, `sync_meta`, `asset_cache`, `template_drafts`, `template_server_links`, plus cache mirrors of the clinical tables above. Billing/payment tables are server-only; the desktop caches only entitlement fields in `sync_meta` (v1.1).
 
 ## 3. Entity-relationship diagram
 
@@ -547,7 +547,7 @@ CREATE INDEX idx_payment_events_tx ON payment_events (transaction_id, created_at
 
 ## 7. Desktop local schema (offline-first, FR-040–043)
 
-The desktop keeps a **separate** SQLite database. It mirrors a read cache of server tables (same column shape) plus these two local-only tables:
+The desktop keeps a **separate** SQLite database. It mirrors a read cache of server tables (same column shape) plus these local-only tables:
 
 ```sql
 CREATE TABLE outbox (
@@ -581,10 +581,35 @@ CREATE TABLE asset_cache (
   local_path TEXT NOT NULL,
   fetched_at TEXT NOT NULL
 );
+
+CREATE TABLE template_drafts (
+  template_id        TEXT NOT NULL,
+  actor_id           TEXT NOT NULL,
+  clinic_id          TEXT NOT NULL,
+  owner_type         TEXT NOT NULL,
+  owner_id           TEXT NOT NULL,
+  server_template_id TEXT,
+  base_version_id    TEXT,
+  base_updated_at    TEXT,
+  base_status        TEXT,
+  doc_json           TEXT NOT NULL,
+  theme              TEXT NOT NULL,
+  unsynced           INTEGER NOT NULL DEFAULT 1,
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  PRIMARY KEY (template_id, actor_id)
+);
+
+CREATE TABLE template_server_links (
+  local_template_id  TEXT PRIMARY KEY,
+  server_template_id TEXT NOT NULL,
+  created_at         TEXT NOT NULL
+);
 ```
 
 - **Images offline (FR-040):** cache every image pinned by a cached published template; verify `sha256` before rendering; never evict an image still referenced by a cached template; local filenames use the asset id only; the cache cap is per asset at the 10 MiB upload cap (logo + one library image ≤ 20 MiB in v1; 60 MiB at the v1.1 five-image quota plus logo). New image uploads are online-only; the outbox carries no image bytes.
 - **Retention (FR-042):** cache evicts **server-backed** prescriptions older than `clinics.retention_days` (default 30). Eviction removes only local rows, never server data; re-download on demand. Rows with no server copy (local `synced_at IS NULL` or still in `outbox`) are never evicted — they are the only copy.
+- **Durable template drafts (spec 47-AU):** save the validated document, theme/margin, actor/clinic ownership and original server version/revision atomically. Repeated saves update one actor-scoped draft without mutating published versions or queuing a version save. Cache refresh and eviction retain the draft and its template row, including a linked server-template row. Explicit authorized server save alone clears `unsynced`; conflicts and failures preserve the prior durable copy and outbox. Initialization is additive and retains existing cache and pending/failed operations.
 - **Entitlement cache (v1.1):** `sync_meta` stores `entitlement_status`, `entitlement_checked_at`, `trial_ends_at`, `server_retention_until`, `image_quota`, `image_render_limit`, and `sync_locked_reason` for offline UI. v1 caches only `last_synced_at`, the active `rx_block`, and `image_quota=1`; there is no entitlement to cache.
 - **Session persistence (offline restart):** `sync_meta` stores `session_token`, `session_user`, `session_profile`, `session_expires_at`, and `session_mfa_verified` (SHA-256 of the token, recorded only after a successful privileged server login and authorized profile lookup). The opaque token is stored plaintext in the app-data dir (`0700`); OS disk encryption is required. A previously MFA-authenticated, unexpired session may resume offline without reauthentication. Privileged legacy caches without the matching assurance marker are rejected; empty or invalid expiry is rejected. The marker is local metadata, not a server credential or proof against local disk tampering. Reachable server refusal or sign-out clears all authentication keys. Remote role changes and device/session revocation cannot be detected while disconnected; the server remains authoritative on reconnect.
 - **`pending_sync` is client-derived**, not a server column: a prescription whose sign/upload still sits in `outbox` (`status` `pending` or `failed`) renders as `pending_sync` (FR-043, `/prescriptions?status=pending_sync`); an acked row flips to `synced` and stays as sync history. Its PDF carries `PENDIENTE DE SINCRONIZACIÓN` and the QR is inactive until the upload succeeds.

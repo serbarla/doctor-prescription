@@ -5393,7 +5393,34 @@ fn TemplateEdit(id: String) -> Element {
             navigator.replace(Route::AuthPage {});
             return;
         }
+        template.set(None);
         let load_id = load_id.clone();
+        #[cfg(feature = "desktop")]
+        {
+            local_doc.set(None);
+            local_margin_mm.set(None);
+            local_base_version.set(None);
+            local_base_updated_at.set(None);
+            local_base_status.set(None);
+            local_unsynced.set(false);
+            match desktop_local::open_local_db()
+                .and_then(|mut conn| desktop_local::load_template_draft(&mut conn, &load_id))
+            {
+                Ok(Some(draft)) => {
+                    local_unsynced.set(draft.unsynced);
+                    local_margin_mm.set(Some(forms::template_theme_margin(Some(&draft.theme))));
+                    local_doc.set(Some(draft.doc_json));
+                    local_base_version.set(draft.base_version_id);
+                    local_base_updated_at.set(draft.base_updated_at);
+                    local_base_status.set(draft.base_status);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    message.set(format!("No se pudo leer el borrador local: {error}"));
+                    return;
+                }
+            }
+        }
         spawn(async move {
             match api::fetch_template(&load_id).await {
                 Ok(found) => {
@@ -5406,21 +5433,15 @@ fn TemplateEdit(id: String) -> Element {
                     #[cfg(feature = "desktop")]
                     if let Ok(mut conn) = desktop_local::open_local_db() {
                         cache_template_for_offline(&mut conn, &found);
-                        if let Ok(Some(draft)) =
-                            desktop_local::load_template_draft(&mut conn, &load_id)
-                        {
-                            local_unsynced.set(draft.unsynced);
-                            local_margin_mm
-                                .set(Some(forms::template_theme_margin(Some(&draft.theme))));
-                            local_doc.set(Some(draft.doc_json));
-                            local_base_version.set(draft.base_version_id);
-                            local_base_updated_at.set(draft.base_updated_at);
-                            local_base_status.set(draft.base_status);
-                        }
                     }
                     template.set(Some(found));
                 }
                 Err(error) => {
+                    #[cfg(feature = "desktop")]
+                    if !is_transport_error(&error) {
+                        message.set(error);
+                        return;
+                    }
                     #[cfg(feature = "desktop")]
                     if let Ok(mut conn) = desktop_local::open_local_db() {
                         if let Ok(Some(value)) =
@@ -5463,18 +5484,6 @@ fn TemplateEdit(id: String) -> Element {
                                     .find(|version| version.status == "draft")
                                     .map(|version| version.id.clone());
                                 saved_draft.set(draft);
-                                if let Ok(Some(draft)) =
-                                    desktop_local::load_template_draft(&mut conn, &load_id)
-                                {
-                                    local_unsynced.set(draft.unsynced);
-                                    local_margin_mm.set(Some(forms::template_theme_margin(Some(
-                                        &draft.theme,
-                                    ))));
-                                    local_doc.set(Some(draft.doc_json));
-                                    local_base_version.set(draft.base_version_id);
-                                    local_base_updated_at.set(draft.base_updated_at);
-                                    local_base_status.set(draft.base_status);
-                                }
                                 template.set(Some(mapped));
                             }
                         }
@@ -5557,6 +5566,20 @@ fn TemplateEdit(id: String) -> Element {
     let initial_doc = local_doc()
         .or_else(|| base.map(|version| version.doc_json.clone()))
         .unwrap_or_else(forms::default_document_json);
+    if let Err(error) = forms::parse_document(&initial_doc) {
+        return rsx! {
+            PageShell { id: "templates-page".to_owned(),
+                ErrorText { text: error }
+                ButtonLink {
+                    to: Route::Templates {},
+                    variant: ButtonVariant::Secondary,
+                    active_class: None,
+                    extra_class: String::new(),
+                    "Volver a plantillas"
+                }
+            }
+        };
+    }
     let initial_margin = local_margin_mm().unwrap_or_else(|| {
         base.map(|version| forms::template_theme_margin(version.theme.as_deref()))
             .unwrap_or(15)
@@ -5806,17 +5829,20 @@ fn TemplatePreview(id: String) -> Element {
         }
         let load_id = load_id.clone();
         #[cfg(feature = "desktop")]
-        let local_state = desktop_local::open_local_db().ok().and_then(|mut conn| {
-            let draft = desktop_local::load_template_draft(&mut conn, &load_id)
-                .ok()
-                .flatten()?;
-            let template_value = desktop_local::get_local_template(&mut conn, &load_id)
-                .ok()
-                .flatten();
-            let images = desktop_local::cached_template_image_sources(&mut conn, &draft.doc_json)
-                .unwrap_or_default();
-            Some((draft, template_value, images))
-        });
+        let local_state = match desktop_local::open_local_db().and_then(|mut conn| {
+            let Some(draft) = desktop_local::load_template_draft(&mut conn, &load_id)? else {
+                return Ok(None);
+            };
+            let template_value = desktop_local::get_local_template(&mut conn, &load_id)?;
+            let images = desktop_local::cached_template_image_sources(&mut conn, &draft.doc_json)?;
+            Ok(Some((draft, template_value, images)))
+        }) {
+            Ok(state) => state,
+            Err(error) => {
+                message.set(format!("No se pudo leer la copia local: {error}"));
+                return;
+            }
+        };
         spawn(async move {
             match api::fetch_template(&load_id).await {
                 Ok(found) => {
@@ -5843,6 +5869,11 @@ fn TemplatePreview(id: String) -> Element {
                     template.set(Some(found));
                 }
                 Err(error) => {
+                    #[cfg(feature = "desktop")]
+                    if !is_transport_error(&error) {
+                        message.set(error);
+                        return;
+                    }
                     #[cfg(feature = "desktop")]
                     if let Some((draft, Some(template_value), images)) = local_state {
                         if let Ok(mapped) = serde_json::from_value::<api::Template>(template_value)

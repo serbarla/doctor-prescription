@@ -323,6 +323,9 @@ Required server behavior:
 - v1 has no entitlement gate. v1.1 re-evaluates `can_sync` on every mutation; reads of retained data stay allowed, and `locked`/`canceled` reject writes with `402 sync_locked`.
 - Server wins for signed data. Only an in-progress draft prompts for a conflict choice.
 - Cache eviction applies only to server-backed rows older than `clinics.retention_days` (default 30). Rows with no server copy are never evicted.
+- Desktop template drafts are separate durable, actor/clinic-scoped records, not cached published versions. Local Save validates and atomically stores the document, theme/margin and captured server baseline without queuing a version mutation. Draft-backed template rows and their linked server identities are protected from cache eviction.
+- Desktop editor and preview prefer the saved local draft. Cached referenced image bytes render offline; missing bytes show a placeholder. Malformed documents and cache-read failures show an error instead of an editable default. Web remains online-only.
+- Explicit template server save compares the captured version identity and revision before using the existing authorized version API. Conflicts, missing or archived versions, transport failures and refusals preserve local content. Only successful server save clears the unsynced marker; a local-only or changed draft cannot publish. Existing outbox rows are retained.
 - `pending_sync` is derived from the outbox, never a server column. Its PDF carries `PENDIENTE DE SINCRONIZACIÓN` and no active QR until the upload is reconciled.
 
 Sync pushes over SSE from the existing axum router, with a 30-second polling fallback (PRD D-11). Do not add a second socket server.

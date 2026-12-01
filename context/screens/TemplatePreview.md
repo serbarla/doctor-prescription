@@ -26,7 +26,7 @@ It never renders:
 - An editor, save, publish, archive, delete, duplicate, upload, or image-picker control. Editing is `/templates/:id/edit`; the library is `/settings/clinic`. This route has no primary action.
 - A PDF, print, share, QR, or verification code. The preview is a browser projection; the `printpdf` renderer is authoritative and is not invoked here (D-01).
 - Billing, price, trial, plan, image quota, or `sync_locked` copy (D-04). No signature or stamp image (D-06). No rich text, formatting toolbar, `contenteditable`, or HTML document source (D-21).
-- An unpersisted draft: a version that is not in `Template.versions` cannot be selected or previewed by typing an id. No synthetic “current draft” beyond the returned versions.
+- An unsaved form buffer. Desktop preview reads a durable actor-scoped local draft, not unsaved editor signals; web selects server-returned versions only.
 
 ## 2. Structure
 
@@ -56,8 +56,8 @@ Regions 7–9 replace the controls and canvas. The header remains mounted in the
 | Web, doctor owner | version + margin | server `doc_json`, sample values, referenced asset URLs | full preview; no publish |
 | Web, doctor, clinic master | version + margin | same | master rows are readable; no ownership action |
 | Web, administrator, clinic master | version + margin | same | any clinic master; no publish |
-| Desktop, online | version + margin | same | same markup and strings |
-| Desktop, unreachable | none | `ErrorText` | the shipped effect has no local template fallback; the preview is unavailable offline |
+| Desktop, online | version + margin | saved local draft first, otherwise server version | explicit version selection remains available |
+| Desktop, unreachable | version + margin when a saved local draft is available | saved document and margin, cached referenced image bytes | local/unsynced label; missing bytes show a placeholder; missing or malformed document shows an error |
 | No session | — | — | replace `/login` |
 | No role / nursing / secretary | — | — | denied notice |
 
@@ -65,7 +65,7 @@ Role changes only whether the page paints; it never changes the sheet, margin bo
 
 ### 2.2 Version state
 
-The version select lists `Template.versions` in server order, labelled `Versión {version_no} — {status}`. It starts on `Template.current_version` when present, otherwise the first version. A template with no versions renders the empty state instead of an empty select plus blank sheet.
+The version select retains explicit server-version choices. On desktop a saved local draft takes precedence and appears as `Borrador local sin sincronizar` while unsynced. Otherwise selection starts on `Template.current_version`, then the first version. No versions and no saved local draft renders the empty state.
 
 Switching the version does three things: sets the selected id, resets the margin to `forms::template_theme_margin(version.theme)` clamped to 5–40, and recomputes the document warnings from that version's `doc_json`. It does not persist, publish, or re-fetch the template. The warning list is derived from the selected version only.
 
@@ -75,13 +75,7 @@ The margin input changes the projection, not the stored document: it never write
 
 `forms::parse_document` failure is the document error state: the header and controls stay, the canvas is replaced by the error text, and the page offers no retry. Unknown variables from `forms::document_warnings` are a warning state: the canvas still renders, with each unresolved key painted as warning text rather than a literal `{{key}}`, and the `Notice` lists the keys.
 
-The shipped `A4Preview` call passes only `doc_json`, `sample_values`, and `margin_mm`. `image_sources` is empty, so:
-
-- a document without images projects correctly;
-- an image slot with no bytes paints the renderer's `Imagen: {caption}` fallback;
-- a document that references a clinic asset does not show it in this preview, even though the published PDF would.
-
-Target uses the existing asset read, not a new endpoint: `api::fetch_assets()` (`api.rs:923`) returns `AssetLibrary.assets`, each `AssetRow { id, kind, url, status, ... }`; `forms::parse_document(version.doc_json)` exposes `letterhead.logo_asset_id` and `images[].asset_id`. Build `image_sources` as `(asset_id, url)` for ready rows whose id is referenced by the selected version, and pass it to `A4Preview`. The logo and image kinds both participate; the v1 quota still applies in the editor, not here. If the asset read fails, keep `image_sources` empty and let the renderer's placeholder speak; do not block the document projection on images. Signed URLs last 15 minutes, so the asset read happens on version change and on mount, not once per app session.
+`A4Preview` receives the selected document, sample values, saved margin and available image sources. Server-version previews use ready referenced assets from the existing asset read. Desktop local-draft previews use referenced bytes from the existing local asset cache, not a claim of a remote fetch. Missing bytes paint `Imagen: {caption}` without blocking the document projection. No upload or new asset endpoint exists here.
 
 ### 2.4 Margin and responsive state
 
@@ -120,6 +114,9 @@ The shipped subtitle reads `Proyección 210 × 297 mm con valores de ejemplo.`; 
 | Redirect gate | `Redirigiendo...` |
 | Denied title | `Acceso denegado` |
 | Denied body | `Solo doctor y administrador pueden ver la vista previa.` |
+| Desktop local draft option/status | `Borrador local sin sincronizar` |
+| Desktop local draft hint | `Esta vista previa no está publicada ni es definitiva. Usa imágenes disponibles en la caché local.` |
+| Desktop cache-read error | `No se pudo leer la copia local: {error}` |
 
 Status labels in the version options are `Borrador`, `Publicada`, `Archivada`, `Desconocido` through `version_status_label`.
 
@@ -147,7 +144,7 @@ The document body, letterhead, footer, variables, and medication lines are store
 | Template identity | `api::fetch_template(id)` → `api::Template` | authorized template record for this path id |
 | Role gate | `Me::can_manage_templates()` (`api.rs:68`) | Administrator/Doctor paint; other roles denied |
 | Version options | `Template.versions` | one per stored version: `Versión {version_no} — {version_status_label(status)}` |
-| Initial version | `Template.current_version` else `versions.first()` | current version preferred |
+| Initial version | saved local desktop draft, otherwise `Template.current_version`, otherwise `versions.first()` | saved local content takes precedence without hiding explicit server-version selection |
 | Version document | `api::TemplateVersion.doc_json` | parsed by `forms::parse_document`; no HTML, no raw text injection |
 | Margin | `forms::template_theme_margin(version.theme)`; local override; clamped 5–40 | per-page padding in mm |
 | Sample values | `forms::sample_values()` | static fictional values for the supported variables |
@@ -167,7 +164,7 @@ The page issues one template read on mount and one asset read on mount/version c
 - The sheet is a projection, not an issued PDF. 210 × 297 mm at CSS 1 mm = 1 px-equivalent; `printpdf` remains authoritative (D-01, FR-022). Never claim byte-identical output and never call `pdf::render` from this screen.
 - The preview never publishes, archives, saves, deletes, duplicates, uploads, or changes an asset. Publish and archive stay in `/templates/:id/edit`.
 - The margin control is a projection control. It does not write `theme`, `doc_json`, or any stored value; no autosave exists.
-- Only stored versions are selectable. The page does not synthesize a draft, fetch an arbitrary version by id, or accept typed version input.
+- Only persisted documents are selectable: server versions and the actor-scoped saved desktop draft. The page never previews an unsaved form buffer or accepts an arbitrary typed version id.
 - No PHI: `forms::sample_values` are constants, not database data. No patient name, cédula, birth date, diagnosis, medication, or real prescription number appears. The template's own letterhead/body may contain generic sample prose, but the page must not join it to a patient record.
 - No PHI in the URL: only the opaque template `id` is in the path. Asset URLs are signed and short-lived, not page copy; they must not be placed in a visible link, title, analytics event, or log line.
 - Plain text only (D-21): document values are structured text resolved by the forms renderer. No HTML payload, rich-text editor, `contenteditable`, or markdown rendering exists here.
@@ -199,7 +196,7 @@ The page issues one template read on mount and one asset read on mount/version c
 | Referenced asset pending/missing | Slot paints `Imagen: {caption}`; the document still projects; no upload control |
 | Asset read fails | Canvas still renders with placeholders; no page-level error replaces the document; no new endpoint |
 | Archived template | Same read-only projection; no publish/archive control exists here to hide |
-| Desktop offline | No local fallback in the shipped effect: fetch error; back link only. Do not claim cached preview |
+| Desktop offline | Authorized saved local draft and cached image bytes render without the server; local/unsynced state is explicit. Missing bytes show a placeholder; no draft or malformed document shows an error |
 | Signed URLs expire | The projection may lose an image until the next read; do not cache URLs or claim permanence |
 | Mobile / 320px | Controls one column; canvas scrolls horizontally; sheet not scaled or cropped |
 | Reduced motion | No animation; no transition on select, margin, or warning |
@@ -275,7 +272,7 @@ Shipped: `#[component] fn TemplatePreview(id: String)` at `persona-sanus/src/mai
 
 Current behavior:
 
-- The load effect (`:5069-5097`) gates on `checked` and `user`, replaces `/login` when signed out, and calls `api::fetch_template(&load_id)` once (no generation/reload signal). On success it picks `current_version.or(versions.first())`, sets `selected` and `margin` via `forms::template_theme_margin` (`:5080-5088`). On failure `message` holds the API error, with English transport lines mapped to `No se pudo cargar la vista previa.` (`:5090-5095`). There is **no desktop local fallback** in this component, so a desktop offline preview is an error, not a cached sheet.
+- Spec 47-AU adds actor-scoped durable draft loading before server-version selection. The offline projection uses the saved document, margin and available referenced image bytes from the existing asset cache. It does not claim a remote fetch or publication. Server-version choices remain explicit; web stays online-only.
 - Image sources are shipped: a second effect (`:5099-5147`) runs on `selected`, parses the selected `doc_json`, collects `letterhead.logo_asset_id` plus each `images[].asset_id` (`:5117-5132`), calls `api::fetch_assets()`, and keeps ready `logo`/`image` rows whose id is referenced, mapping them to `(asset.id, url)` (`:5133-5144`). A failed asset read leaves `image_sources` empty and never replaces the document with an error.
 - Gates render `PageShell id="templates-page"` with `LoadingState` (`:5149-5162`); denial renders `PageHeader` plus an Error `Notice` (`Acceso denegado` / `Solo doctor y administrador pueden ver la vista previa.`) with no back link (`:5163-5173`); load failure renders `ErrorText` + Secondary `Volver a plantillas` (`:5174-5192`).
 - No versions renders `PageHeader` (`Vista previa A4 — {name}` / `210 × 297 mm con valores de ejemplo.`), title-only `EmptyState`, and Secondary `Abrir editor` (`:5203-5220`).
@@ -295,7 +292,7 @@ caveman-blocks run persona-smoke --dir persona-sanus --port 8091
 python3 .blocks/markdown-table-check.py --path context/screens/done/TemplatePreview.md --strict
 ```
 
-A browser pass is needed for: a template with one version and no images; a version with a referenced logo/image; a version with an unknown variable; a template with zero versions; and an archived template. The desktop offline case must show the error, not a cached sheet.
+A browser pass is needed for: a template with one version and no images; a version with a referenced logo/image; a version with an unknown variable; a template with zero versions; and an archived template. Spec 47-AU owns desktop offline acceptance, including saved local draft selection, restart, cached images and missing-image placeholders.
 
 - Do not add: an editor, save, publish, archive, delete, duplicate, rename, restore, upload, or image-picker control.
 - Do not add: a PDF, print, share, QR, or verification-code action; no `pdf::render` call.

@@ -220,6 +220,7 @@ impl Default for TemplateDocument {
     }
 }
 
+#[cfg(feature = "server")]
 pub fn hvq_preset_document() -> TemplateDocument {
     TemplateDocument {
         schema_version: SCHEMA_VERSION,
@@ -2154,7 +2155,7 @@ fn render_layout_block(
 fn save_document(
     mut saving: Signal<bool>,
     mut message: Signal<String>,
-    mut saved_version: Signal<Option<String>>,
+    saved_version: Signal<Option<String>>,
     template_id: String,
     owner_type: String,
     owner_id: String,
@@ -2218,6 +2219,7 @@ fn save_document(
     {
         let _ = (&owner_type, &owner_id, &actor_id, &base_updated_at, &base_status);
         let _ = &on_local_saved;
+        let mut saved_version = saved_version;
         spawn(async move {
             let result = match existing {
                 Some(version_id) => {

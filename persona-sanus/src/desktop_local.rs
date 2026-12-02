@@ -1,4 +1,4 @@
-use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use diesel::prelude::*;
 use diesel::sql_types::{BigInt, Integer, Nullable, Text};
 use diesel::sqlite::SqliteConnection;
@@ -476,7 +476,6 @@ pub struct LocalSession {
     pub token: String,
     pub user: Value,
     pub profile: Option<Value>,
-    pub expires_at: String,
 }
 pub fn save_local_session(
     token: &str,
@@ -547,7 +546,6 @@ pub fn load_local_session() -> Option<LocalSession> {
         token,
         user,
         profile,
-        expires_at,
     })
 }
 pub fn clear_local_session() {
@@ -3024,9 +3022,6 @@ pub fn offline_supersede(
     })
 }
 
-pub fn date_now() -> NaiveDate {
-    Utc::now().date_naive()
-}
 
 #[cfg(test)]
 pub(crate) mod issued_snapshot_tests {

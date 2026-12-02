@@ -4451,9 +4451,9 @@ fn PatientDetail(id: String) -> Element {
                     history.set(found);
                     history_message.set(String::new());
                 }
-                Err(error) => {
+                Err(_error) => {
                     #[cfg(feature = "desktop")]
-                    if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                    if let Ok(mut conn) = open_cache_for_network_error(&_error).await {
                         if let Ok(found) = desktop_local::list_prescriptions(&mut conn, "") {
                             let mut mapped = Vec::new();
                             for value in found {
@@ -5069,9 +5069,9 @@ fn Templates() -> Element {
                     }
                     Err(_) => message.set("No se pudo leer la lista de plantillas.".to_owned()),
                 },
-                Err(error) => {
+                Err(_error) => {
                     #[cfg(feature = "desktop")]
-                    if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                    if let Ok(mut conn) = open_cache_for_network_error(&_error).await {
                         match desktop_local::list_templates(&mut conn).and_then(|rows| {
                             rows.into_iter()
                                 .map(|row| serde_json::from_value(row).map_err(|error| error.to_string()))
@@ -5384,11 +5384,14 @@ fn TemplateEdit(id: String) -> Element {
     let mut message = use_signal(String::new);
     let mut generation = use_signal(|| 0);
     let mut local_unsynced = use_signal(|| false);
-    let mut local_doc = use_signal(|| None::<String>);
-    let mut local_margin_mm = use_signal(|| None::<u32>);
-    let mut local_base_version = use_signal(|| None::<String>);
-    let mut local_base_updated_at = use_signal(|| None::<String>);
-    let mut local_base_status = use_signal(|| None::<String>);
+    let local_doc = use_signal(|| None::<String>);
+    let local_margin_mm = use_signal(|| None::<u32>);
+    let local_base_version = use_signal(|| None::<String>);
+    let local_base_updated_at = use_signal(|| None::<String>);
+    let local_base_status = use_signal(|| None::<String>);
+    #[cfg(feature = "desktop")]
+    let (mut local_doc, mut local_margin_mm, mut local_base_version, mut local_base_updated_at, mut local_base_status) =
+        (local_doc, local_margin_mm, local_base_version, local_base_updated_at, local_base_status);
     let mut saving_server = use_signal(|| false);
     let load_id = id.clone();
     let template_id = id.clone();
@@ -5828,10 +5831,13 @@ fn TemplatePreview(id: String) -> Element {
     let mut margin_text = use_signal(|| "15".to_owned());
     let mut message = use_signal(String::new);
     let mut image_sources = use_signal(Vec::<(String, String)>::new);
-    let mut local_doc = use_signal(|| None::<String>);
-    let mut local_margin_mm = use_signal(|| None::<u32>);
-    let mut local_unsynced = use_signal(|| false);
-    let mut cached_images = use_signal(Vec::<(String, String)>::new);
+    let local_doc = use_signal(|| None::<String>);
+    let local_margin_mm = use_signal(|| None::<u32>);
+    let local_unsynced = use_signal(|| false);
+    let cached_images = use_signal(Vec::<(String, String)>::new);
+    #[cfg(feature = "desktop")]
+    let (mut local_doc, mut local_margin_mm, mut local_unsynced, mut cached_images) =
+        (local_doc, local_margin_mm, local_unsynced, cached_images);
     let load_id = id.clone();
 
     use_effect(move || {
@@ -7553,9 +7559,9 @@ fn PrescriptionPreview(id: String) -> Element {
         spawn(async move {
             match api::fetch_prescription(&load_id).await {
                 Ok(found) => prescription.set(Some(found)),
-                Err(error) => {
+                Err(_error) => {
                 #[cfg(feature = "desktop")]
-                if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                if let Ok(mut conn) = open_cache_for_network_error(&_error).await {
                     if let Ok(Some(found)) = desktop_local::get_prescription(&mut conn, &load_id) {
                         if let Ok(parsed) = serde_json::from_value(found) {
                             prescription.set(Some(parsed));
@@ -7800,6 +7806,7 @@ fn PrescriptionPreview(id: String) -> Element {
                                     let inputs_issued = pdf_issued.clone();
                                     let inputs_margin = pdf_margin;
                                     let inputs_title = format!("Receta-{preview_id}.pdf");
+                                    #[cfg(feature = "desktop")]
                                     let local_pdf_id = preview_id.clone();
                                     spawn(async move {
                                         #[cfg(any(feature = "server", feature = "desktop"))]

@@ -92,7 +92,7 @@ fn error_message(value: &Value, status: reqwest::StatusCode) -> String {
 pub enum RequestError {
     Network(String),
     Response(String),
-    DraftConflict { message: String, current: Value },
+    DraftConflict { message: String, #[cfg(feature = "desktop")] current: Value },
 }
 
 impl RequestError {
@@ -141,7 +141,9 @@ pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value
         .text()
         .await
         .map_err(|error| RequestError::Network(format!("No se pudo leer la respuesta del servidor: {error}")))?;
-    let mut value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    #[cfg(feature = "desktop")]
+    let mut value = value;
     if status.is_success() {
         Ok(value)
     } else if status == reqwest::StatusCode::CONFLICT
@@ -150,6 +152,7 @@ pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value
     {
         Err(RequestError::DraftConflict {
             message: error_message(&value, status),
+            #[cfg(feature = "desktop")]
             current: value["current"].take(),
         })
     } else {

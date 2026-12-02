@@ -1245,9 +1245,6 @@ pub fn list_audit(
 pub struct SyncEvent {
     #[diesel(sql_type = BigInt)]
     pub cursor: i64,
-    pub action: String,
-    pub entity: String,
-    pub entity_id: String,
     pub at: String,
 }
 
@@ -1257,7 +1254,7 @@ pub fn list_sync_events(
     since: i64,
 ) -> QueryResult<Vec<SyncEvent>> {
     diesel::sql_query(
-        "SELECT a.rowid AS cursor, a.action, a.entity, a.entity_id, a.at \
+        "SELECT a.rowid AS cursor, a.at \
          FROM audit_log a INNER JOIN clinic_members m ON m.profile_id = a.actor_id \
          WHERE m.clinic_id = :clinic_id AND a.rowid > :since \
          ORDER BY a.rowid ASC LIMIT 200",

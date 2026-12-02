@@ -519,29 +519,6 @@ pub async fn supersede_prescription(id: &str) -> Result<Prescription, String> {
     serde_json::from_value(value).map_err(|_| "No se pudo leer la corrección.".to_owned())
 }
 
-#[cfg(feature = "desktop")]
-pub async fn reconcile_supersede_prescription(
-    id: &str,
-    client_id: &str,
-    new_prescription_id: &str,
-    rx_number: i64,
-    rx_block_id: &str,
-    issued_snapshot: &IssuedSnapshot,
-) -> Result<Prescription, String> {
-    let value = post_json(
-        &format!("/api/prescriptions/{id}/supersede"),
-        json!({
-            "clientId": client_id,
-            "newPrescriptionId": new_prescription_id,
-            "acknowledgeWarnings": true,
-            "rxNumber": rx_number,
-            "rxBlockId": rx_block_id,
-            "issuedSnapshot": issued_snapshot,
-        }),
-    )
-    .await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer la corrección.".to_owned())
-}
 
 fn uuid_like() -> String {
     format!(

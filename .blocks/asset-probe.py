@@ -76,7 +76,7 @@ def totp_code(secret):
     """Compute the current TOTP code for a base32 secret with stdlib only."""
     key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
     counter = int(time.time()) // 30
-    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha256).digest()
+    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
     offset = digest[-1] & 0x0F
     value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
     return f"{value % 1000000:06d}"

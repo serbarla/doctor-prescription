@@ -1060,6 +1060,20 @@ pub async fn upload_asset(file_name: String, bytes: Vec<u8>) -> Result<AssetRow,
     serde_json::from_value(value).map_err(|_| "No se pudo leer la imagen subida.".to_owned())
 }
 
+pub async fn upload_template_image(
+    template_id: &str,
+    file_name: String,
+    bytes: Vec<u8>,
+) -> Result<AssetRow, String> {
+    let value = post_file(
+        &format!("/api/assets?templateId={}", encode_query(template_id)),
+        file_name,
+        bytes,
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|_| "No se pudo leer la imagen subida.".to_owned())
+}
+
 pub async fn upload_logo(file_name: String, bytes: Vec<u8>) -> Result<AssetRow, String> {
     let value = post_file("/api/clinic/logo", file_name, bytes).await?;
     serde_json::from_value(value).map_err(|_| "No se pudo leer el logo subido.".to_owned())

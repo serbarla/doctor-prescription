@@ -5630,6 +5630,12 @@ fn TemplateEdit(id: String) -> Element {
                     actor_id: profile.profile.id.clone(),
                     base_updated_at,
                     base_status,
+                    can_upload_image: (profile.is_doctor()
+                        && model.owner_type == "doctor"
+                        && profile.doctor.as_ref().is_some_and(|doctor| doctor.id == model.owner_id))
+                        || (profile.is_administrator()
+                            && model.owner_type == "clinic"
+                            && profile.clinic.as_ref().is_some_and(|clinic| clinic.id == model.owner_id)),
                     on_saved: move |(version_id, _, _)| {
                         saved_draft.set(Some(version_id));
                         local_unsynced.set(false);

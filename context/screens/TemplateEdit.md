@@ -7,7 +7,7 @@
 | Route | `/templates/:id/edit` — `Route::TemplateEdit { id: String }` (`persona-sanus/src/main.rs:80-81`); authenticated shell; `checked` false shows the shell loading state; a missing session is replaced with `/login` (`Route::AuthPage {}`); `Me::can_manage_templates()` is false for `nursing`, `secretary`, and no role, which get the denial; no query parameters; the route id is the only URL value |
 | Layout | Inside `#[layout(Navbar)]` (opens at `main.rs:51`, never closed, so every authenticated route wears it). `PageShell id="templates-page"` → `.ui-page` → `.ui-container.ui-stack`: 48px top padding, 80px bottom, 24px inline, 24px stack gap. Paper canvas; archived Warning is a Cream band; flat elevation. No full-bleed exception |
 | Locale | `es-EC` on every string; `receta` and `cédula` keep Ecuador spelling; dates `DD-MM-AAAA`; 24-hour time; `·` joins subtitle and variable labels |
-| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — the sitemap cell is implemented, guarded by `can_manage_templates()`. Shipped: form-only editor over versioned `doc_json` through `PageShell`/`PageHeader`, `SectionCard`/`FormGrid`/`ActionRow` controls, Warning and Success `Notice`, `ErrorText`, `ConfirmPanel`; existing-asset selection with no upload, one-image quota hint, draft save, publish gated on `saved_draft`, irreversible archive; no new route, endpoint, role, field, or upload surface |
+| Status | Implemented editor with online image upload for an owning doctor or administrator editing a clinic master (spec 48-AV). Server authorization, shared clinic quota and publish-time asset pins remain authoritative. |
 
 The editor for one reusable prescription template. It edits a doctor's own template, or a clinic master as Administrator, and changes only the template document. This file freezes region order, copy, geometry, and states for the shipped component; it introduces no route, endpoint, table, column, role, permission, or field.
 
@@ -18,7 +18,7 @@ The screen performs five jobs, in order:
 1. **Identify.** Name the template from `model.name` and state its ownership and life cycle: `Plantilla del médico` or `Maestra de la clínica`, then `Borrador`, `Publicada`, or `Archivada`.
 2. **Fill the header.** Edit the letterhead logo selection, doctor and clinic details, primary and accent colors, and A4 page margin.
 3. **Shape the document.** Edit the body and footer as plain text, and insert a supported variable token at the end of the body.
-4. **Attach structured content.** Select existing clinic library assets into image slots with a caption, and add, edit, or remove medication rows.
+4. **Attach structured content.** Upload a JPEG/PNG online when authorized, select a ready clinic library image into an image slot, and edit captions or medication rows.
 5. **Gate the life cycle.** Save a draft, publish that saved draft as an immutable version that pins its asset ids, or archive after a two-step confirmation.
 
 It never renders:
@@ -27,7 +27,7 @@ It never renders:
 - Billing, price, trial, plan, entitlement, invoice, or `sync_locked` copy (D-04).
 - A signature or stamp image, upload, slot, or preview (D-06). The footer holds plain text, including a printed signature line; the doctor signs paper.
 - A rich-text editor, WYSIWYG surface, formatting toolbar, `contenteditable`, or HTML rendering (D-21). Body and footer are plain textareas; the document is structured JSON.
-- An image upload or delete control, file picker, second asset endpoint, version history, preview canvas, patient picker, PDF action, or unarchive action.
+- An image delete control, second asset endpoint, version history, preview canvas, patient picker, PDF action, or unarchive action.
 - More than one filled teal action: the sole Primary is `Publicar versión`, disabled until a saved draft id exists. Archived and denied states render none.
 
 ## 2. Structure
@@ -57,7 +57,7 @@ Orders 3 and 4–7 are mutually exclusive. Order 8 belongs to order 7. Nothing i
 | `user` present, `actor` unresolved (`None`) | `LoadingState` `Redirigiendo...`; no fetch | Root id |
 | No role, `nursing`, `secretary` | Denial `PageHeader`: `Acceso denegado` / `Solo doctor y administrador pueden editar plantillas.`; Secondary `Volver a plantillas` | No form, actions, fetch, or archived notice |
 | `doctor`, own template | Full header, form, feedback, page actions | Publish enabled only with `saved_draft` |
-| `doctor`, clinic master | Same editor; the read succeeds, writes refuse through `template_access(..., write: true)` | Ownership is not inferred client-side |
+| `doctor`, clinic master | No upload control; server refuses template-scoped uploads and writes | Reading a clinic master does not grant edit authority |
 | `administrator`, clinic master | Same editor; writes succeed | Editing a doctor-owned template is refused server-side |
 | `administrator`, doctor-owned template | Load refusal (`Plantilla no encontrada.`) plus `Volver a plantillas`; a desktop cached copy may paint, but writes fail | No optimistic edit or archive |
 
@@ -74,8 +74,8 @@ The client gate only selects the visible screen (`Me::can_manage_templates()`, `
 | Unrecognized version status | Base is the first version; `saved_draft` stays `None`; Publish disabled | No guessed draft |
 | Malformed `doc_json` | `ErrorText` replaces the editor; no editable default or Save action | The saved document is not overwritten |
 | Unknown variables | No editor warning, no inline mark, no publish block; text is stored as typed | Warning belongs to preview and pre-signing (`Variables no válidas`) |
-| Asset pending or missing | Row can be selected or paints blank; no library error line | Publish refuses a non-ready or unavailable id with the server message |
-| Quota full | No prompt, rejection, or effect on Save and Publish here | The 1-image v1 quota is counted by `/api/assets` and enforced at upload on `/settings/clinic` |
+| Asset pending or missing | Only ready library images appear as new selections | Publish refuses a non-ready, deleted, cross-clinic or unavailable id |
+| Quota full | Shared used/limit count remains visible; upload surfaces the server quota error | Save and Publish remain independent of the quota |
 
 A saved desktop draft takes precedence over `draft.or(current_version).or(versions.first())`. `forms::template_theme_margin` clamps the saved theme's `margin_mm` to 5–40 and defaults to 15 only when no theme exists. Parse failure shows an error. Zero medications or zero image slots is valid.
 
@@ -104,6 +104,12 @@ Publish sends exactly `saved_draft`, never `current_version_id` and never a new 
 Spec 47-AU supersedes the earlier desktop behavior described elsewhere in this document. A saved local draft takes precedence over server versions in the editor. `Borrador guardado localmente.` and `Borrador local sin guardar en el servidor.` distinguish local persistence from server acceptance. The local draft survives navigation, restart and cache eviction. Reload waits for the saved document before mounting the form. Malformed documents show an error instead of an editable default.
 
 Explicit server save compares the captured version identity and revision before updating or creating a server draft. Changed, unavailable or archived server state preserves the local copy and reports an actionable error. Only successful server save clears the local unsynced marker. The local preview uses that same saved document and margin; it is not a published or final version. Full desktop acceptance evidence remains tracked in spec 47-AU.
+
+Spec 48-AV adds `FileField` in the image section only for the owning doctor or an administrator editing their clinic master. The picker accepts JPEG/PNG and shows the 10 MB limit. The shared clinic used/limit count excludes logos. Upload uses the existing `/api/assets` path with `templateId`; the server checks template write authority and archived state before processing the file, then derives asset owner and clinic from the authenticated actor through the existing upload service. Generic administrator clinic-library upload and administrator-only logo authorization stay unchanged.
+
+The picker is disabled during upload and while offline. A reachability check also rejects a disconnect after the picker opens; no upload is queued. Progress and success use a status region; read, validation, permission, storage and quota errors remain visible without changing the form. Cancelled selection performs no operation. Success refreshes only the library resource, not the form or template. The returned ready image becomes selectable through the existing slot controls. Upload does not save, select or publish automatically. Unsaved text, margins, captions and medication values remain intact.
+
+When the editor reports offline, `Comprobar conexión` checks server reachability without remounting the form. A successful check refreshes the library and enables the picker; a failed check retains all fields and reports that no image was queued. The check is disabled while in progress.
 
 
 ## 3. Copy text
@@ -184,7 +190,7 @@ Neither string paints here. Publishing does not check variables; the warning exi
 | Archived flag | `model.status == "archived"` | Hides the form and the page action row |
 | Form key | `{model.id}-{generation}` | Remount key; `generation` increments on Reload and publish success |
 | Assets | `use_resource(api::fetch_assets)` (`api.rs:923`) → `AssetLibrary.assets` (`AssetRow`, `api.rs:878-890`) | Option ids, labels, kinds; no thumbnails |
-| Library quota | `AssetLibrary.quota` | Limit 1; used counts image assets; logo excluded; static hint only |
+| Library quota | `AssetLibrary.quota` | Shared used/limit count; one non-deleted image per clinic, logo excluded; server enforces upload quota |
 | Letterhead | `document().letterhead` (`forms.rs:43-49`) | Logo id, doctor and clinic text, primary and accent colors |
 | Body and footer | `document().body`, `.footer` | Plain text, including typed or inserted `{{key}}` tokens |
 | Image slots | `document().images` (`Vec<ImageSlot>`, `forms.rs:58-64`) | Asset id and caption per row |
@@ -199,8 +205,8 @@ The base is `doc_json` only. `variables_spec` is neither painted nor editable; t
 - No billing, price, trial, plan, entitlement, invoice, or `sync_locked` copy or state (D-04). No signature or stamp image, field, upload, or preview (D-06); the footer is text. No rich text, `contenteditable`, toolbar, or HTML persistence (D-21).
 - `doc_json` is structured JSON built from form fields by serde and validated by `forms::validate_document` (`forms.rs:136-178`) and `service::template_document`; it is never HTML. Limits: colors `#RRGGBB`, doctor and clinic details 4000 characters, body 40000, footer 4000, images 10, caption 500, medications 50, most medication fields 500, notes 1000.
 - Publish requires an existing saved draft id and targets exactly that id. It never publishes `current_version_id`, never creates a version, and is disabled when no draft exists. Save updates only a server draft; a published version is immutable (`Una versión publicada es inmutable.`).
-- Publish pins every asset id referenced by the just-published document: each image slot plus the letterhead logo, sorted and deduplicated. Every id must belong to the actor's clinic and be `status == "ready"`, else publish is refused with `La plantilla referencia una imagen que no está disponible.` Missing ids are not pinned.
-- Images are selected from the existing clinic library only. There is no upload, file input, delete, asset endpoint, or quota prompt here. V1 allows 1 library image per clinic; the logo is excluded. Upload and delete live on `/settings/clinic` and are online-only.
+- Draft creation, draft updates and publication reject asset ids outside the actor's clinic, deleted assets and assets whose status is not `ready`. Publication pins every referenced image and letterhead logo, sorted and deduplicated, in the same transaction. Unavailable references return `La plantilla referencia una imagen que no está disponible.` without persisting the rejected draft change or pins.
+- Image upload is online-only and uses the existing file input and asset service. Only the owning doctor or administrator editing a clinic master sees the control. New slot choices include ready images only. The clinic-wide quota is shared across all owners. No image upload is queued, and upload never saves or publishes the document. Delete remains on `/settings/clinic`.
 - Archive is irreversible here: it sets `templates.status = "archived"`. There is no unarchive endpoint or control; versions and pins are not deleted. An archived template cannot save, publish, or archive again because the state hides every control.
 - One filled action per viewport: `Publicar versión`, only while non-archived and `saved_draft` is `Some`. It is disabled, not hidden, when no saved draft exists. `Recargar` is Secondary; Save themes and every add/remove are Secondary except each remove, which is Danger.
 - Save truth: web saves through the API; desktop saves atomically to an actor-scoped durable local draft without queuing a version mutation. Explicit server save reconciles the captured baseline and clears the unsynced marker only on success. An unsynced draft cannot publish. Existing server-saved publication and queued operations retain their existing dispatch and server authorization.
@@ -234,7 +240,7 @@ The base is `doc_json` only. `variables_spec` is neither painted nor editable; t
 | Archive busy, success, failure | Busy: target confirm and cancel disabled under `busy`; shipped has none. Success: archived template replaces the model, `saved_draft = None`, form and page actions disappear, Warning plus `Plantilla archivada.` Failure: error text, target panel remains open, model unchanged |
 | Unknown variables | Accepted and saved; no inline mark; no publish block; warning only in preview or before signing |
 | Parse error in initial doc | `ErrorText` and back navigation replace the editor. No default document can overwrite the malformed saved copy |
-| Assets, library, and quota | Pending or missing asset is selectable or blank here; Publish refuses a non-ready or unavailable id. A failed library leaves empty options and no error; `Agregar imagen` appends a blank slot. Quota full has no prompt or effect here: `/api/assetsenge` counts 1 and `/settings/clinic` refuses the upload |
+| Assets, library, and quota | Ready library images are selectable. Library errors are visible; upload refreshes only library options, preserving unsaved fields. Shared used/limit count excludes logos. A full quota surfaces the server error. Upload is hidden without ownership, disabled offline or busy, and never queued |
 | Desktop offline save | Atomic durable draft save; `Borrador guardado localmente.`; no version mutation in the outbox. Failure retains unsaved fields and the previous durable copy |
 | Desktop offline publish | Disabled for an unsynced local draft. Publication of an existing server-saved version retains the existing dispatch; no new publication targets a local-only version |
 | Desktop offline archive | No local branch; transport error; editor and actions stay |

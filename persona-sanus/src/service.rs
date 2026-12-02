@@ -1530,6 +1530,31 @@ pub async fn create_template(
     .await
 }
 
+fn validated_template_assets(
+    connection: &mut SqliteConnection,
+    clinic_id: Option<&str>,
+    doc_json: &str,
+) -> Result<crate::forms::TemplateDocument, AuthError> {
+    let document = crate::forms::parse_document(doc_json).map_err(AuthError::BadRequest)?;
+    for asset_id in document
+        .images
+        .iter()
+        .filter_map(|image| image.asset_id.as_deref())
+        .chain(document.letterhead.logo_asset_id.as_deref())
+    {
+        db::find_asset_by_id(connection, asset_id)?
+            .filter(|asset| {
+                clinic_id == Some(asset.clinic_id.as_str()) && asset.status == "ready"
+            })
+            .ok_or_else(|| {
+                AuthError::BadRequest(
+                    "La plantilla referencia una imagen que no está disponible.".to_owned(),
+                )
+            })?;
+    }
+    Ok(document)
+}
+
 pub async fn create_template_version(
     pool: &DbPool,
     actor: &ActorContext,
@@ -1562,6 +1587,7 @@ pub async fn create_template_version(
                     "La plantilla está archivada.".to_owned(),
                 ));
             }
+            validated_template_assets(connection, clinic_id.as_deref(), &doc_json)?;
             let version_no =
                 db::latest_template_version_no(connection, &template_id)?.unwrap_or(0) + 1;
             let id = Uuid::now_v7().to_string();
@@ -1631,6 +1657,7 @@ pub async fn update_template_version(
             }
             let version = db::find_template_version(connection, &template.id, &version_id)?
                 .ok_or_else(|| AuthError::NotFound("Versión no encontrada.".to_owned()))?;
+            validated_template_assets(connection, clinic_id.as_deref(), &doc_json)?;
             let updated = db::update_template_version_draft(
                 connection,
                 &version.id,
@@ -1704,7 +1731,7 @@ pub async fn publish_template_version(
             }
             db::set_template_published(connection, &template.id, &version.id, &at)?;
             let document =
-                crate::forms::parse_document(&version.doc_json).map_err(AuthError::BadRequest)?;
+                validated_template_assets(connection, clinic_id.as_deref(), &version.doc_json)?;
             let mut asset_ids: Vec<String> = document
                 .images
                 .into_iter()
@@ -1716,17 +1743,7 @@ pub async fn publish_template_version(
             asset_ids.sort();
             asset_ids.dedup();
             for asset_id in asset_ids {
-                let asset = db::find_asset_by_id(connection, &asset_id)?
-                    .filter(|asset| {
-                        clinic_id.as_deref() == Some(asset.clinic_id.as_str())
-                            && asset.status == "ready"
-                    })
-                    .ok_or_else(|| {
-                        AuthError::BadRequest(
-                            "La plantilla referencia una imagen que no está disponible.".to_owned(),
-                        )
-                    })?;
-                db::insert_template_version_asset(connection, &version.id, &asset.id)?;
+                db::insert_template_version_asset(connection, &version.id, &asset_id)?;
             }
             record_audit(
                 connection,
@@ -1842,6 +1859,34 @@ fn upload_owner(
             )),
         },
     }
+}
+
+pub async fn authorize_template_image_upload(
+    pool: &DbPool,
+    actor: &ActorContext,
+    template_id: String,
+) -> Result<(), AuthError> {
+    upload_owner(actor, AssetKind::Image)?;
+    let is_administrator = actor.role() == Some(Role::Administrator);
+    let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
+    let clinic_id = actor.clinic_id()?.to_owned();
+    auth_server::with_conn(pool, move |connection| {
+        let template = db::find_template_by_id(connection, &template_id)?
+            .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
+        template_access(
+            is_administrator,
+            false,
+            doctor_id.as_deref(),
+            Some(&clinic_id),
+            &template,
+            true,
+        )?;
+        if template.status == "archived" {
+            return Err(AuthError::Conflict("La plantilla está archivada.".to_owned()));
+        }
+        Ok(())
+    })
+    .await
 }
 
 pub async fn upload_asset(

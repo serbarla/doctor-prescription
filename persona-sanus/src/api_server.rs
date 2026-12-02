@@ -1307,12 +1307,22 @@ pub async fn list_assets(
     .into_response())
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetUploadRequest {
+    template_id: Option<String>,
+}
+
 pub async fn upload_asset(
     State(state): State<AppState>,
     headers: HeaderMap,
+    Query(request): Query<AssetUploadRequest>,
     multipart: Multipart,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
+    if let Some(template_id) = request.template_id {
+        service::authorize_template_image_upload(&state.pool, &actor, template_id).await?;
+    }
     let storage = object_storage(&state).await?;
     let file = multipart_file(multipart).await?;
     let asset = service::upload_asset(&state.pool, storage, &actor, AssetKind::Image, file).await?;

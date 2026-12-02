@@ -8,8 +8,8 @@ use crate::api;
 #[cfg(feature = "desktop")]
 use crate::desktop_local;
 use crate::ui::{
-    ActionRow, Button, ButtonVariant, Card, CheckboxField, ErrorText, FormColumns, FormGrid,
-    HintText, SectionCard, SelectField, TextAreaField, TextField,
+    ActionRow, Button, ButtonVariant, Card, CheckboxField, ErrorText, FileField, FormColumns, FormGrid,
+    HintText, SectionCard, SelectField, SyncStatus, TextAreaField, TextField,
 };
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -2308,6 +2308,7 @@ pub fn TemplateDocumentForm(
     actor_id: String,
     base_updated_at: Option<String>,
     base_status: Option<String>,
+    can_upload_image: bool,
     on_saved: EventHandler<(String, String, u32)>,
     on_local_saved: EventHandler<()>,
 ) -> Element {
@@ -2324,10 +2325,49 @@ pub fn TemplateDocumentForm(
         .unwrap_or(false);
     let message = use_signal(String::new);
     let saving = use_signal(|| false);
-    let library = use_resource(|| async move { api::fetch_assets().await });
-    let library_rows = match library() {
-        Some(Ok(library)) => library.assets,
-        _ => Vec::new(),
+    let mut sync = use_context::<Signal<SyncStatus>>();
+    let mut checking_connection = use_signal(|| false);
+    let mut uploading = use_signal(|| false);
+    let mut upload_message = use_signal(String::new);
+    let mut upload_error = use_signal(String::new);
+    let mut library = use_resource(|| async move { api::fetch_assets().await });
+    let library_state = library();
+    let library_rows = library_state
+        .as_ref()
+        .and_then(|result| result.as_ref().ok())
+        .map(|library| library.assets.as_slice())
+        .unwrap_or_default();
+    let upload_template_id = template_id.clone();
+    let on_upload = move |event: FormEvent| {
+        let Some(file) = event.files().first().cloned() else {
+            return;
+        };
+        if !can_upload_image || uploading() {
+            return;
+        }
+        uploading.set(true);
+        upload_message.set(String::new());
+        upload_error.set(String::new());
+        let template_id = upload_template_id.clone();
+        spawn(async move {
+            if !crate::http::is_server_reachable().await {
+                sync.write().online = false;
+                upload_error.set("Subir imágenes requiere conexión. No se ha encolado ninguna imagen.".to_owned());
+                uploading.set(false);
+                return;
+            }
+            match file.read_bytes().await {
+                Ok(bytes) => match api::upload_template_image(&template_id, file.name(), bytes.to_vec()).await {
+                    Ok(_) => {
+                        upload_message.set("Imagen agregada a la biblioteca. Selecciónala en un espacio de imagen; el borrador no se ha guardado ni publicado.".to_owned());
+                        library.restart();
+                    }
+                    Err(error) => upload_error.set(error),
+                },
+                Err(_) => upload_error.set("No se pudo leer el archivo.".to_owned()),
+            }
+            uploading.set(false);
+        });
     };
 
     rsx! {
@@ -2925,6 +2965,61 @@ pub fn TemplateDocumentForm(
             HintText {
                 text: "Elige imágenes de la biblioteca de la clínica. La biblioteca admite una imagen en esta versión.".to_owned()
             }
+            match library_state.as_ref() {
+                Some(Ok(library)) => rsx! {
+                    HintText { text: format!("Biblioteca compartida de la clínica: {} de {} imagen utilizada. El logo no ocupa este espacio.", library.quota.used, library.quota.limit) }
+                },
+                Some(Err(error)) => rsx! { ErrorText { text: error.clone() } },
+                None => rsx! { HintText { text: "Cargando biblioteca de imágenes…".to_owned() } },
+            }
+            if can_upload_image {
+                FileField {
+                    label: "Subir imagen (JPEG o PNG, máximo 10 MB)".to_owned(),
+                    accept: "image/jpeg,image/png".to_owned(),
+                    disabled: !sync().online || uploading(),
+                    hint: if !sync().online {
+                        Some("Subir imágenes requiere conexión. No se encolan imágenes sin conexión.".to_owned())
+                    } else {
+                        None
+                    },
+                    on_change: on_upload,
+                }
+                if !sync().online {
+                    Button {
+                        variant: ButtonVariant::Secondary,
+                        disabled: checking_connection(),
+                        loading: checking_connection(),
+                        onclick: move |_| {
+                            if checking_connection() {
+                                return;
+                            }
+                            checking_connection.set(true);
+                            spawn(async move {
+                                let status = crate::probe_sync_status().await;
+                                let online = status.online;
+                                sync.set(status);
+                                if online {
+                                    upload_error.set(String::new());
+                                    library.restart();
+                                } else {
+                                    upload_error.set("Subir imágenes requiere conexión. No se ha encolado ninguna imagen.".to_owned());
+                                }
+                                checking_connection.set(false);
+                            });
+                        },
+                        "Comprobar conexión"
+                    }
+                }
+                if uploading() {
+                    p { role: "status", "Subiendo imagen…" }
+                }
+                if !upload_message().is_empty() {
+                    p { role: "status", "{upload_message}" }
+                }
+                if !upload_error().is_empty() {
+                    ErrorText { text: upload_error() }
+                }
+            }
             for index in 0..document().images.len() {
                 Card {
                     key: "image-{index}",
@@ -2942,7 +3037,7 @@ pub fn TemplateDocumentForm(
                             disabled: false,
                             hide_label: false,
                             option { value: "", "Sin imagen" }
-                            for asset in library_rows.iter().filter(|asset| asset.kind == "image") {
+                            for asset in library_rows.iter().filter(|asset| asset.kind == "image" && asset.status == "ready") {
                                 option { value: "{asset.id}", "{asset_label(asset)}" }
                             }
                         }
@@ -2985,7 +3080,7 @@ pub fn TemplateDocumentForm(
                         Some(Ok(library)) => library
                             .assets
                             .iter()
-                            .find(|asset| asset.kind == "image")
+                            .find(|asset| asset.kind == "image" && asset.status == "ready")
                             .map(|asset| asset.id.clone()),
                         _ => None,
                     };

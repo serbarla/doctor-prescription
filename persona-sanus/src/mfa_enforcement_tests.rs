@@ -251,6 +251,7 @@ async fn enroll(app: &Router, ticket: &str) -> String {
     )
     .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(reply.body["uri"].as_str().unwrap().contains("algorithm=SHA1"));
     reply.body["secret"].as_str().unwrap().to_owned()
 }
 
@@ -476,6 +477,19 @@ async fn enrolled_challenge_rotates_session_and_rejects_replay_and_old_sessions(
     )
     .await;
     assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+
+    reset_step(&fixture, "admin2@example.invalid");
+    let legacy_ticket = challenge_ticket(&sign_in(&app, "admin2@example.invalid").await);
+    let legacy_code = auth_server::legacy_totp_code_at(&secret, chrono::Utc::now().timestamp());
+    let legacy = call(
+        &app,
+        Method::POST,
+        "/api/auth/mfa/verify",
+        Some(json!({ "ticket": legacy_ticket, "code": legacy_code })),
+        None,
+    )
+    .await;
+    assert_eq!(legacy.status, StatusCode::OK, "{}", legacy.body);
 
     insert_session(&fixture, &admin_id, "legacy-session", 0);
     assert_eq!(

@@ -178,6 +178,8 @@ Per request:
 | `POST` | `/api/auth/change-password` | `persona_session` cookie | current + new password | `200` after verifying the current password; rotates the session and deletes outstanding tickets |
 | `GET` | `/health` | none | — | `200 {"ok":true,"foreign_keys":true,"journal_mode":"wal"}` |
 
+New TOTP enrollments use HMAC-SHA-1 for compatibility with manual authenticator setup. Verification also accepts legacy HMAC-SHA-256 codes for existing factors; both algorithms share the same replay-protected time step and rate limits. Accepting both algorithms increases the number of valid guesses per attempt.
+
 ```mermaid
 sequenceDiagram
     participant U as Browser / WebView

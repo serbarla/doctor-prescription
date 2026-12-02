@@ -16,6 +16,7 @@ use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
@@ -1386,7 +1387,7 @@ fn generate_secret() -> String {
 
 fn otpauth_uri(email: &str, secret: &str) -> String {
     format!(
-        "otpauth://totp/intermed.ec%3A{email}?secret={secret}&issuer=intermed.ec&algorithm=SHA256&digits=6&period=30"
+        "otpauth://totp/intermed.ec%3A{email}?secret={secret}&issuer=intermed.ec&algorithm=SHA1&digits=6&period=30"
     )
 }
 
@@ -1450,9 +1451,35 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     Sha256::digest(&outer).into()
 }
 
-fn hotp(secret: &[u8], counter: u64) -> u32 {
-    let digest = hmac_sha256(secret, &counter.to_be_bytes());
-    let offset = usize::from(digest[31] & 0x0f);
+fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = Sha1::digest(key);
+        key_block[..hashed.len()].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + message.len());
+    inner.extend(key_block.iter().map(|byte| byte ^ 0x36));
+    inner.extend_from_slice(message);
+    let inner_hash = Sha1::digest(&inner);
+    let mut outer = Vec::with_capacity(64 + inner_hash.len());
+    outer.extend(key_block.iter().map(|byte| byte ^ 0x5c));
+    outer.extend_from_slice(&inner_hash);
+    Sha1::digest(&outer).into()
+}
+
+fn hotp(secret: &[u8], counter: u64, legacy: bool) -> u32 {
+    let message = counter.to_be_bytes();
+    if legacy {
+        hotp_digest(&hmac_sha256(secret, &message))
+    } else {
+        hotp_digest(&hmac_sha1(secret, &message))
+    }
+}
+
+fn hotp_digest(digest: &[u8]) -> u32 {
+    let offset = usize::from(digest[digest.len() - 1] & 0x0f);
     let code = u32::from(digest[offset] & 0x7f) << 24
         | u32::from(digest[offset + 1]) << 16
         | u32::from(digest[offset + 2]) << 8
@@ -1468,8 +1495,9 @@ fn totp_step(secret: &str, code: &str) -> Option<i64> {
     }
     let counter = Utc::now().timestamp() / TOTP_PERIOD_SECS;
     (-1i64..=1).find_map(|step| {
-        let value = hotp(&key, (counter + step) as u64);
-        (value == candidate).then_some(counter + step)
+        let counter = (counter + step) as u64;
+        (hotp(&key, counter, false) == candidate || hotp(&key, counter, true) == candidate)
+            .then_some(counter as i64)
     })
 }
 
@@ -1477,7 +1505,27 @@ fn totp_step(secret: &str, code: &str) -> Option<i64> {
 pub(crate) fn totp_code_at(secret: &str, unix_seconds: i64) -> String {
     let key = base32_decode(secret).unwrap_or_default();
     let counter = unix_seconds / TOTP_PERIOD_SECS;
-    format!("{:06}", hotp(&key, counter as u64))
+    format!("{:06}", hotp(&key, counter as u64, false))
+}
+
+#[cfg(test)]
+pub(crate) fn legacy_totp_code_at(secret: &str, unix_seconds: i64) -> String {
+    let key = base32_decode(secret).unwrap_or_default();
+    let counter = unix_seconds / TOTP_PERIOD_SECS;
+    format!("{:06}", hotp(&key, counter as u64, true))
+}
+
+#[cfg(test)]
+mod mfa_enforcement_tests_vectors {
+    use super::*;
+
+    #[test]
+    fn rfc_6238_sha1_and_sha256() {
+        let sha1 = base32_encode(b"12345678901234567890");
+        let sha256 = base32_encode(b"12345678901234567890123456789012");
+        assert_eq!(totp_code_at(&sha1, 59), "287082");
+        assert_eq!(legacy_totp_code_at(&sha256, 59), "119246");
+    }
 }
 
 pub fn operator_recover(

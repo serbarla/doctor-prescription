@@ -22,20 +22,22 @@ async fn fixture() -> db::DbPool {
             INSERT INTO patients(id,clinic_id,full_name,created_at,updated_at) VALUES ('p','c','Patient','2026','2026'),('px','other','Other','2026','2026');\
             INSERT INTO prescriptions(id,patient_id,clinic_id,doctor_id,status,diagnosis,client_id,created_at,updated_at) VALUES ('draft-a','p','c','da','draft','private A','client-a','2026-01','2026'),('draft-b','p','c','db','draft','private B','client-b','2026-02','2026'),('unassigned','p','c',NULL,'draft','handoff','client-n','2026-03','2026'),('signed-a','p','c','da','signed','issued A','client-sa','2026-04','2026'),('void-b','p','c','db','voided','issued B','client-vb','2026-05','2026'),('foreign','px','other','dx','signed','foreign','client-x','2026-06','2026');\
             INSERT INTO prescription_items(id,prescription_id,position,med_name,created_at,updated_at) VALUES ('item-b','draft-b',1,'medicine','2026','2026');\
+            INSERT INTO user_mfa(user_id,secret,enabled,created_at,updated_at,last_step) SELECT id,'JBSWY3DPEHPK3PXP',1,'2026','2026',0 FROM users WHERE id IN ('a','b','admin','missing','x');\
         ").unwrap();
         conn.batch_execute("INSERT INTO templates(id,owner_type,owner_id,name,status,created_at,updated_at) VALUES ('t','clinic','c','Template','published','2026','2026'); INSERT INTO devices(id,profile_id,platform,created_at,updated_at) VALUES ('device-a','a','web','2026','2026'),('device-b','b','web','2026','2026');").unwrap();
-        diesel::sql_query("INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,status,created_at,updated_at) VALUES ('v','t',1,?,'{}','published','2026','2026')")
+        diesel::sql_query("INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,status,created_at,updated_at) VALUES ('v','t',1,?,'[]','published','2026','2026')")
             .bind::<diesel::sql_types::Text, _>(crate::forms::default_document_json())
             .execute(&mut *conn).unwrap();
-        conn.batch_execute("UPDATE prescriptions SET template_version_id='v' WHERE clinic_id='c'; UPDATE prescriptions SET status='draft' WHERE id='signed-a';").unwrap();
+        conn.batch_execute("UPDATE templates SET current_version_id='v' WHERE id='t'; UPDATE prescriptions SET template_version_id='v' WHERE clinic_id='c'; UPDATE prescriptions SET status='draft' WHERE id='signed-a';").unwrap();
         for id in ["a", "b", "n", "s", "admin", "missing", "x"] {
-            diesel::sql_query("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,device_id,mfa_pending) VALUES (?,?,?,?,?,?,0)")
+            diesel::sql_query("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,device_id,mfa_pending,mfa_verified) VALUES (?,?,?,?,?,?,0,?)")
                 .bind::<diesel::sql_types::Text, _>(id)
                 .bind::<diesel::sql_types::Text, _>(crate::auth_server::hash_token(id))
                 .bind::<diesel::sql_types::Text, _>(id)
                 .bind::<diesel::sql_types::Text, _>("2099-01-01T00:00:00Z")
                 .bind::<diesel::sql_types::Text, _>("2026")
                 .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>, _>(match id { "a" => Some("device-a"), "b" => Some("device-b"), _ => None })
+                .bind::<diesel::sql_types::Integer, _>(i32::from(!matches!(id, "n" | "s")))
                 .execute(&mut *conn).unwrap();
         }
     }
@@ -822,7 +824,9 @@ async fn draft_conflict_migration_keeps_issued_history_and_initializes_revision(
     let before = service::get_prescription(&pool, &actor(&pool, "a"), "signed-a".into()).await.unwrap();
     {
         let mut connection = pool.get().unwrap();
-        connection.revert_last_migration(db::MIGRATIONS).unwrap();
+        while connection.applied_migrations().unwrap().iter().any(|version| version.to_string() == "20261130000000") {
+            connection.revert_last_migration(db::MIGRATIONS).unwrap();
+        }
         connection.run_pending_migrations(db::MIGRATIONS).unwrap();
     }
     let after = service::get_prescription(&pool, &actor(&pool, "a"), "signed-a".into()).await.unwrap();

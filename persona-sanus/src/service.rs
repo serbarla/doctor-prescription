@@ -4967,8 +4967,9 @@ mod issued_snapshot_tests {
         assert_eq!(original.prescription.issued_snapshot, first.prescription.issued_snapshot);
         {
             let mut connection = pool.get().unwrap();
-            connection.revert_last_migration(db::MIGRATIONS).unwrap();
-            connection.revert_last_migration(db::MIGRATIONS).unwrap();
+            while connection.applied_migrations().unwrap().iter().any(|version| version.to_string() == "20261127000000") {
+                connection.revert_last_migration(db::MIGRATIONS).unwrap();
+            }
             connection.batch_execute("
                 INSERT INTO prescriptions(id,patient_id,doctor_id,clinic_id,template_version_id,status,client_id,created_at,updated_at) VALUES
                     ('legacy-signed','patient','doctor','clinic','version','signed','legacy-signed','2026','2026'),

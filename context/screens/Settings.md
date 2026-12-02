@@ -1,4 +1,4 @@
-# PersonaSanus — Settings (`/settings`)
+# intermed.ec — Settings (`/settings`)
 
 | Field | Value |
 |---|---|

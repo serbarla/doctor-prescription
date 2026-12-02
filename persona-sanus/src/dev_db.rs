@@ -400,7 +400,7 @@ const PAGE: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>persona-sanus · SQLite</title>
+<title>intermed.ec · SQLite</title>
 <style>
   :root {
     color-scheme: light dark;

@@ -431,6 +431,25 @@ pub fn parse_document(json: &str) -> Result<TemplateDocument, String> {
     Ok(migrated)
 }
 
+pub fn prescription_prefill(
+    doc_json: &str,
+    variables_spec: &Value,
+) -> Result<TemplateDocument, String> {
+    let document = parse_document(doc_json)?;
+    let keys = variables_spec.as_array().ok_or_else(|| {
+        "Las variables de la plantilla no son válidas. Selecciona otra plantilla.".to_owned()
+    })?;
+    if keys.iter().any(|key| {
+        key.as_str()
+            .is_none_or(|key| !TEMPLATE_VARIABLES.contains(&key))
+    }) {
+        return Err(
+            "Las variables de la plantilla no son válidas. Selecciona otra plantilla.".to_owned(),
+        );
+    }
+    Ok(document)
+}
+
 fn valid_color(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 7 && bytes[0] == b'#' && bytes[1..].iter().all(|byte| byte.is_ascii_hexdigit())

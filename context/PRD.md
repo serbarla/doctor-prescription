@@ -1,8 +1,8 @@
-# PersonaSanus — PRD: Clinical Prescription Generator
+# intermed.ec — PRD: Clinical Prescription Generator
 
 | Field | Value |
 |---|---|
-| Product | PersonaSanus — prescription generator for doctors |
+| Product | intermed.ec — prescription generator for doctors |
 | Status | Draft v0.8 — 2026-11-12 (§14 decision log; §15 remaining open questions) |
 | Platforms | Desktop (macOS, Windows) offline-first + universal Web (Chromium) — same experience |
 | Current stack | Dioxus 0.7.1 (`router`, `fullstack`) + axum 0.8 + Diesel 2.3 (`sqlite`, `r2d2`) + Argon2 0.6 + `printpdf` `=0.12.9` (PDF renderer, shipped) + `qrcode-generator` 6.1.2 — `persona-sanus/Cargo.toml` |
@@ -13,6 +13,8 @@
 | Storage | Image library: 1 image per clinic in v1 (free beta), 10 MB (10,485,760 bytes) each; the clinic logo is a separate branding asset and does not consume the slot. v1.1 raises the library to 5 with billing |
 | Output | A4 PDF rendered in Rust by `printpdf` 0.12 — linked into the server binary (web) and the desktop binary (offline); QR verification. No Chromium, no headless browser, no print-to-PDF dialog |
 | Text entry | Forms and inputs only (no rich text — D-21): plain text via single-line inputs, multi-line textareas, selects, and check controls in the shared `src/forms.rs` components, identical online (web) and offline (desktop cache + outbox); variables, per-doctor/per-clinic branding |
+
+Public product identity is exactly `intermed.ec`; the project, crate, executable, and deployment service remain `persona-sanus`. Existing environment variables, cookies, storage keys, and local data paths retain their technical names so the rebrand does not migrate or discard data. Supplied product artwork follows `context/Design.md`; clinic and doctor logos remain separate and unchanged.
 
 ## 1. Problem and solution
 
@@ -119,7 +121,7 @@ Permissions are enforced server-side in the authorized service layer (never clie
 - FR-060: Plan catalog is fixed in seed data: `monthly` = 500 cents, `yearly` = 5000 cents, both USD and tax-inclusive; `interval_months` 1 and 12. Plans store only the tax-inclusive amount; the IVA rate comes from the effective-dated `tax_rates` table (15% seeded).
 - FR-061: A subscription row is created for every clinic with `trialing` status and `trial_ends_at` = clinic creation + 3 months. Retention boundaries stay on `clinics` (`server_retention_until`, `data_grace_ends_at`). Users cannot reset the trial.
 - FR-062: Sync entitlement is enforced server-side in every authorized mutation: `trialing`, `active`, and `past_due` allow sync; `locked` and `canceled` return `402 sync_locked` with the upgrade URL. Reads of retained data remain allowed; auth and public verification are never gated.
-- FR-063: Checkout (first charge): the server creates a `payment_transactions` row (UUID v7 `id` used as `clientTransactionId`), computes the tax-inclusive split from the effective `tax_rates` row, and redirects the Administrator to the PayPhone payment button/box with the plan amount, a `PersonaSanus <plan> — <clinic>` reference (never patient data), and an absolute HTTPS `responseUrl`. The Administrator pays with Visa or Mastercard and consents to token storage before leaving the app. PayPhone returns `id`, `clientTransactionID`, and `ctoken` to the response URL; the server confirms the transaction, stores the token (FR-071), and activates the plan. `PAYPHONE_TOKEN`, `PAYPHONE_STORE_ID`, and `PAYPHONE_CODING_PASSWORD` stay server-side.
+- FR-063: Checkout (first charge): the server creates a `payment_transactions` row (UUID v7 `id` used as `clientTransactionId`), computes the tax-inclusive split from the effective `tax_rates` row, and redirects the Administrator to the PayPhone payment button/box with the plan amount, an `intermed.ec <plan> — <clinic>` reference (never patient data), and an absolute HTTPS `responseUrl`. The Administrator pays with Visa or Mastercard and consents to token storage before leaving the app. PayPhone returns `id`, `clientTransactionID`, and `ctoken` to the response URL; the server confirms the transaction, stores the token (FR-071), and activates the plan. `PAYPHONE_TOKEN`, `PAYPHONE_STORE_ID`, and `PAYPHONE_CODING_PASSWORD` stay server-side.
 - FR-064: Resolution: the `responseUrl` returns `id`, `clientTransactionID`, and `ctoken`; the server treats it as a hint and confirms the charge with PayPhone before changing entitlement, and a 60-second polling job covers a missing redirect. Tokenized renewals are confirmed from the `POST /api/transaction/web` response (`statusCode` `2` canceled, `3` approved, plus `status`, `transactionId`, `authorizationCode`). Replays are idempotent keyed by `payment_events.event_hash` and transaction status.
 - FR-065: An approved payment activates/extends the subscription: during the trial the paid period starts at `trial_ends_at` (the remaining trial is not wasted); an early renewal starts at `current_period_end`; a lapsed/locked subscription starts now. Canceled/failed attempts are recorded and follow dunning. Duplicate callbacks and replayed polls are no-ops keyed by `payment_events.event_hash` and transaction status.
 - FR-066: An erroneous approved charge is reversed through API Reverse the same day (PayPhone limit 23:59); later refunds are manual and audited. Cancelling a subscription revokes the stored `ctoken` (status `revoked`) and starts no further charges. Both paths set `payment_transactions.status='reversed'` and write `audit_log`.

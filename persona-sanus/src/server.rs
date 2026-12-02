@@ -156,8 +156,16 @@ async fn origin_guard(request: Request<Body>, next: Next) -> Response {
     next.run(request).await
 }
 
+fn content_security_policy(development: bool) -> &'static str {
+    if development {
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    } else {
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+    }
+}
+
 fn security_headers(router: Router, cookie_secure: bool) -> Router {
-    let csp = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'";
+    let csp = content_security_policy(cfg!(debug_assertions));
     let router = router.layer(SetResponseHeaderLayer::overriding(
         header::HeaderName::from_static("content-security-policy"),
         HeaderValue::from_static(csp),
@@ -360,4 +368,48 @@ pub async fn router() -> Result<Router> {
         .merge(app_router);
     let router = security_headers(router, cookie_secure);
     Ok(verify_server::layer(router, limiter))
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use super::*;
+    use tower::ServiceExt;
+
+    #[test]
+    fn javascript_evaluation_is_development_only() {
+        let release = content_security_policy(false);
+        let development = content_security_policy(true);
+        assert!(!release.contains("'unsafe-eval'"));
+        assert!(release.contains("'wasm-unsafe-eval'"));
+        assert!(development.contains("'unsafe-eval'"));
+        assert_eq!(development.replace(" 'unsafe-eval'", ""), release);
+    }
+
+    #[tokio::test]
+    async fn response_headers_use_build_policy_and_preserve_tls_protection() {
+        for cookie_secure in [false, true] {
+            let response = security_headers(
+                Router::new().route("/", get(|| async { "ok" })),
+                cookie_secure,
+            )
+            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let headers = response.headers();
+            assert_eq!(
+                headers[header::CONTENT_SECURITY_POLICY],
+                content_security_policy(cfg!(debug_assertions))
+            );
+            assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+            assert_eq!(headers[header::REFERRER_POLICY], "same-origin");
+            assert_eq!(headers[header::X_FRAME_OPTIONS], "SAMEORIGIN");
+            assert_eq!(
+                headers
+                    .get(header::STRICT_TRANSPORT_SECURITY)
+                    .map(|v| v.to_str().unwrap()),
+                cookie_secure.then_some("max-age=31536000; includeSubDomains")
+            );
+        }
+    }
 }

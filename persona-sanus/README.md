@@ -1,6 +1,10 @@
 # persona-sanus
 
-Persona Sanus: Dioxus fullstack prescription app (Ecuador, `es-EC`) with app-owned email/password authentication in a single process, backed by a single SQLite database (`app.db`) through Diesel, plus a desktop offline client.
+intermed.ec: Dioxus fullstack prescription app (Ecuador, `es-EC`) with app-owned email/password authentication in a single process, backed by a single SQLite database (`app.db`) through Diesel, plus a desktop offline client.
+
+The public product name is exactly `intermed.ec`; `persona-sanus` remains the project, crate, executable, directory, and deployment service name. Existing `PERSONA_*` environment variables, `persona_session` cookie, storage keys, device identity, and local data paths keep their names, including any existing `PersonaSanus` app-data directory. No cache, outbox, or authentication data migration is required by branding.
+
+Brand artwork lives in `assets/`: `logo-intermed-transparent-color.svg` is the default on light surfaces; use the supplied black or white logo variants for appropriate contrasting surfaces without recoloring any artwork. SVG view fragments may crop the wordmark's canvas whitespace without changing the original. The browser uses the supplied `intermed-favicon.svg` / `intermed-favicon.ico`, and Home displays `intermed-cream-splash-colored.svg` alongside the clinical A4 preview. Existing palette, typography, and clinic/doctor logos stay unchanged; the design contract is [context/Design.md](../context/Design.md).
 
 ```
 persona-sanus/
@@ -89,7 +93,7 @@ Shared components live in `src/ui/` (design-token contract and reusable `.ui-*` 
 
 Product and operations documentation lives in the repository root: the runbook is [context/runbook.md](../context/runbook.md) and the full configuration reference is [context/architecture.md](../context/architecture.md) §14. Highlights:
 
-- **MFA**: mandatory TOTP for doctors and administrators (spec 46-AT). Password sign-in returns only a short-lived enrollment or challenge ticket; `/api/auth/mfa/enroll` + `mfa/confirm` or `mfa/verify` mint the session. Recovery codes are shown once and stored hashed; `/api/auth/mfa/recover` consumes one and forces re-enrollment. Nursing and secretaries keep password-only sign-in. Lost factor and codes require the local operator command `persona-sanus --recover-mfa --user <id> --operator <id> --approval <ref>` with exclusive database access; it records a secret-free audit event. Migration `20261130000001_mandatory_mfa` revokes legacy privileged sessions; rolling it back relaxes enforcement and requires manual session revocation.
+- **MFA**: mandatory TOTP for doctors and administrators (spec 46-AT). Password sign-in returns only a short-lived enrollment or challenge ticket; `/api/auth/mfa/enroll` + `mfa/confirm` or `mfa/verify` mint the session. Recovery codes are shown once and stored hashed; `/api/auth/mfa/recover` consumes one and forces re-enrollment. Newly enrolled authenticator entries use `intermed.ec` as their label and issuer; existing entries retain their original labels until re-enrollment, with no secret reset for branding. Nursing and secretaries keep password-only sign-in. Lost factor and codes require the local operator command `persona-sanus --recover-mfa --user <id> --operator <id> --approval <ref>` with exclusive database access; it records a secret-free audit event. Migration `20261130000001_mandatory_mfa` revokes legacy privileged sessions; rolling it back relaxes enforcement and requires manual session revocation.
 - **Devices**: registration and revocation via `/api/devices*`, enforced through `sessions.device_id`.
 - **`/dev/db`**: debug-only SQLite browser (see above); never shipped in release.
 - **Backups**: encrypted daily `VACUUM INTO` snapshot plus MinIO `mc mirror`, scheduled by `src/jobs.rs`; failures are recorded in `audit_log` (`backup_daily`). Restore, key custody, and known backup gaps: [context/runbook.md](../context/runbook.md) §2–§3.

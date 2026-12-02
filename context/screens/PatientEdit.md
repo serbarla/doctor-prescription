@@ -1,4 +1,4 @@
-# PersonaSanus — PatientEdit (`/patients/:id/edit`)
+# intermed.ec — PatientEdit (`/patients/:id/edit`)
 
 | Field | Value |
 |---|---|

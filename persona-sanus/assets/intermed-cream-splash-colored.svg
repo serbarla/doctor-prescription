@@ -1,0 +1,160 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<svg
+   width="1536"
+   height="1024"
+   viewBox="0 0 1536 1024"
+   role="img"
+   aria-labelledby="title desc"
+   version="1.1"
+   id="svg41"
+   sodipodi:docname="intermed-cream.svg"
+   inkscape:version="1.4.4 (dcaf3e7, 2026-05-05)"
+   xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape"
+   xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+   xmlns="http://www.w3.org/2000/svg"
+   xmlns:svg="http://www.w3.org/2000/svg">
+  <defs
+     id="defs41" />
+  <sodipodi:namedview
+     id="namedview41"
+     pagecolor="#ffffff"
+     bordercolor="#000000"
+     borderopacity="0.25"
+     inkscape:showpageshadow="2"
+     inkscape:pageopacity="0.0"
+     inkscape:pagecheckerboard="0"
+     inkscape:deskcolor="#d1d1d1"
+     inkscape:zoom="0.4091116"
+     inkscape:cx="123.4382"
+     inkscape:cy="453.42151"
+     inkscape:window-width="1024"
+     inkscape:window-height="928"
+     inkscape:window-x="0"
+     inkscape:window-y="30"
+     inkscape:window-maximized="0"
+     inkscape:current-layer="svg41" />
+  <title
+     id="title">intermed.ec — Prescripción médica digital</title>
+  <desc
+     id="desc">Medical monogram with teal and mint colors, orbit and prescription wordmark. All lettering is outlined.</desc>
+  <g
+     id="background">
+    <rect
+       width="1536"
+       height="1024"
+       fill="#fffDED"
+       id="rect1" />
+    <path
+       fill="#b9ffe8"
+       opacity=".35"
+       d="M0 0H575C424 119 190 218 0 279Z"
+       id="path1" />
+    <path
+       fill="#b9ffe8"
+       opacity=".38"
+       d="M0 0H355C282 157 126 319 0 385Z"
+       id="path2" />
+    <path
+       fill="#f6e8ba"
+       opacity=".20"
+       d="M1536 785C1406 831 1301 918 1193 1024H1536Z"
+       id="path3" />
+    <path
+       fill="#f6e8ba"
+       opacity=".17"
+       d="M1536 873C1336 922 1114 916 984 1024H1536Z"
+       id="path4" />
+  </g>
+  <g
+     id="monogram">
+    <circle
+       id="i-dot"
+       cx="539"
+       cy="191"
+       r="55"
+       fill="#b9ffe8" />
+    <rect
+       id="i-stem"
+       x="489"
+       y="259"
+       width="94"
+       height="307"
+       rx="43"
+       fill="#006e75" />
+    <path
+       id="m"
+       fill="#006e75"
+       d="M593 360 C593 297 644 252 710 252 C749 252 783 265 806 290 C831 265 864 252 900 252 C967 252 1020 295 1020 360 L1020 478 Q1020 491 1008 498 L950 533 Q934 543 934 526 L934 387 C934 356 915 338 884 338 C849 338 824 365 800 403 C776 365 750 338 716 338 C692 338 679 358 679 387 L679 523 C679 549 661 566 636 566 C611 566 593 549 593 523 Z" />
+    <path
+       id="medical-cross"
+       fill="#b9ffe8"
+       d="M781 420 H800 Q818 420 818 438 V465 H845 Q863 465 863 483 V498 Q863 516 845 516 H818 V544 Q818 562 800 562 H781 Q763 562 763 544 V516 H736 Q718 516 718 498 V483 Q718 465 736 465 H763 V438 Q763 420 781 420 Z" />
+    <path
+       id="orbit"
+       fill="#0b978e"
+       d="M473 434 C430 475 423 509 461 542 C527 599 671 616 824 590 C961 567 1071 490 1093 420 C1109 375 1083 340 1030 315 Q1026 312 1031 312 C1100 329 1138 365 1124 422 C1108 496 1005 574 836 612 C663 650 501 625 436 572 C386 531 406 482 469 435 Q476 430 473 434 Z" />
+  </g>
+  <g
+     id="wordmark">
+    <g
+       transform="translate(226.05201 799.64244) scale(0.09575887 -0.09823183)"
+       aria-label="intermed.ec"
+       id="g15">
+      <path
+         fill="#006e75"
+         transform="translate(0 0)"
+         d="M104 0H399V1056H104ZM251 1189C348 1189 419 1256 419 1346C419 1436 348 1503 251 1503C154 1503 83 1436 83 1346C83 1256 154 1189 251 1189Z"
+         id="path5" />
+      <path
+         fill="#006e75"
+         transform="translate(507 0)"
+         d="M399 587C399 751 484 824 606 824C729 824 800 749 800 607V0H1094V661C1094 928 949 1078 724 1078C572 1078 465 1010 394 890V1056H104V0H399Z"
+         id="path6" />
+      <path
+         fill="#006e75"
+         transform="translate(1710 0)"
+         d="M711 1056H495V1344H200V1056H18V825H200V280C200 88 307 0 539 0H711V231H598C518 231 495 254 495 326V825H711Z"
+         id="path7" />
+      <path
+         fill="#006e75"
+         transform="translate(2469 0)"
+         d="M586 -24C842 -24 1046 122 1085 332H816C789 250 710 197 595 197C440 197 350 298 345 454H1096V533C1096 855 887 1080 576 1080C273 1080 58 849 58 527C58 206 266 -24 586 -24ZM347 642C363 774 450 856 582 856C715 856 803 774 818 642Z"
+         id="path8" />
+      <path
+         fill="#006e75"
+         transform="translate(3623 0)"
+         d="M104 0H399V572C399 731 488 815 609 815C659 815 714 811 736 810V1061C712 1062 683 1063 649 1063C510 1063 430 1003 391 876H388V1056H104Z"
+         id="path9" />
+      <path
+         fill="#006e75"
+         transform="translate(4391 0)"
+         d="M104 0H399V623C399 759 483 835 588 835C691 835 763 764 763 654V0H1047V636C1047 754 1118 835 1232 835C1333 835 1411 773 1411 646V0H1705V700C1705 942 1554 1078 1351 1078C1198 1078 1068 1001 1013 872C969 1001 850 1078 708 1078C574 1078 451 1009 388 866V1056H104Z"
+         id="path10" />
+      <path
+         fill="#006e75"
+         transform="translate(6205 0)"
+         d="M586 -24C842 -24 1046 122 1085 332H816C789 250 710 197 595 197C440 197 350 298 345 454H1096V533C1096 855 887 1080 576 1080C273 1080 58 849 58 527C58 206 266 -24 586 -24ZM347 642C363 774 450 856 582 856C715 856 803 774 818 642Z"
+         id="path11" />
+      <path
+         fill="#006e75"
+         transform="translate(7359 0)"
+         d="M515 -22C654 -22 767 39 828 162H829V0H1119V1490H825V910H824C756 1024 650 1078 513 1078C243 1078 58 853 58 529C58 198 239 -22 515 -22ZM591 218C448 218 355 331 355 529C355 727 448 840 591 840C740 840 839 717 839 529C839 340 740 218 591 218Z"
+         id="path12" />
+      <path
+         fill="#0b978e"
+         transform="translate(8587 0)"
+         d="M250 -18C345 -18 420 57 420 152C420 246 345 322 250 322C156 322 81 246 81 152C81 57 156 -18 250 -18Z"
+         id="path13" />
+      <path
+         fill="#0b978e"
+         transform="translate(9092 0)"
+         d="M586 -24C842 -24 1046 122 1085 332H816C789 250 710 197 595 197C440 197 350 298 345 454H1096V533C1096 855 887 1080 576 1080C273 1080 58 849 58 527C58 206 266 -24 586 -24ZM347 642C363 774 450 856 582 856C715 856 803 774 818 642Z"
+         id="path14" />
+      <path
+         fill="#0b978e"
+         transform="translate(10246 0)"
+         d="M588 -24C869 -24 1071 153 1084 397H797C778 286 711 214 592 214C444 214 355 335 355 527C355 720 443 842 592 842C710 842 784 769 799 661H1084C1065 907 866 1080 588 1080C271 1080 58 854 58 527C58 200 270 -24 588 -24Z"
+         id="path15" />
+    </g>
+  </g>
+</svg>

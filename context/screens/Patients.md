@@ -1,4 +1,4 @@
-# PersonaSanus — Patients (`/patients`)
+# intermed.ec — Patients (`/patients`)
 
 | Field | Value |
 |---|---|

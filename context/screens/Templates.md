@@ -1,4 +1,4 @@
-# PersonaSanus — Templates (`/templates`)
+# intermed.ec — Templates (`/templates`)
 
 | Field | Value |
 |---|---|

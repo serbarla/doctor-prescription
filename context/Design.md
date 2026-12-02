@@ -1,17 +1,17 @@
-# PersonaSanus — Style Reference
+# intermed.ec — Style Reference
 > clinical prescription generator — a quiet white page where one deep teal button glows beneath serif headlines and mint accent panels breathe like a clean clinic.
 
 **Theme:** light
 
 Source measurements are normalized; roles and recommendations are interpreted. Font summary lists are independent, not paired by position. HTML examples are reconstructions, not source components.
 
-PersonaSanus reads as a clinical prescription generator brought to life on screen: a near-white editorial canvas, a deeply saturated dark teal that anchors every action, and a single bright mint surface (#b9ffe8) that recurs as accent wash, pill background, and decorative envelope around A4 prescription previews. Typography carries the personality — a humanist serif (grenette) reserved exclusively for headlines at 46–60px, weight 400, giving the interface a clinical-editorial authority, while the custom sans (mint) handles everything from 12px caption to 22px subheading with quiet consistency. The visual rhythm is open and breathable: centered hero, generous vertical gaps, then alternating white and tinted-mint sections with three-column workflow steps. Decorative elements — floating annotation tags, conic verification rings, soft-pink and cream A4 preview cards — add warmth without ever competing with the dark teal action color. Nothing is loud; the teal button is the only thing on screen that pulses.
+intermed.ec reads as a clinical prescription generator brought to life on screen: a near-white editorial canvas, a deeply saturated dark teal that anchors every action, and a single bright mint surface (#b9ffe8) that recurs as accent wash, pill background, and decorative envelope around A4 prescription previews. Typography carries the personality — a humanist serif (grenette) reserved exclusively for headlines at 46–60px, weight 400, giving the interface a clinical-editorial authority, while the custom sans (mint) handles everything from 12px caption to 22px subheading with quiet consistency. The visual rhythm is open and breathable: centered hero, generous vertical gaps, then alternating white and tinted-mint sections with three-column workflow steps. Decorative elements — floating annotation tags, conic verification rings, soft-pink and cream A4 preview cards — add warmth without ever competing with the dark teal action color. Nothing is loud; the teal button is the only thing on screen that pulses.
 
 ## Tokens — Colors
 
 | Name | Value | Token | Role |
 |------|-------|-------|------|
-| Deep Teal | `#006e75` | `--color-deep-teal` | Primary filled action buttons (Emitir receta / Sign and issue, primary CTAs), active nav state, brand mark — the single chromatic command on every page |
+| Deep Teal | `#006e75` | `--color-deep-teal` | Primary filled action buttons (Emitir receta / Sign and issue, primary CTAs), active nav state — the single chromatic command on every page |
 | Ink | `#061d29` | `--color-ink` | Primary heading and body text — the dominant non-neutral color, carries 17:1 contrast on white, near-black with a cool cast |
 | Midnight Teal | `#072626` | `--color-midnight-teal` | Alternate heading ink and dark surface text — sits beside Ink for inverse text on light tinted surfaces |
 | Mist | `#425d6d` | `--color-mist` | Muted body text, outlined/secondary action borders, supporting links — the soft spoken gray-teal for secondary chrome |
@@ -127,7 +127,11 @@ Background #b9ffe8, text #061d29, font mint 500 at 12-13px, padding 4px 12px, bo
 ### Logo Lockup
 **Role:** Wordmark in the top-left corner
 
-Text 'PersonaSanus' in mint font 500 at ~22px in Deep Teal #006e75, followed by a small mint medical cross/pill glyph. The glyph is the only decorative element in the brand mark.
+Use the supplied `persona-sanus/assets/logo-intermed-transparent-color.svg` artwork on light surfaces, not typed text or a constructed cross/pill mark. Preserve its proportions and colors. An SVG `#svgView(viewBox(...))` fragment may crop unused canvas whitespace to the wordmark; a `#wordmark` view fragment is also allowed when defined by the SVG. Never edit the supplied original to crop it. The link goes to `/` with accessible name `intermed.ec — inicio`; its image is decorative within that named link.
+
+For contrasting surfaces, use the supplied `logo-intermed-transparent-black.svg` on suitable light surfaces and `logo-intermed-transparent-white.svg` on dark surfaces; do not recolor, tint, invert, or apply color-changing hover filters. The browser title uses exact lowercase `intermed.ec`, with the supplied `intermed-favicon.svg` / `intermed-favicon.ico`. Home includes `intermed-cream-splash-colored.svg` alongside the clinical A4 preview. These are product assets, not replacements for clinic or doctor logos. All existing palette tokens, typography, and line-icon conventions remain unchanged; artwork retains its supplied colors, including black/white variants.
+
+The public product is `intermed.ec`; the project, crate, executable, and deployment service remain `persona-sanus`. Preserve technical environment variables, cookies, storage keys, device identity, and existing local data paths, including legacy `PersonaSanus` app-data names. Branding does not migrate or clear storage.
 
 ### Centered Hero Block
 **Role:** First-screen headline and dual CTA
@@ -172,7 +176,7 @@ Shield/security icon + 'Datos protegidos · Ley Orgánica de Protección de Dato
 - Use #b9ffe8 as a section or card accent surface — the mint wash is the brand's signature and should appear at least once per page.
 - Separate elements with 1px #e5e7eb hairline borders and color contrast, never with drop shadows.
 - Use 8px radius for buttons, inputs, and images; 24px radius for cards and large A4 preview surfaces.
-- Center all hero and section content — PersonaSanus's layout is symmetric and column-based, not asymmetric.
+- Center all hero and section content — the intermed.ec layout is symmetric and column-based, not asymmetric.
 - Use the tri-tone accent system (mint #b9ffe8, cream #fffded, pink #ffc3e6) for A4 preview card backgrounds, rotating through the three colors.
 
 ### Don't
@@ -181,8 +185,8 @@ Shield/security icon + 'Datos protegidos · Ley Orgánica de Protección de Dato
 - Never place more than one #006e75 filled button in the same viewport — the teal action must be singular and unambiguous.
 - Never use a chromatic border on a card or image — borders are always #e5e7eb hairline or absent.
 - Never use grenette for body copy, captions, or UI chrome — it is a display face only, reserved for 46px+ headlines.
-- Never left-align hero or section headlines — PersonaSanus is a centered, editorial layout throughout.
-- Never use pure black (#000000) — the design's darkest tone is #061d29, a cool near-black that softens the contrast.
+- Never left-align hero or section headlines — intermed.ec is a centered, editorial layout throughout.
+- Never introduce pure black (#000000) into UI tokens — the design's darkest tone is #061d29, a cool near-black that softens the contrast. Supplied black logo artwork is an unchanged asset, not a palette change.
 - Never add a rich-text editor, WYSIWYG surface, formatting toolbar, or contenteditable area — all text entry is plain inputs and textareas (PRD D-21), online and offline.
 
 ## Surfaces
@@ -197,15 +201,15 @@ Shield/security icon + 'Datos protegidos · Ley Orgánica de Protección de Dato
 
 ## Elevation
 
-PersonaSanus deliberately avoids drop shadows as a design primitive. Separation between elements is achieved through flat color contrast (white card on mint surface, Ink text on white), 1px #e5e7eb hairline borders, and 24px corner radii. The result is a paper-like, print-editorial feel rather than a layered digital interface. When a shadow does appear (boxShadow on #ffffff in raw data), it is a single, near-invisible ambient lift — never a multi-layer Material-style stack.
+intermed.ec deliberately avoids drop shadows as a design primitive. Separation between elements is achieved through flat color contrast (white card on mint surface, Ink text on white), 1px #e5e7eb hairline borders, and 24px corner radii. The result is a paper-like, print-editorial feel rather than a layered digital interface. When a shadow does appear (boxShadow on #ffffff in raw data), it is a single, near-invisible ambient lift — never a multi-layer Material-style stack.
 
 ## Imagery
 
-The dominant visual treatment is the A4 prescription/template document rendered inside tinted pastel cards (mint, cream, pink), with the document itself in clean white on an 8px-radius mock. Clinic logos (the `kind='logo'` branding asset) appear in letterheads and the nav strip at native proportions. There is no photography of people — patient privacy (Ley Orgánica de Protección de Datos Personales) forbids patient photos, and the product is a form tool, not a lifestyle app. Conic gradient rings in coral/red serve as verification indicators. No illustration — everything is either document UI, type, or a QR code. Icons are sourced from the `icons` crate (rust-ui, Lucide-based) and rendered through `persona-sanus/src/ui/icon.rs`. Icon style: line-based, 1.5px stroke, monochrome in Ink or Deep Teal, used sparingly (nav dropdowns, workflow bullets, security marks).
+The dominant visual treatment is the A4 prescription/template document rendered inside tinted pastel cards (mint, cream, pink), with the document itself in clean white on an 8px-radius mock. Home also displays the supplied `persona-sanus/assets/intermed-cream-splash-colored.svg` as decorative brand artwork, without replacing the clinical preview. Clinic logos (the `kind='logo'` branding asset) appear in letterheads and the nav strip at native proportions and are unchanged by the product rebrand. There is no photography of people — patient privacy (Ley Orgánica de Protección de Datos Personales) forbids patient photos, and the product is a form tool, not a lifestyle app. Conic gradient rings in coral/red serve as verification indicators. Apart from supplied brand artwork, visuals are document UI, type, or a QR code. Icons are sourced from the `icons` crate (rust-ui, Lucide-based) and rendered through `persona-sanus/src/ui/icon.rs`. Icon style: line-based, 1.5px stroke, monochrome in Ink or Deep Teal, used sparingly (nav dropdowns, workflow bullets, security marks).
 
 ## Layout
 
-PersonaSanus is a centered, max-width 1200px layout on a white canvas. The hero is a single centered column (max-width ~720px) with serif headline + subtext + dual CTAs + security proof, no sidebar or split image. Below the hero, the page alternates between full-bleed white sections and mint-tinted bands, each section separated by 64–80px of vertical breathing room. Content arrangement is consistently centered — there are no asymmetric or left-aligned hero blocks. The three-column 'Cómo funciona' pattern is the page's signature grid, with 24px gaps between columns. The trust logo strip is a single horizontal row. Navigation is a minimal top bar: logo + 5 menu items (Panel, Pacientes, Recetas, Plantillas, Ajustes) centered, with Iniciar sesión and Emitir receta actions flush right. No sidebar, no sticky header beyond the nav, no mega-menu. The rhythm is calm, vertical, and centered — closer to a clinical form and a long-form editorial than a product dashboard.
+intermed.ec is a centered, max-width 1200px layout on a white canvas. The hero is a single centered column (max-width ~720px) with serif headline + subtext + dual CTAs + security proof, no sidebar or split image. Supplied cream splash artwork and the clinical A4 preview sit within this centered composition. Below the hero, the page alternates between full-bleed white sections and mint-tinted bands, each section separated by 64–80px of vertical breathing room. Content arrangement is consistently centered — there are no asymmetric or left-aligned hero blocks. The three-column 'Cómo funciona' pattern is the page's signature grid, with 24px gaps between columns. The trust logo strip is a single horizontal row. Navigation is a minimal top bar: supplied logo + 5 menu items (Panel, Pacientes, Recetas, Plantillas, Ajustes) centered, with Iniciar sesión and Emitir receta actions flush right. No sidebar, no sticky header beyond the nav, no mega-menu. The rhythm is calm, vertical, and centered — closer to a clinical form and a long-form editorial than a product dashboard.
 
 ## Agent Prompt Guide
 
@@ -223,7 +227,7 @@ Example Component Prompts:
 
 2. Three-column 'Cómo funciona' grid: 3 columns, 24px gap. Each column has a small numbered circle (28px, 1px #061d29 border, number in mint 500 14px), then a title in mint 500 20px #061d29, then body in mint 400 15px #425d6d. Above each column, a decorative A4 preview card with 24px radius, background #b9ffe8 (or #fffded or #ffc3e6, alternating), containing a white A4 document mockup with 8px radius.
 
-3. Top navigation bar: height ~64px, white background, border-bottom 1px #e5e7eb. Left: 'PersonaSanus' wordmark in #006e75 mint 500 22px + mint medical glyph, then a #b9ffe8 pill badge ('Receta verificable') in mint 500 12px with 9999px radius. Center: 5 nav items (Panel, Pacientes, Recetas, Plantillas, Ajustes) in mint 400 16px #061d29. Right: ghost 'Iniciar sesión' + teal 'Emitir receta' filled button (8px radius, #006e75, white text).
+3. Top navigation bar: height ~64px, white background, border-bottom 1px #e5e7eb. Left: supplied `logo-intermed-transparent-color.svg` wordmark at native proportions, cropping canvas whitespace with an SVG view fragment if needed, then a #b9ffe8 pill badge ('Receta verificable') in mint 500 12px with 9999px radius. The logo links to `/` with accessible name `intermed.ec — inicio`; do not type the wordmark or draw a cross. Center: 5 nav items (Panel, Pacientes, Recetas, Plantillas, Ajustes) in mint 400 16px #061d29. Right: ghost 'Iniciar sesión' + teal 'Emitir receta' filled button (8px radius, #006e75, white text).
 
 4. Trust logo strip: full-width white section. Centered caption 'Con la confianza de…' in mint 400 14px #425d6d. Below, a single row of 5-7 clinic wordmarks evenly spaced, each rendered monochrome in #061d29 at native proportions. No borders, no cards, 40-48px vertical padding above and below.
 
@@ -231,7 +235,7 @@ Example Component Prompts:
 
 ## Design references (shared visual language)
 
-- **Maze** — Clean centered-hero with a mint-and-cream pastel card system and serif-free modern typography — a reference for the pastel surface system, though PersonaSanus adds a distinct editorial serif headline.
+- **Maze** — Clean centered-hero with a mint-and-cream pastel card system and serif-free modern typography — a reference for the pastel surface system, though intermed.ec adds a distinct editorial serif headline.
 - **Hotjar** — A single bright accent color on a white canvas, rounded product cards, and a soft warm humanist tone — a reference for the one-accent-color rule.
 - **Typeform** — A large centered hero headline, generous whitespace, and one saturated action color against an otherwise neutral palette — the same calm, approachable posture.
 - **Notion** — Flat-design ethos with hairline borders instead of shadows, centered content, and a quiet neutral base that lets a single accent color do the work.

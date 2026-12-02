@@ -1,4 +1,4 @@
-# PersonaSanus — PatientDetail (`/patients/:id`)
+# intermed.ec — PatientDetail (`/patients/:id`)
 
 | Field | Value |
 |---|---|

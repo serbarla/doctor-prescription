@@ -906,16 +906,16 @@ pub fn list_templates(conn: &mut SqliteConnection) -> Result<Vec<Value>, String>
         "SELECT json_object('id', templates.id, 'ownerType', templates.owner_type, 'ownerId', templates.owner_id, \
          'name', templates.name, 'currentVersionId', templates.current_version_id, 'status', templates.status, \
          'createdAt', templates.created_at, 'updatedAt', templates.updated_at, \
-         'currentVersion', CASE WHEN template_versions.id IS NULL THEN NULL ELSE json_object('id', template_versions.id, 'templateId', template_versions.template_id, 'versionNo', template_versions.version_no, 'docJson', template_versions.doc_json, 'variablesSpec', json_extract(template_versions.variables_spec, '$'), 'theme', template_versions.theme, 'status', template_versions.status, 'createdAt', template_versions.created_at, 'updatedAt', template_versions.updated_at) END, \
+         'currentVersion', CASE WHEN template_versions.id IS NULL OR EXISTS (SELECT 1 FROM outbox WHERE operation = 'publish_template_version' AND entity_id = template_versions.id AND status IN ('pending', 'failed')) THEN NULL ELSE json_object('id', template_versions.id, 'templateId', template_versions.template_id, 'versionNo', template_versions.version_no, 'docJson', template_versions.doc_json, 'variablesSpec', CASE WHEN json_valid(template_versions.variables_spec) THEN json_extract(template_versions.variables_spec, '$') ELSE template_versions.variables_spec END, 'theme', template_versions.theme, 'status', template_versions.status, 'createdAt', template_versions.created_at, 'updatedAt', template_versions.updated_at) END, \
          'versions', json_array()) AS row_json \
          FROM templates LEFT JOIN template_versions ON template_versions.id = templates.current_version_id ORDER BY templates.name",
     )?;
     Ok(rows.into_iter().filter(|row| {
-        draft_owner_allowed(
-            &scope,
-            row.get("ownerType").and_then(Value::as_str).unwrap_or_default(),
-            row.get("ownerId").and_then(Value::as_str).unwrap_or_default(),
-        )
+        let owner_type = row.get("ownerType").and_then(Value::as_str).unwrap_or_default();
+        let owner_id = row.get("ownerId").and_then(Value::as_str).unwrap_or_default();
+        draft_owner_allowed(&scope, owner_type, owner_id)
+            || (owner_type == "clinic" && owner_id == scope.clinic_id
+                && matches!(scope.role.as_str(), "doctor" | "nursing"))
     }).collect())
 }
 
@@ -2370,13 +2370,34 @@ pub fn create_local_prescription(
     instructions: &str,
     actor_id: &str,
 ) -> Result<LocalCreatePrescription, String> {
+    let diagnosis = (!diagnosis.trim().is_empty()).then_some(diagnosis);
     immediate(conn, |conn| create_local_prescription_inner(conn, patient_id, template_version_id, clinic_id,
-        doctor_id, diagnosis, validity, instructions, actor_id))
+        doctor_id, diagnosis, validity, instructions, actor_id, "ambulatorio", None, "", true))
+}
+
+pub fn create_local_prescription_with_fields(
+    conn: &mut SqliteConnection,
+    patient_id: &str,
+    template_version_id: &str,
+    clinic_id: &str,
+    doctor_id: Option<&str>,
+    diagnosis: &str,
+    validity: &str,
+    instructions: &str,
+    actor_id: &str,
+    recetario_type: &str,
+    validity_days: Option<i32>,
+    warning_signs: &str,
+) -> Result<LocalCreatePrescription, String> {
+    immediate(conn, |conn| create_local_prescription_inner(conn, patient_id, template_version_id, clinic_id,
+        doctor_id, Some(diagnosis), validity, instructions, actor_id, recetario_type, validity_days,
+        warning_signs, true))
 }
 
 fn create_local_prescription_inner(
     conn: &mut SqliteConnection, patient_id: &str, template_version_id: &str, clinic_id: &str,
-    doctor_id: Option<&str>, diagnosis: &str, validity: &str, instructions: &str, actor_id: &str,
+    doctor_id: Option<&str>, diagnosis: Option<&str>, validity: &str, instructions: &str, actor_id: &str,
+    recetario_type: &str, validity_days: Option<i32>, warning_signs: &str, seed_template_medications: bool,
 ) -> Result<LocalCreatePrescription, String> {
     let identity = local_identity(conn)?.ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
     let row = json!({"clinicId": clinic_id, "doctorId": doctor_id, "status": "draft"});
@@ -2388,11 +2409,48 @@ fn create_local_prescription_inner(
     {
         return Err("Receta no encontrada en la caché local.".to_owned());
     }
+    let patient = diesel::sql_query("SELECT COUNT(*) AS value FROM patients WHERE id = ? AND clinic_id = ? AND deleted_at IS NULL")
+        .bind::<Text, _>(patient_id)
+        .bind::<Text, _>(clinic_id)
+        .load::<IntRow>(conn)
+        .map_err(|error| error.to_string())?;
+    if patient.iter().all(|row| row.value == 0) {
+        return Err("Selecciona un paciente disponible en la caché local.".to_owned());
+    }
+    let eligible = diesel::sql_query(
+        "SELECT COUNT(*) AS value FROM templates JOIN template_versions ON template_versions.template_id = templates.id AND templates.current_version_id = template_versions.id \
+         WHERE template_versions.id = ? AND template_versions.status = 'published' AND templates.status != 'archived' \
+         AND ((templates.owner_type = 'clinic' AND templates.owner_id = ?) OR (templates.owner_type = 'doctor' AND templates.owner_id = ?))",
+    )
+    .bind::<Text, _>(template_version_id)
+    .bind::<Text, _>(clinic_id)
+    .bind::<Nullable<Text>, _>(doctor_id)
+    .load::<IntRow>(conn)
+    .map_err(|error| error.to_string())?;
+    if eligible.iter().all(|row| row.value == 0) || has_pending_outbox(conn, template_version_id)? {
+        return Err("Selecciona una versión publicada actual disponible en la caché local.".to_owned());
+    }
+    let version = get_template_version(conn, template_version_id)?
+        .ok_or("Versión no encontrada en la caché local.")?;
+    let variables_spec: Value = serde_json::from_str(version["variablesSpec"].as_str().ok_or("Las variables de la plantilla no son válidas.")?)
+        .map_err(|_| "Las variables de la plantilla no son válidas.".to_owned())?;
+    let document = crate::forms::prescription_prefill(
+        version["docJson"].as_str().ok_or("El documento de la plantilla no es válido.")?,
+        &variables_spec,
+    )?;
+    let recetario_type = match recetario_type.trim() {
+        "" | "ambulatorio" => "ambulatorio",
+        _ => return Err("Tipo de recetario no válido.".to_owned()),
+    };
+    if !matches!(validity_days, None | Some(1) | Some(3)) {
+        return Err("La vigencia debe ser de 1 o 3 días.".to_owned());
+    }
     let id = Uuid::now_v7().to_string();
     let at = now();
-    let diagnosis = clean_local_text(diagnosis, 2000);
+    let diagnosis = diagnosis.map(|value| value.trim().chars().take(2000).collect::<String>())
+        .or_else(|| clean_local_text(&document.diagnosis, 2000));
     let validity = clean_local_text(validity, 200);
-    let recetario_type = "ambulatorio";
+    let warning_signs = clean_local_text(warning_signs, 2000);
     let instructions = clean_local_text(instructions, 8000);
     diesel::sql_query(
         "INSERT INTO prescriptions (id, patient_id, doctor_id, clinic_id, template_version_id, diagnosis, validity, recetario_type, validity_days, warning_signs, instructions, status, rx_number, rx_block_id, signed_at, synced_at, client_id, created_at, updated_at, created_by) \
@@ -2406,8 +2464,8 @@ fn create_local_prescription_inner(
     .bind::<Nullable<Text>, _>(diagnosis.as_deref())
     .bind::<Nullable<Text>, _>(validity.as_deref())
     .bind::<Text, _>(recetario_type)
-    .bind::<Nullable<Integer>, _>(None::<i32>)
-    .bind::<Nullable<Text>, _>(None::<&str>)
+    .bind::<Nullable<Integer>, _>(validity_days)
+    .bind::<Nullable<Text>, _>(warning_signs.as_deref())
     .bind::<Nullable<Text>, _>(instructions.as_deref())
     .bind::<Text, _>(id.as_str())
     .bind::<Text, _>(at.as_str())
@@ -2432,13 +2490,29 @@ fn create_local_prescription_inner(
             "diagnosis": diagnosis,
             "validity": validity,
             "recetarioType": recetario_type,
-            "validityDays": Value::Null,
-            "warningSigns": Value::Null,
+            "validityDays": validity_days,
+            "warningSigns": warning_signs,
             "instructions": instructions,
             "clientId": id,
             "createdBy": actor_id,
+            "seedTemplateMedications": false,
         }),
     )?;
+    if seed_template_medications {
+        for medication in &document.medications {
+            if medication.name.trim().is_empty() {
+                continue;
+            }
+            if medication.quantity_number.is_some_and(|number| !(0..=100_000).contains(&number)) {
+                return Err("La cantidad no es válida.".to_owned());
+            }
+            upsert_local_prescription_item_inner(
+                conn, &id, None, &medication.name, &medication.dose, &medication.route,
+                &medication.frequency, &medication.duration, &medication.quantity,
+                medication.quantity_number, &medication.notes, actor_id,
+            )?;
+        }
+    }
     Ok(LocalCreatePrescription { id, outbox_id })
 }
 
@@ -2478,7 +2552,7 @@ fn update_local_prescription_inner(
     if prescription.get("status").and_then(Value::as_str) != Some("draft") {
         return Err("La receta no se puede editar.".to_owned());
     }
-    let diagnosis = clean_local_text(diagnosis, 2000);
+    let diagnosis: String = diagnosis.trim().chars().take(2000).collect();
     let validity = clean_local_text(validity, 200);
     let recetario_type = recetario_type.trim();
     let recetario_type = if recetario_type.is_empty() {
@@ -2492,7 +2566,7 @@ fn update_local_prescription_inner(
     diesel::sql_query(
         "UPDATE prescriptions SET diagnosis = :diagnosis, validity = :validity, recetario_type = :recetario_type, validity_days = :validity_days, warning_signs = :warning_signs, instructions = :instructions, synced_at = NULL, updated_at = :updated_at WHERE id = :id",
     )
-    .bind::<Nullable<Text>, _>(diagnosis.as_deref())
+    .bind::<Text, _>(diagnosis.as_str())
     .bind::<Nullable<Text>, _>(validity.as_deref())
     .bind::<Text, _>(recetario_type)
     .bind::<Nullable<Integer>, _>(validity_days)
@@ -2977,6 +3051,11 @@ pub(crate) mod issued_snapshot_tests {
             "id": "patient", "clinic_id": "clinic", "full_name": "Fixture Patient", "birth_date": "2000-01-01",
             "national_id": "fixture-patient", "sex": "fixture-sex", "medical_record_no": "fixture-record",
             "allergies": "fixture-allergy", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+        })).unwrap();
+        cache_template(conn, &json!({
+            "id": "parent-template", "owner_type": "clinic", "owner_id": "clinic",
+            "name": "Fixture Template", "current_version_id": "template", "status": "published",
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
         })).unwrap();
         cache_template_version(conn, &json!({
             "id": "template", "template_id": "parent-template", "version_no": 1,
@@ -3868,14 +3947,9 @@ pub fn copy_draft_recovery(conn: &mut SqliteConnection, id: &str, actor: &str) -
         };
         let text = |field: &str| source.get(field).and_then(Value::as_str).unwrap_or_default();
         let created = create_local_prescription_inner(conn,text("patientId"),text("templateVersionId"),text("clinicId"),
-            doctor,text("diagnosis"),text("validity"),text("instructions"),actor)?;
-        diesel::sql_query("UPDATE outbox SET payload_json = json_set(payload_json, '$.seedTemplateMedications', json('false')) WHERE id = :id")
-            .bind::<Text, _>(created.outbox_id.as_str())
-            .execute(conn)
-            .map_err(|error| error.to_string())?;
-        update_local_prescription_inner(conn,&created.id,text("diagnosis"),text("validity"),text("recetarioType"),
+            doctor,Some(text("diagnosis")),text("validity"),text("instructions"),actor,text("recetarioType"),
             source.get("validityDays").and_then(Value::as_i64).and_then(|days| i32::try_from(days).ok()),
-            text("warningSigns"),text("instructions"),actor)?;
+            text("warningSigns"),false)?;
         for item in source.get("items").and_then(Value::as_array).ok_or("Medicamentos inválidos.")? {
             let text = |field: &str| item.get(field).and_then(Value::as_str).unwrap_or_default();
             upsert_local_prescription_item_inner(conn,&created.id,None,text("medName"),text("dose"),text("route"),

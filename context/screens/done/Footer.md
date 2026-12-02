@@ -1,4 +1,4 @@
-# PersonaSanus — Footer (public surfaces)
+# intermed.ec — Footer (public surfaces)
 
 | Field | Value |
 |---|---|
@@ -34,7 +34,7 @@ One band, centered column, symmetric — the same posture as every other region 
 |---|---|---|---|---|
 | — | Root | `<footer id="ui-footer">` | Paper `#ffffff`, top hairline 1px `#e5e7eb` | `div.ui-container` wrapper |
 | 1 | Inner | `.ui-footer-inner` | Paper | Centered column: brand row (when the surface has one), divider (same condition), then legal row |
-| 2 | Brand row | `.ui-footer-brand` | Paper | `LogoLockup` (`PersonaSanus` → `/`) +, on `/` only, the plain anchor `Verificar una receta` (`<a href="#verificar">`) |
+| 2 | Brand row | `.ui-footer-brand` | Paper | `LogoLockup` (supplied `logo-intermed-transparent-color.svg` wordmark → `/`) +, on `/` only, the plain anchor `Verificar una receta` (`<a href="#verificar">`) |
 | 3 | Divider | `.ui-footer-rule` | Paper | Decorative `<hr aria-hidden="true">` hairline between the brand row and the legal row, rendered only on `/` and `/login` (the surfaces whose brand row exists) |
 | 4 | Legal row | `.ui-footer-legal` | Paper | `TrustSecurityRow` (`/login` only), disclosure line (`/verify/:code` only), version line (desktop build only) |
 
@@ -63,7 +63,7 @@ All strings verbatim, `es-EC`. Punctuation is part of the copy.
 
 | Element | Copy | Target |
 |---|---|---|
-| Wordmark (`LogoLockup`) | `PersonaSanus` — `aria-label="PersonaSanus — inicio"` | `/` (`Route::Home {}`) |
+| Wordmark (`LogoLockup`) | Supplied `logo-intermed-transparent-color.svg` — `aria-label="intermed.ec — inicio"` | `/` (`Route::Home {}`) |
 | Verify link (`/` only) | `Verificar una receta` | in-page anchor `#verificar` |
 | Law row (`/login` only) | `Datos protegidos · Ley Orgánica de Protección de Datos Personales` — the `TrustSecurityRow` contract string (plan `:124`), never reworded | none — the primitive (shield glyph, text, platform glyphs) |
 | Disclosure line (`/verify/:code` only) | `Solo se muestran el médico, la fecha y el número de la receta.` | none |
@@ -77,7 +77,7 @@ No tagline, no address, no phone, no email, no opening hours, no copyright line:
 
 | Element | Source | Value shown |
 |---|---|---|
-| Wordmark | static | `PersonaSanus` + the mint circle and cross glyph inside `LogoLockup` (plan `:123`) |
+| Wordmark | static | Supplied color SVG inside `LogoLockup`, native proportions, optional SVG view fragment to crop canvas whitespace; no typed text or constructed cross |
 | Verify link | static | the anchor label; the browser scrolls, no route change |
 | Law row | static | the `TrustSecurityRow` primitive — shield glyph, LOPDP line, `macOS, Windows, Web` glyphs with the visually hidden platform label (plan `:124`) |
 | Disclosure line | static | the FR-050 limit in words (PRD §5.6) |
@@ -121,7 +121,7 @@ Every value is a Design.md token already declared in `persona-sanus/assets/main.
 |---|---|---|
 | Footer band | `#ffffff` | `--color-paper` |
 | Top rule of the band | `#e5e7eb` | `--color-hairline` |
-| Wordmark | `#006e75` | `--color-deep-teal` (Logo Lockup) |
+| Wordmark | Supplied color SVG, unchanged on hover | Artwork colors, not a UI token override (Logo Lockup) |
 | Verify link, default | `#425d6d` | `--color-mist` |
 | Verify link, hover and `:focus-visible` | `#006e75` | `--color-deep-teal` |
 | Law row text | `#061d29` | `--color-ink` (`TrustSecurityRow`: mint 500 14px Ink) |
@@ -129,7 +129,7 @@ Every value is a Design.md token already declared in `persona-sanus/assets/main.
 | Platform glyphs (inside the row, `/login` only) | `#425d6d` | `--color-mist` |
 | Disclosure and version text | `#425d6d` | `--color-mist` |
 
-Never `#000000`. Never a chromatic border — the only border on the band is the `#e5e7eb` hairline. Never a mint or cream band here: Home's `#b9ffe8` verify band sits directly above it, and two tinted surfaces stacked read as one block (Design.md Surfaces level 2 is the signature accent, not a page base).
+Never introduce `#000000` into UI tokens; supplied black logo artwork is allowed unchanged on suitable contrasting surfaces. Never a chromatic border — the only border on the band is the `#e5e7eb` hairline. Never a mint or cream band here: Home's `#b9ffe8` verify band sits directly above it, and two tinted surfaces stacked read as one block (Design.md Surfaces level 2 is the signature accent, not a page base).
 
 Measured contrast (AA needs ≥ 4.5 for body, same method as Home.md §5.1): Ink on white 17.28 · Mist on white 6.96 · Deep Teal on white 6.02. Bright Teal `#0b978e` on white measures 3.60 and is therefore not used for footer text or link hover; it stays reserved for fills and strokes on large elements (button hover, Design.md Bright Teal role).
 
@@ -137,7 +137,7 @@ Measured contrast (AA needs ≥ 4.5 for body, same method as Home.md §5.1): Ink
 
 | Element | Family | Weight | Size / line-height |
 |---|---|---|---|
-| Wordmark | `--font-mint` | 500 | 26px / 1.22 in the footer (scoped `.ui-footer-brand .ui-logo-word` override; the shared `LogoLockup` stays 22px elsewhere) |
+| Wordmark | Supplied SVG artwork | — | Native proportions; no font substitution or typed reconstruction |
 | Verify link | `--font-mint` | 400 | 14px / 1.5, Mist |
 | Law row | `--font-mint` | 500 | 14px / 1.4, Ink (`TrustSecurityRow` and `.ui-trust` contract) |
 | Disclosure line | `--font-mint` | 400 | 14px / 1.5, Mist |
@@ -150,7 +150,7 @@ Measured contrast (AA needs ≥ 4.5 for body, same method as Home.md §5.1): Ink
 - Base unit 4px. Band padding-block 64px (`--spacing-64`; 24px below 640px wide), inline padding `--spacing-24`; inner `.ui-container` max-width 1200px, centered.
 - Gap between the band and the region above: none beyond the hairline — the preceding band already carries its own 64–80px block padding.
 - Inner column: `.ui-footer-inner` gap `--spacing-24` between the brand row, divider, and legal row.
-- Brand row: single centered row, `--spacing-24` gap between wordmark and verify link; wraps to a stacked column below 640px. The footer wordmark is 26px (the `--text-heading` mint ceiling) with a 26px mark and 16px glyph — a larger brand than the 22px header lockup.
+- Brand row: single centered row, `--spacing-24` gap between wordmark and verify link; wraps to a stacked column below 640px. The supplied wordmark scales responsively at native proportions; SVG view fragments may crop canvas whitespace without altering the original. No separate circle or cross glyph.
 - Divider: `.ui-footer-rule` is a full-width hairline (`border-top: 1px solid var(--color-hairline)`), `max-width: var(--content-copy)`, no height, rendered only on `/` and `/login`.
 - Legal row: centered, max-width 560px (`--content-copy`, plan step 2), `--spacing-16` between the law row, disclosure line, and version line; inside the row the gap between glyph and text is the primitive's 12px.
 - Border radii: none — the band is a full-width edge-to-edge region; no card, no pill.
@@ -158,7 +158,7 @@ Measured contrast (AA needs ≥ 4.5 for body, same method as Home.md §5.1): Ink
 
 ### 5.4 Iconography and imagery
 
-On `/login` only: the `TrustSecurityRow` primitive exactly as defined — `Shield` 18px Deep Teal, the law text, then `Command` / `Windows` / `Globe` 18px Mist (plan `:124`). The platform glyphs ride the primitive; the footer neither adds a second platform row nor rebuilds the row as shield-text-only. Everywhere else: no icons at all. Line icons house rule applies (1.5px stroke, monochrome Ink or Deep Teal; `Cross` stays the filled exception). No photography, no illustration, no logo strip, no QR, no signature or stamp imagery (D-06).
+On `/login` only: the `TrustSecurityRow` primitive exactly as defined — `Shield` 18px Deep Teal, the law text, then `Command` / `Windows` / `Globe` 18px Mist (plan `:124`). The platform glyphs ride the primitive; the footer neither adds a second platform row nor rebuilds the row as shield-text-only. Everywhere else: no icons at all. Line icons house rule applies (1.5px stroke, monochrome Ink or Deep Teal). `LogoLockup` uses supplied color artwork on Paper, with supplied black/white variants available for appropriate contrasting surfaces; never recolor, tint, invert, or reconstruct the logo. No photography, no illustration, no logo strip, no QR, no signature or stamp imagery (D-06).
 
 ## 6. Accessibility
 
@@ -166,6 +166,7 @@ On `/login` only: the `TrustSecurityRow` primitive exactly as defined — `Shiel
 - Tab order: page content, then the footer wordmark, then the verify anchor. Both use the shared `:focus-visible` utility — shipped: 2px `#0b978e` outline, `outline-offset: 2px` (`assets/main.css:172-177`); plan step 3 replaces that utility with the library focus treatment — the footer defines no focus style of its own.
 - The verify link is a real `<a href="#verificar">`, keyboard-activatable, and moves focus to the `#verificar` band.
 - The shield and platform glyphs are `aria-hidden`; the adjacent text and the primitive's visually hidden `macOS, Windows, Web` label carry the meaning. The law row, disclosure line, and version line are real text, selectable and read by a screen reader.
+- The wordmark link is named `intermed.ec — inicio`; its SVG image is decorative inside the named link.
 - §5.1 contrast meets AA for 12px and 14px text. No link is identified by color alone — the footer's only link is also underlined on hover and focus.
 
 ## 7. Implementation notes
@@ -173,7 +174,7 @@ On `/login` only: the `TrustSecurityRow` primitive exactly as defined — `Shiel
 - Status: shipped. `Footer` and `FooterSurface { Home, Auth, Verify }` live in `persona-sanus/src/footer.rs`; `footer#ui-footer.ui-footer` > `.ui-container` > `.ui-footer-inner` (`persona-sanus/assets/main.css:2124`, `.ui-footer-inner` `:2130`), composes `LogoLockup` (`persona-sanus/src/ui/brand.rs:13`) and `TrustSecurityRow` (`persona-sanus/src/ui/brand.rs:28`). No signal, fetch, or context is read.
 - Call sites (the §2.1 matrix is the only branch in the body): `Home` at `main.rs:1460` (`FooterSurface::Home`, last child of `#home-page`), `Verify` at `main.rs:1517` (`FooterSurface::Verify`, last child of `#verify-page`), and the signed-out branch of `AuthPage` at `main.rs:1980` (`FooterSurface::Auth`, inside `PageShell` — never the signed-in early return). Brand row on `Home`/`Auth` only; verify anchor `Verificar una receta` → `#verificar` on `Home` only; `TrustSecurityRow` on `Auth` only; disclosure line `Solo se muestran el médico, la fecha y el número de la receta.` on `Verify` only.
 - Version line is gated `#[cfg(feature = "desktop")]` in `footer.rs` — `Versión {env!("CARGO_PKG_VERSION")}`; the web bundle renders none. No layout change: `#[layout(Navbar)]` stays unclosed, the footer is the page's last child, and `Verify` remains before the layout marker.
-- Poolmoney-inspired refinements: the band now uses 64px block padding, the footer wordmark renders at 26px with a 26px mark and 16px glyph (`.ui-footer-brand .ui-logo-*`), and a decorative `<hr class="ui-footer-rule" aria-hidden="true">` separates the brand row from the legal row on `/` and `/login` only. No new copy, link, or route; the §2.1 matrix and the hard rules are unchanged.
+- Poolmoney-inspired refinements: the band uses 64px block padding, a responsive supplied SVG wordmark at native proportions, and a decorative `<hr class="ui-footer-rule" aria-hidden="true">` separating the brand row from the legal row on `/` and `/login` only. The former typed wordmark and circle/cross construction are replaced by the supplied artwork. No new link or route; the §2.1 matrix and the hard rules are unchanged.
 - No new route, endpoint, crate, network font, CDN, icon package, or JS bridge. `/verify/:code` renders the footer on a route whose sitemap status cell may still lag the shipped code; footer copy is static and unaffected.
 - `context/screens/done/Home.md` §2 and `context/screens/done/Header.md` §4.2 already point at this file; no page-file edit is part of this change.
 - Verify, in order (shipped state): `cd persona-sanus && cargo check` clean, then `dx build --release --fullstack`, then

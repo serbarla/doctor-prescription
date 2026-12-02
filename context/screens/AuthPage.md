@@ -1,4 +1,4 @@
-# PersonaSanus — AuthPage (`/login`)
+# intermed.ec — AuthPage (`/login`)
 
 | Field | Value |
 |---|---|

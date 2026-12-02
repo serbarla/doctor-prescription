@@ -11,15 +11,16 @@ pub struct TrustLogo {
 
 #[component]
 pub fn LogoLockup() -> Element {
+    let wordmark = format!(
+        "{}#svgView(viewBox(224,640,1100,180))",
+        asset!("/assets/logo-intermed-transparent-color.svg")
+    );
     rsx! {
         Link {
             class: "ui-logo",
             to: Route::Home {},
-            aria_label: "PersonaSanus — inicio",
-            span { class: "ui-logo-mark",
-                Icon { name: IconName::Cross, size: 14, extra_class: "ui-logo-glyph" }
-            }
-            span { class: "ui-logo-word", "PersonaSanus" }
+            aria_label: "intermed.ec — inicio",
+            img { class: "ui-logo-image", src: "{wordmark}", alt: "" }
         }
     }
 }

@@ -122,7 +122,8 @@ enum Route {
     PrescriptionPreview { id: String },
 }
 
-const FAVICON: Asset = asset!("/assets/favicon.ico");
+const FAVICON: Asset = asset!("/assets/intermed-favicon.ico");
+const FAVICON_SVG: Asset = asset!("/assets/intermed-favicon.svg");
 #[cfg(not(feature = "desktop"))]
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 #[cfg(feature = "desktop")]
@@ -569,6 +570,7 @@ async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<
             body["prescriptionId"] = payload_text(payload, "prescriptionId").into();
             body["templateVersionId"] = payload_text(payload, "templateVersionId").into();
             body["clientId"] = payload_text(payload, "clientId").into();
+            body["diagnosis"] = payload.get("diagnosis").cloned().unwrap_or(Value::Null);
             if let Some(seed) = payload.get("seedTemplateMedications") {
                 body["seedTemplateMedications"] = seed.clone();
             }
@@ -1533,7 +1535,9 @@ fn App() -> Element {
     let stylesheet = rsx! { document::Style { "{MAIN_CSS}" } };
 
     rsx! {
-        document::Link { rel: "icon", href: FAVICON }
+        document::Title { "intermed.ec" }
+        document::Link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
+        document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON_SVG }
         {stylesheet}
         Router::<Route> {}
     }
@@ -1564,8 +1568,13 @@ fn Home() -> Element {
         div { id: "home-page",
             Hero {
                 title: "Recetas claras, verificables y listas para firmar.".to_owned(),
-                subtitle: "PersonaSanus reúne pacientes, plantillas y recetas en un espacio sereno, pensado para el trabajo clínico en Ecuador.".to_owned(),
+                subtitle: "intermed.ec reúne pacientes, plantillas y recetas en un espacio sereno, pensado para el trabajo clínico en Ecuador.".to_owned(),
                 div {
+                    img {
+                        class: "ui-brand-splash",
+                        src: asset!("/assets/intermed-cream-splash-colored.svg"),
+                        alt: "intermed.ec",
+                    }
                     ActionRow {
                         ButtonLink { to: cta_route.clone(), variant: ButtonVariant::Primary, active_class: None, "{cta_label}" }
                         LinkAction {
@@ -6591,6 +6600,15 @@ fn Prescriptions(status: Option<String>) -> Element {
     }
 }
 
+fn eligible_prescription_version(template: &api::Template) -> Option<&api::TemplateVersion> {
+    template.current_version.as_ref().filter(|version| {
+        template.status != "archived"
+            && version.status == "published"
+            && template.current_version_id.as_deref() == Some(version.id.as_str())
+            && version.template_id == template.id
+    })
+}
+
 #[component]
 fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
@@ -6603,8 +6621,12 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
     let mut templates = use_signal(Vec::<api::Template>::new);
     let mut selected_patient = use_signal(String::new);
     let mut selected_template = use_signal(String::new);
-    let prefill_patient = patient_id.unwrap_or_default();
-    let prefill_template = template_id.unwrap_or_default();
+    let mut route_query = use_signal(|| (patient_id.clone(), template_id.clone()));
+    let mut patient_chosen = use_signal(|| false);
+    let mut template_chosen = use_signal(|| false);
+    let mut patient_normalized = use_signal(|| false);
+    let mut template_normalized = use_signal(|| false);
+    let mut diagnosis_edited = use_signal(|| false);
     let mut diagnosis = use_signal(String::new);
     let mut recetario_type = use_signal(|| "ambulatorio".to_owned());
     let mut validity_days = use_signal(String::new);
@@ -6612,15 +6634,43 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
     let mut instructions = use_signal(String::new);
     let mut message = use_signal(String::new);
     let mut saving = use_signal(|| false);
-    let mut loaded = use_signal(|| false);
+    let mut loading_started = use_signal(|| false);
+    let mut patients_loaded = use_signal(|| false);
+    let mut templates_loaded = use_signal(|| false);
+    let loaded = use_memo(move || patients_loaded() && templates_loaded());
     let mut patient_error = use_signal(String::new);
     let mut template_error = use_signal(String::new);
-    let mut prefill_medications = use_signal(Vec::<forms::MedicationBlock>::new);
-    let mut prefill_variables = use_signal(Vec::<String>::new);
-    let mut prefilled_version = use_signal(String::new);
+    let prefill = use_memo(move || {
+        let version_id = selected_template();
+        if version_id.is_empty() {
+            return Ok(None);
+        }
+        let templates = templates.read();
+        let version = templates
+            .iter()
+            .filter_map(eligible_prescription_version)
+            .find(|version| version.id == version_id)
+            .ok_or_else(|| "La plantilla ya no está disponible. Selecciona otra plantilla.".to_owned())?;
+        let document = forms::prescription_prefill(&version.doc_json, &version.variables_spec)
+            .map_err(|_| "No se pudo cargar la plantilla. Selecciona otra plantilla o pide que corrijan su contenido.".to_owned())?;
+        let keys = version.variables_spec.as_array().unwrap().iter()
+            .map(|key| key.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        Ok::<_, String>(Some((document, keys)))
+    });
+
+    use_effect(use_reactive((&patient_id, &template_id), move |query| {
+        route_query.set(query);
+        patient_chosen.set(false);
+        template_chosen.set(false);
+        patient_normalized.set(false);
+        template_normalized.set(false);
+        selected_patient.set(String::new());
+        selected_template.set(String::new());
+        message.set(String::new());
+    }));
 
     use_effect(move || {
-        if loaded() || !checked() {
+        if loading_started() || !checked() {
             return;
         }
         if user().is_none() {
@@ -6633,6 +6683,7 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
         if !current_profile.can_create_prescriptions() {
             return;
         }
+        loading_started.set(true);
         spawn(async move {
             if let Ok(found) = api::fetch_patients("").await {
                 patients.set(found)
@@ -6658,6 +6709,9 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                 #[cfg(not(feature = "desktop"))]
                 patient_error.set("No se pudieron cargar los pacientes.".to_owned());
             }
+            patients_loaded.set(true);
+        });
+        spawn(async move {
             if let Ok(found) = api::fetch_templates().await {
                 templates.set(found)
             } else {
@@ -6683,69 +6737,41 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                 #[cfg(not(feature = "desktop"))]
                 template_error.set("No se pudieron cargar las plantillas.".to_owned());
             }
-            loaded.set(true);
+            templates_loaded.set(true);
         });
     });
 
     use_effect(move || {
-        if !loaded() {
-            return;
+        let (patient_query, template_query) = route_query();
+        if patients_loaded() && !patient_normalized() {
+            patient_normalized.set(true);
+            if !patient_chosen() {
+                let query = patient_query.as_deref().unwrap_or_default();
+                selected_patient.set(
+                    patients.read().iter().find(|patient| patient.id == query)
+                        .map(|patient| patient.id.clone()).unwrap_or_default(),
+                );
+            }
         }
-        if selected_patient().is_empty()
-            && !prefill_patient.is_empty()
-            && patients()
-                .iter()
-                .any(|patient| patient.id == prefill_patient)
-        {
-            selected_patient.set(prefill_patient.clone());
-        }
-        if selected_template().is_empty() && !prefill_template.is_empty() {
-            let published_now = templates()
-                .into_iter()
-                .filter(|template| {
-                    template.current_version_id.is_some()
-                        && template
-                            .current_version
-                            .as_ref()
-                            .is_some_and(|version| version.status == "published")
-                })
-                .collect::<Vec<_>>();
-            for template in &published_now {
-                let version_id = template.current_version_id.clone().unwrap_or_default();
-                if template.id == prefill_template || version_id == prefill_template {
-                    selected_template.set(version_id);
-                    break;
-                }
+        if templates_loaded() && !template_normalized() {
+            template_normalized.set(true);
+            if !template_chosen() {
+                let query = template_query.as_deref().unwrap_or_default();
+                selected_template.set(
+                    templates.read().iter().find_map(|template| {
+                        let version = eligible_prescription_version(template)?;
+                        (template.id == query || version.id == query).then(|| version.id.clone())
+                    }).unwrap_or_default(),
+                );
             }
         }
     });
 
     use_effect(move || {
-        let version_id = selected_template();
-        if version_id.is_empty() || version_id == prefilled_version() {
-            return;
+        let selected = prefill();
+        if !diagnosis_edited() {
+            diagnosis.set(selected.ok().flatten().map(|(document, _)| document.diagnosis).unwrap_or_default());
         }
-        let Some(version) = templates()
-            .iter()
-            .find_map(|template| template.current_version.clone())
-            .filter(|version| version.id == version_id)
-        else {
-            return;
-        };
-        if let Ok(document) = forms::parse_document(&version.doc_json) {
-            prefill_medications.set(
-                document
-                    .medications
-                    .iter()
-                    .filter(|medication| !medication.name.trim().is_empty())
-                    .cloned()
-                    .collect(),
-            );
-        }
-        if let Ok(keys) = serde_json::from_value::<Vec<String>>(version.variables_spec.clone()) {
-            prefill_variables.set(keys);
-        }
-        prefilled_version.set(version_id);
     });
 
     if !checked() || user().is_none() {
@@ -6786,14 +6812,12 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
 
     let published = templates()
         .into_iter()
-        .filter(|template| {
-            template.current_version_id.is_some()
-                && template
-                    .current_version
-                    .as_ref()
-                    .is_some_and(|version| version.status == "published")
-        })
+        .filter(|template| eligible_prescription_version(template).is_some())
         .collect::<Vec<_>>();
+    let selection_prefill = prefill();
+    let prefill_error = selection_prefill.as_ref().err().cloned();
+    let (prefill_medications, prefill_variables) = selection_prefill.ok().flatten()
+        .map(|(document, keys)| (document.medications, keys)).unwrap_or_default();
     let patients_empty = loaded() && patient_error().is_empty() && patients().is_empty();
     let published_empty = loaded() && template_error().is_empty() && published.is_empty();
 
@@ -6815,7 +6839,11 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                     SelectField {
                         label: "Paciente".to_owned(),
                         value: selected_patient(),
-                        onchange: move |value| selected_patient.set(value),
+                        onchange: move |value| {
+                            patient_chosen.set(true);
+                            selected_patient.set(value);
+                            message.set(String::new());
+                        },
                         wide: false,
                         hint: if patients_empty {
                             Some("No hay pacientes disponibles.".to_owned())
@@ -6837,7 +6865,11 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                     SelectField {
                         label: "Plantilla".to_owned(),
                         value: selected_template(),
-                        onchange: move |value| selected_template.set(value),
+                        onchange: move |value| {
+                            template_chosen.set(true);
+                            selected_template.set(value);
+                            message.set(String::new());
+                        },
                         wide: false,
                         hint: if published_empty {
                             Some("No hay plantillas publicadas.".to_owned())
@@ -6862,7 +6894,10 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                     TextAreaField {
                         label: "Diagnóstico".to_owned(),
                         value: diagnosis(),
-                        oninput: move |value: String| diagnosis.set(value),
+                        oninput: move |value: String| {
+                            diagnosis_edited.set(true);
+                            diagnosis.set(value);
+                        },
                         placeholder: String::new(),
                         wide: false,
                         hint: None,
@@ -6926,31 +6961,34 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                         rows: None,
                     }
                 }
-                if !prefill_medications().is_empty() {
+                if !prefill_medications.is_empty() {
                     div { class: "ui-stack",
                         HintText { text: "Medicamentos de la plantilla:".to_owned() }
-                        for medication in prefill_medications() {
+                        for medication in prefill_medications.iter().filter(|medication| !medication.name.trim().is_empty()) {
                             p {
                                 "{forms::medication_line(&medication).unwrap_or_default()}"
                             }
                         }
                     }
                 }
-                if !prefill_variables().is_empty() {
+                if !prefill_variables.is_empty() {
                     div { class: "ui-stack",
                         HintText { text: "Variables de la plantilla:".to_owned() }
-                        for key in prefill_variables() {
+                        for key in prefill_variables {
                             p { "{forms::variable_label(&key)} — {key}" }
                         }
                     }
                 }
+            }
+            if let Some(error) = prefill_error {
+                ErrorText { text: error }
             }
             if !message().is_empty() {
                 ErrorText { text: message() }
             }
             ActionRow {
                 Button {
-                    disabled: saving(),
+                    disabled: saving() || prefill.read().is_err(),
                     loading: saving(),
                     onclick: move |_| {
                         if saving() {
@@ -6958,9 +6996,18 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                         }
                         let patient = selected_patient();
                         let template = selected_template();
-                        if patient.is_empty() || template.is_empty() {
+                        if !patients.read().iter().any(|found| found.id == patient)
+                            || !templates.read().iter().filter_map(eligible_prescription_version).any(|version| version.id == template)
+                        {
                             message.set("Selecciona paciente y plantilla.".to_string());
                             return;
+                        }
+                        match &*prefill.read() {
+                            Ok(Some(_)) => {}
+                            _ => {
+                                message.set("No se pudo cargar la plantilla. Selecciona otra plantilla.".to_owned());
+                                return;
+                            }
                         }
                         saving.set(true);
                         message.set(String::new());
@@ -6982,7 +7029,7 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                                 {
                                     saving.set(false);
                                     match desktop_local::open_local_db().and_then(|mut conn| {
-                                        desktop_local::create_local_prescription(
+                                        desktop_local::create_local_prescription_with_fields(
                                             &mut conn,
                                             &patient,
                                             &template,
@@ -6992,6 +7039,9 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                                             &validity,
                                             &instructions,
                                             &profile_clone.profile.id,
+                                            &recetario_type,
+                                            validity_days.parse::<i32>().ok(),
+                                            &warning_signs,
                                         )
                                     }) {
                                         Ok(created) => {

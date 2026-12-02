@@ -1,4 +1,4 @@
-# PersonaSanus — Database Design
+# intermed.ec — Database Design
 
 | Field | Value |
 |---|---|

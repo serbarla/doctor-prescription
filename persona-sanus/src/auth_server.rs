@@ -1386,7 +1386,7 @@ fn generate_secret() -> String {
 
 fn otpauth_uri(email: &str, secret: &str) -> String {
     format!(
-        "otpauth://totp/PersonaSanus%3A{email}?secret={secret}&issuer=PersonaSanus&algorithm=SHA256&digits=6&period=30"
+        "otpauth://totp/intermed.ec%3A{email}?secret={secret}&issuer=intermed.ec&algorithm=SHA256&digits=6&period=30"
     )
 }
 

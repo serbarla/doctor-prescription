@@ -1,4 +1,4 @@
-# PersonaSanus — Verify (`/verify/:code`)
+# intermed.ec — Verify (`/verify/:code`)
 
 | Field | Value |
 |---|---|
@@ -9,7 +9,7 @@
 | Locale | `es-EC` on every string. `receta`, `cédula` keep Ecuador Spanish spelling. Dates `DD-MM-AAAA`; times 24-hour. The date detail uses `format_date` |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1 ships `/verify/:code`; shipped: public shell without the navbar, four `es-EC` statuses with the three permitted professional facts, typed-code re-entry, per-IP rate limiting, and the footer disclosure band |
 ## 1. Purpose
-One public surface answers one question for the holder of a printed prescription: does the opaque code next to the QR correspond to a real, currently valid PersonaSanus record, and if not, what happened to it? Ordered jobs:
+One public surface answers one question for the holder of a printed prescription: does the opaque code next to the QR correspond to a real, currently valid intermed.ec record, and if not, what happened to it? Ordered jobs:
 
 1. Read the `code` path param on mount and fetch its public record through `api::fetch_verification`; never require an account or a session.
 2. While the fetch is in flight, show the loading label (§3.3) in the conditional region and keep the re-entry form usable.
@@ -36,7 +36,7 @@ One public column, centered, symmetric. The head, main, and footer are landmarks
 
 | Order | Region | id / class | Band tone | Contents |
 |---|---|---|---|---|
-| 1 | Public head | `.ui-public-head` (`header`) | Paper `#ffffff`, bottom hairline 1px `#e5e7eb` | `LogoLockup` (wordmark + cross glyph, links `/`) and `PillBadge` `Receta verificable` at opposite ends |
+| 1 | Public head | `.ui-public-head` (`header`) | Paper `#ffffff`, bottom hairline 1px `#e5e7eb` | `LogoLockup` (supplied color SVG wordmark, links `/`) and `PillBadge` `Receta verificable` at opposite ends |
 | 2 | Public main | `.ui-public-main` (`main`), inner `ui-stack` | Paper | Visually hidden page `h1`; then the conditional result region |
 | 3 | Conditional result region | `.ui-verify-inline`, inner `.ui-verify-card` | Paper | Exactly one of: `LoadingState`; `Notice` Error carrying the fetch message; `VerificationResultCard` |
 | 4 | Re-entry card | `SectionCard` `.ui-card`; form `.ui-code-form` | Paper, hairline | `h2`; `VerificationCodeForm` (Primary); `TrustSecurityRow`; optional field `ErrorText` |
@@ -69,7 +69,7 @@ All strings are `es-EC`; punctuation, ellipsis, and accents are part of the copy
 ### 3.1 Public head
 | Element | Copy | Target |
 |---|---|---|
-| Wordmark | `PersonaSanus` — `aria-label="PersonaSanus — inicio"` | `/` (`Route::Home {}`) |
+| Wordmark | Supplied `logo-intermed-transparent-color.svg` — `aria-label="intermed.ec — inicio"` | `/` (`Route::Home {}`) |
 | Pill badge | `Receta verificable` | none — static span |
 ### 3.2 Page heading
 | Element | Copy |
@@ -87,7 +87,7 @@ The page has no visible title or subtitle. This hidden `h1` is the only `h1`; th
 
 | Status | Title (`h2`) | Body |
 |---|---|---|
-| `valid` | `Receta auténtica` | `Esta receta fue emitida y firmada por un profesional autorizado en PersonaSanus.` |
+| `valid` | `Receta auténtica` | `Esta receta fue emitida y firmada por un profesional autorizado en intermed.ec.` |
 | `voided` | `Receta anulada` | `El médico emisor anuló esta receta. El documento ya no es válido.` |
 | `superseded` | `Receta reemplazada` | `Esta receta fue reemplazada por una corrección posterior. Consulta la versión vigente.` |
 | `not found` | `Receta no encontrada` | `El código no corresponde a una receta emitida. Revisa el código impreso junto al QR.` |
@@ -180,7 +180,7 @@ All values are `context/Design.md` tokens already defined in `persona-sanus/asse
 | Title, body, detail values | `#061d29` | `--color-ink` |
 | Eyebrow, supporting copy, detail labels, footer disclosure | `#425d6d` | `--color-mist` |
 | Card border, head rule, footer rule, not-found seal outline | `#e5e7eb` | `--color-hairline` |
-| Primary `Verificar`, wordmark, cross glyph, valid check | `#006e75` | `--color-deep-teal` |
+| Primary `Verificar`, valid check | `#006e75` | `--color-deep-teal` |
 | Primary hover, focus outline | `#0b978e` | `--color-bright-teal` |
 | Pill badge, valid seal surface | `#b9ffe8` | `--color-mint-glass` |
 | Voided seal surface | `#ffc3e6` | `--color-blossom` |
@@ -189,6 +189,7 @@ All values are `context/Design.md` tokens already defined in `persona-sanus/asse
 | Valid seal 80px ring | `conic-gradient(rgb(255, 176, 164) 0deg, rgb(255, 73, 44) 0deg, rgb(255, 73, 44) 360deg)` | `--gradient-ember-ring` |
 | Focus halo | `rgba(185, 255, 232, 0.55)` | `--color-mint-halo` |
 | Status seal tone | Mint / Blossom / Cream / Paper (neutral) | `--color-mint-glass` / `--color-blossom` / `--color-cream` / `--color-paper` |
+The product wordmark uses the supplied color SVG unchanged, cropped with an SVG view fragment when needed; contrasting surfaces use the supplied black/white variants per `Design.md`. It is not painted with UI color tokens.
 Never `#000000`. Cards and controls have a 1px hairline border, never a chromatic border; the only saturated rings are the valid seal's decorative conic ring and the focus outline. Measured AA contrast: Ink on Paper 17.28 · Ink on Mint 15.25 · Ink on Cream 16.89 · Mist on Paper 6.96 · Deep Teal on Mint 5.31 · Plum on Blossom 10.36 · Paper on Deep Teal 6.02.
 ### 5.2 Typography
 | Element | Family | Weight | Size / line-height |
@@ -217,7 +218,7 @@ The result card's visible hierarchy is 14 / 16 / 22. `--font-grenette` is not us
 - Footer band: full bleed, Paper, 1px top hairline, 24px block padding; disclosure line max 720px in its container. It is the page's last child inside `#verify-page`.
 - Elevation flat: no box-shadow on head, cards, seal, form, or footer; only the focus halo.
 ### 5.4 Iconography and imagery
-- Line icons 1.5px stroke, no fills except the wordmark cross. Seal glyphs are 24px: Check (Deep Teal on Mint), Close (Plum on Blossom), Arrow (Ink on Cream), Qr and Info (Mist on Paper). The logo cross is 14px in a 22px Mint circle.
+- Line icons use 1.5px stroke and no fills. Seal glyphs are 24px: Check (Deep Teal on Mint), Close (Plum on Blossom), Arrow (Ink on Cream), Qr and Info (Mist on Paper). `LogoLockup` uses the supplied SVG wordmark rather than a constructed circle/cross glyph.
 - `TrustSecurityRow` uses an 18px Deep Teal shield and 18px Mist platform glyphs; icon-only platforms keep the primitive's visually hidden platform label.
 - No photography, illustration, patient imagery, document mock, or scannable QR graphic. The Qr seal glyph is an icon; the only ring is the valid seal's decorative conic ring. The seal and all glyphs are `aria-hidden`.
 ## 6. Accessibility

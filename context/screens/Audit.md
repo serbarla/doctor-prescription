@@ -1,4 +1,4 @@
-# PersonaSanus — Audit (`/audit`)
+# intermed.ec — Audit (`/audit`)
 
 | Field | Value |
 |---|---|

@@ -1,9 +1,9 @@
-# PersonaSanus — Sitemap
+# intermed.ec — Sitemap
 
 | Field | Value |
 |---|---|
 | Source | `context/PRD.md` (Draft v0.8 — 2026-11-12) |
-| Product | PersonaSanus — prescription generator for doctors (Ecuador, `es-EC`) |
+| Product | intermed.ec — prescription generator for doctors (Ecuador, `es-EC`) |
 | Platforms | Desktop (macOS, Windows) offline-first + Web (Chromium) — same routes, same UX |
 | Router | Dioxus 0.7.1 `router` — single `Route` enum, `#[layout(Navbar)]` for authenticated shell |
 | Status key | ✅ Implemented · 🟡 Partial · ⬜ Planned (PRD target) |
@@ -108,7 +108,7 @@ All routes below sit under `#[layout(Navbar)]`: persistent nav (Dashboard, Patie
 | PDF download / print / share | Actions on `/prescriptions/:id/preview` and `/prescriptions` | FR-030/031 | ✅ **Not a page.** `GET /api/prescriptions/:id/pdf` streams the `printpdf` render as `application/pdf` with a sanitized `Content-Disposition` filename; *Print* opens it in the system viewer; Web Share on web. Desktop calls the same renderer in-process and writes the file locally (offline). No PDF is stored. |
 | Image upload / delete | Upload from `/settings/clinic` (Administrator) or `/templates/:id/edit` (Doctor, own); delete from the library | §5.8 FR-080–085 | **Not a route.** v1 quota: 1 image per clinic, 10 MB, JPEG/PNG only (WebP/SVG rejected), private MinIO bucket + 15-minute signed URLs. A second upload or oversized file is rejected; the logo does not count; deleting an image pinned to a published version or retained prescription is blocked. Uploads are online-only; cached images render offline. The 5/1/0 state tiers and placeholders are v1.1. |
 | Sync / outbox status | Navbar indicator + dashboard widget (desktop) | FR-040–043 | Not a page in v1; count of pending uploads links to filtered `/prescriptions?status=pending_sync`. Offline queue uses idempotent `client_id`; the device's remaining number block is shown. `sync_locked` is v1.1 behavior. |
-| PayPhone checkout (v1.1) | *Subscribe* / *Renew* on `/settings/billing` | §5.7 FR-063/071 | **Not a route, not in v1.** Server creates the transaction and redirects to the PayPhone payment button/box (Visa/Mastercard) with an HTTPS `responseUrl`; the response returns `ctoken` plus cardholder data, stored in `payment_methods` after consent. No card form in PersonaSanus. |
+| PayPhone checkout (v1.1) | *Subscribe* / *Renew* on `/settings/billing` | §5.7 FR-063/071 | **Not a route, not in v1.** Server creates the transaction and redirects to the PayPhone payment button/box (Visa/Mastercard) with an HTTPS `responseUrl`; the response returns `ctoken` plus cardholder data, stored in `payment_methods` after consent. No card form in intermed.ec. |
 | PayPhone confirmation (v1.1) | Provider → `responseUrl` (first charge) or `/api/transaction/web` response (renewal) | §5.7 FR-064, §9 | **Not a route, not in v1.** Treated as a hint; the server confirms the charge with PayPhone, records `payment_events`, and applies entitlement idempotently. |
 | Renewal / retention jobs | In-process scheduler (single node) | §5.7 FR-061/065/069/072, §7 Jobs | v1: retention trim after `data_grace_ends_at` (on in v1, D-12), session purge, orphan cleanup. v1.1: trial expiry, tokenized charges (`/api/transaction/web`) at `next_charge_at`, dunning retries. |
 | Auth API | `/api/auth/*` | README, §7 Backend | Auth module endpoints (`sign-up/email`, `sign-in/email`, `get-session`, `sign-out`) mounted same-origin; not Dioxus routes. |
@@ -184,6 +184,6 @@ Spec phases (`specs/01`–`14`) are the execution order and may deliver roadmap 
 - **No PHI in URLs:** only opaque ids and the verification `code` (FR-033, §9). Never names, cédulas, diagnoses, or medications in paths/query — the LLM link carries the medication name to the external site only on explicit click.
 - **Locale:** all labels/dates `es-EC`, `DD-MM-AAAA`, 24-hour time (§8). `receta` and `cédula` keep Ecuador Spanish spelling.
 - **Money (v1.1):** billing is USD, displayed `es-EC`; API amounts are integer cents (`$5 = 500`, `$50 = 5000`), tax-inclusive with the IVA split computed from `tax_rates` (15% seeded) and snapshotted per transaction. Never send cents as floats. No billing surface ships in v1.
-- **Billing access (v1.1):** only the Administrator can open `/settings/billing` or start checkout; other roles see status/`sync_locked` but cannot change the plan. No card data is ever stored by PersonaSanus — the card is entered on PayPhone's payment button, and only the `ctoken` plus cardholder data are stored after consent.
+- **Billing access (v1.1):** only the Administrator can open `/settings/billing` or start checkout; other roles see status/`sync_locked` but cannot change the plan. No card data is ever stored by intermed.ec — the card is entered on PayPhone's payment button, and only the `ctoken` plus cardholder data are stored after consent.
 - **Images:** v1 allows 1 library image per clinic (10 MB); v1.1 adds 5 for `active`/`past_due`, 1 for `trialing`/`locked`, 0 for `canceled`. JPEG/PNG only (WebP/SVG rejected); private MinIO bucket with 15-minute signed URLs; no PHI in object keys or URLs; the clinic logo does not consume the quota, and no signature/stamp images exist (PRD D-06). v1.1 `canceled` soft-deletes and renders placeholders.
 - **Deep links:** QR encodes the absolute `/verify/{code}` URL; the typed code uses the same `/verify/:code` path. There is no hash form.

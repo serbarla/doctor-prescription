@@ -1,4 +1,4 @@
-# PersonaSanus — Header (`Navbar`, app shell)
+# intermed.ec — Header (`Navbar`, app shell)
 
 | Field | Value |
 |---|---|
@@ -30,7 +30,7 @@ One band, three zones, symmetric posture (`Design.md` Layout: "logo + 5 menu ite
 | Order | Region | `id` / class | Band tone | Contents |
 |---|---|---|---|---|
 | — | Root | `<header id="navbar" class="ui-navbar">` | Paper `#ffffff`, bottom hairline 1px `#e5e7eb` | `div.ui-navbar-inner` wrapper, grid `1fr auto 1fr` |
-| 1 | Brand group | `.ui-navbar-brand` | Paper | `LogoLockup` (`PersonaSanus` → `/`, mint circle + cross glyph) + `PillBadge` `Receta verificable` |
+| 1 | Brand group | `.ui-navbar-brand` | Paper | `LogoLockup` (supplied `logo-intermed-transparent-color.svg` wordmark → `/`) + `PillBadge` `Receta verificable` |
 | 2 | Links | `nav.ui-navbar-links` | Paper | Zero to five `NavLink`s, session- and role-guarded (§2.1); the `nav` element itself renders only when a session exists, so zero links means no `nav` element and no empty band row |
 | 3 | Account group | `.ui-navbar-account` | Paper | Signed-in: `SyncStatusIndicator`, `{n} pendientes` link, `{n} con error` link, `.ui-navbar-user` email, `Cerrar sesión` (Ghost `Button`). Signed-out: `Iniciar sesión` (Ghost `ButtonLink`) |
 
@@ -68,7 +68,7 @@ All strings verbatim, `es-EC`. Punctuation is part of the copy.
 
 | Element | Copy | Target |
 |---|---|---|
-| Wordmark (`LogoLockup`) | `PersonaSanus` — `aria-label="PersonaSanus — inicio"` | `/` (`Route::Home {}`) |
+| Wordmark (`LogoLockup`) | Supplied `logo-intermed-transparent-color.svg` — `aria-label="intermed.ec — inicio"` | `/` (`Route::Home {}`) |
 | Pill badge (`PillBadge`) | `Receta verificable` | none — static span |
 
 ### 3.2 Links
@@ -121,7 +121,7 @@ The band adds no fetch beyond these contexts and the route effect it already own
 - No link to a route the sitemap does not list, and no link that strands a shipped page: the §2.1 removals land only with the Settings hub cards that replace them.
 - No billing, price, plan, trial, or `sync_locked` copy (D-04). `sync_locked` is v1.1; the indicator never renders it in v1.
 - No legal line: the LOPDP text belongs to the hero (`Home.md` §3.2) and the public `Footer` (`Footer.md` §2.1) — never a third instance in the band.
-- No signature or stamp imagery (D-06); the mint cross glyph and the pill are the band's only decoration.
+- No signature or stamp imagery (D-06); the supplied product wordmark and the pill are the band's only decoration. Clinic and doctor logos are not changed by product branding.
 - No language switcher: v1 is 100% `es-EC` (PRD §8).
 - Not sticky, not fixed: the band sits at the top of document flow; `#navbar` carries no positioning rule and none is added (`Design.md` Layout: "no sticky header beyond the nav").
 - Never hide sync loss (FR-043): whenever `pending > 0` the pending link renders, and whenever `failed > 0` the failed link renders — both counts always reachable, never colour-only.
@@ -148,8 +148,7 @@ Every value is a `Design.md` token already declared in `persona-sanus/assets/mai
 |---|---|---|
 | Band background | `#ffffff` | `--color-paper` |
 | Bottom rule | `#e5e7eb` | `--color-hairline` |
-| Wordmark | `#006e75`, hover `#0b978e` | `--color-deep-teal`, `--color-bright-teal` |
-| Logo mark | `#b9ffe8` circle, `#006e75` cross glyph | `--color-mint-glass`, `--color-deep-teal` |
+| Product wordmark | Supplied color SVG, unchanged on hover; black/white variants only for appropriate contrasting surfaces | Artwork colors, not UI token overrides |
 | Pill badge | background `#b9ffe8`, text `#061d29` | `--color-mint-glass`, `--color-ink` |
 | Nav link default | `#061d29` | `--color-ink` |
 | Nav link hover | text `#006e75`, background `#fffded` | `--color-deep-teal`, `--color-cream` |
@@ -160,7 +159,7 @@ Every value is a `Design.md` token already declared in `persona-sanus/assets/mai
 | Failed link | `#4d0037` | `--color-plum` |
 | Focus ring | `#0b978e` 2px outline, `outline-offset: 2px` (`assets/main.css:149-154`) | `--color-bright-teal` |
 
-Never `#000000`. Never a chromatic border — the band's only border is the `#e5e7eb` hairline. Bright Teal is a fill/stroke only (3.60 on white, under the 4.5 body threshold): it never carries band text. The sync dot colour never encodes state alone; the text label always sits beside it (§6).
+Never introduce `#000000` into UI tokens; supplied black logo artwork remains unchanged when used on a suitable contrasting surface. Never a chromatic border — the band's only border is the `#e5e7eb` hairline. Bright Teal is a fill/stroke only (3.60 on white, under the 4.5 body threshold): it never carries band text. The sync dot colour never encodes state alone; the text label always sits beside it (§6).
 
 Measured contrast (WCAG AA needs ≥ 4.5 for body, same method as `Home.md` §5.1): Ink on white 17.28 · Ink on mint 15.25 · Ink on cream 16.89 · Mist on white 6.96 · Mist on cream 6.80 · Deep Teal on white 6.02 · Deep Teal on cream 5.89 · Plum on white 15.32. Focus ring Deep Teal/Bright Teal against Paper ≥ 3:1 as a non-text indicator.
 
@@ -168,7 +167,7 @@ Measured contrast (WCAG AA needs ≥ 4.5 for body, same method as `Home.md` §5.
 
 | Element | Family | Weight | Size / line-height |
 |---|---|---|---|
-| Wordmark | `--font-mint` | 500 | 22px / 1.22, letter-spacing −0.01em (Logo Lockup) |
+| Wordmark | Supplied SVG artwork | — | Native proportions; no font substitution or typed reconstruction |
 | Pill badge | `--font-mint` | 500 | 13px / 1.22 |
 | Nav links | `--font-mint` | 400; active 500 | 16px / 1.22, Ink |
 | Ghost action text | `--font-mint` | 400 | 16px (Ghost Nav Button) |
@@ -180,7 +179,7 @@ Measured contrast (WCAG AA needs ≥ 4.5 for body, same method as `Home.md` §5.
 ### 5.3 Geometry
 
 - Base unit 4px. Band full-bleed, `min-height: 64px`; `.ui-navbar-inner` max-width 1200px, margin auto, padding `8px var(--spacing-24)`, grid `1fr auto 1fr`, gap `--spacing-16`, `align-items: center`, account group `justify-self: end`.
-- Brand group: flex, centered, gap `--spacing-12`, `min-width: 0`; `.ui-logo` gap `--spacing-8`; mark a 22px circle holding a 14px cross glyph.
+- Brand group: flex, centered, gap `--spacing-12`, `min-width: 0`; display the supplied SVG wordmark at native proportions with a responsive width. Crop only canvas whitespace using an SVG view fragment (`#svgView(viewBox(...))`, or `#wordmark` when defined), never by editing the original. No circle or cross is constructed beside it.
 - Links: `nav.ui-navbar-links` flex, centered, wrap, gap `--spacing-4`; each link padding `8px 12px`, radius 8px, no underline.
 - Account group: flex, centered, `justify-content: flex-end`, gap `--spacing-12`, `min-width: 0`; `.ui-sync` gap 6px; email `.ui-navbar-user` max-width 180px, nowrap, ellipsis.
 - Pill: padding `4px 12px`, radius 9999px, nowrap.
@@ -189,7 +188,7 @@ Measured contrast (WCAG AA needs ≥ 4.5 for body, same method as `Home.md` §5.
 
 ### 5.4 Iconography and imagery
 
-The filled `Cross` glyph inside the logo mark (`Icon` `Cross`, `fill="currentColor"`, `aria-hidden`) is the band's only icon. The sync dot is an 8px CSS circle, not an icon. No avatar, no chevron, no hamburger, no bell, no platform glyphs (those ride the hero trust row, `Home.md` §3.2), no photography. Any future icon follows the house rule: line-based, 1.5px stroke, monochrome Ink or Deep Teal.
+The brand mark is the supplied `logo-intermed-transparent-color.svg`, not an `Icon` `Cross`. Use the supplied black/white variants for appropriate contrasting surfaces without recoloring or color-changing hover effects (`Design.md` Logo Lockup). The sync dot is an 8px CSS circle, not an icon. No avatar, no chevron, no hamburger, no bell, no platform glyphs (those ride the hero trust row, `Home.md` §3.2), no photography. Any future icon follows the house rule: line-based, 1.5px stroke, monochrome Ink or Deep Teal.
 
 ## 6. Accessibility
 
@@ -197,7 +196,7 @@ The filled `Cross` glyph inside the logo mark (`Icon` `Cross`, `fill="currentCol
 - Tab order: wordmark → each visible nav link → pending link (when present) → failed link (when present) → `Cerrar sesión` or `Iniciar sesión`. The pill, email, and sync dot are non-focusable. Every link and button shows the `:focus-visible` outline at `assets/main.css:149-154`.
 - The active page is marked by Deep Teal colour **and** weight 500 — never colour alone. Both count links state their count in text; the failed link is additionally underlined, so `#4d0037` is never the only signal.
 - `SyncStatusIndicator` carries `role="status"` and `aria-live="polite"` (plan contract); the dot is `aria-hidden` because the label text always names the state.
-- The wordmark's `aria-label="PersonaSanus — inicio"` names its destination; the email is real selectable text; hiding it below 760px removes no operable affordance.
+- The wordmark link's `aria-label="intermed.ec — inicio"` names its destination; the image is decorative within that named link. The email is real selectable text; hiding it below 760px removes no operable affordance.
 - §5.1 contrast meets AA for 13px–22px text. Ghost actions are identified by label, not colour.
 
 ## 7. Implementation notes
@@ -207,7 +206,7 @@ The filled `Cross` glyph inside the logo mark (`Icon` `Cross`, `fill="currentCol
 - `/verify/:code` is declared before `#[layout(Navbar)]` (`main.rs:59-60`), so it renders no band; `/` and `/login` are wrapped by it. No layout-graph change is part of this spec. The `Mi perfil` / `Usuarios` / `Auditoría` removals already landed with the five-link set above — no band entry targets `/settings/profile`, `/settings/users`, or `/audit` from the navbar.
 - `context/screens/done/Home.md` keeps its §2 navbar row, points at this file for §3.1 copy, and defers the sync row to §4 here; no Home band, CTA, or hero copy changes.
 - Verify, in order: `cd persona-sanus && cargo check`; `dx build --release --fullstack`; then
-  - `curl -s http://127.0.0.1:8080/` contains `class="ui-navbar"`, `PersonaSanus`, `Receta verificable`, and `Iniciar sesión`; contains no `Sign in`, no `Mi perfil`, and no `ui-button--primary` inside the band (the hero keeps exactly one);
+  - `curl -s http://127.0.0.1:8080/` contains `class="ui-navbar"`, `intermed.ec`, `Receta verificable`, and `Iniciar sesión`; contains no `Sign in`, no `Mi perfil`, and no `ui-button--primary` inside the band (the hero keeps exactly one);
   - `curl -s http://127.0.0.1:8080/verify/PS-TEST` contains no `ui-navbar` — the layout claim of §2.2, held by the route declaration order;
   - a signed-in browser pass on `/dashboard` shows exactly five links with `Panel` active, the email, and `Cerrar sesión`, and no `Home`, `Usuarios`, or `Auditoría` entries;
   - desktop with a queued prescription: the band shows `Sincronizando` and `· {n} pendientes`, and that link lands on `/prescriptions?status=pending_sync` with the select preset to `Pendientes de sincronización`;

@@ -1,4 +1,4 @@
-# PersonaSanus — Dashboard (`/dashboard`)
+# intermed.ec — Dashboard (`/dashboard`)
 
 | Field | Value |
 |---|---|

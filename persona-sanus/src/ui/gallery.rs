@@ -20,7 +20,7 @@ fn type_sample(label: &str, token: &str) -> Element {
     rsx! {
         div { class: "ui-gallery-frame",
             p { class: "ui-gallery-label", "{label}" }
-            p { style: "font-size: var({token}); line-height: 1.2; margin: 0;", "PersonaSanus" }
+            p { style: "font-size: var({token}); line-height: 1.2; margin: 0;", "intermed.ec" }
             code { class: "ui-mono", "{token}" }
         }
     }
@@ -102,7 +102,7 @@ pub fn DevUiGallery() -> Element {
                 header { class: "ui-gallery-head",
                     LogoLockup {}
                     h1 { "Sistema de diseño" }
-                    p { "Componentes reutilizables de PersonaSanus. Solo desarrollo." }
+                    p { "Componentes reutilizables de intermed.ec. Solo desarrollo." }
                     ButtonLink {
                         to: Route::Home {},
                         variant: ButtonVariant::Secondary,
@@ -380,6 +380,26 @@ pub fn DevUiGallery() -> Element {
                     div { class: "ui-gallery-grid",
                         {frame("LogoLockup", rsx! { LogoLockup {} })}
                         {frame("TrustSecurityRow", rsx! { TrustSecurityRow {} })}
+                    }
+                    div { class: "ui-gallery-grid",
+                        {frame("intermed.ec · color", rsx! {
+                            div { class: "ui-brand-surface ui-brand-surface--cream",
+                                img { class: "ui-brand-artwork", src: asset!("/assets/logo-intermed-transparent-color.svg"), alt: "intermed.ec · versión a color" }
+                            }
+                        })}
+                        {frame("intermed.ec · negro", rsx! {
+                            div { class: "ui-brand-surface",
+                                img { class: "ui-brand-artwork", src: asset!("/assets/logo-intermed-transparent-black.svg"), alt: "intermed.ec · versión negra" }
+                            }
+                        })}
+                        {frame("intermed.ec · blanco", rsx! {
+                            div { class: "ui-brand-surface ui-brand-surface--dark",
+                                img { class: "ui-brand-artwork", src: asset!("/assets/logo-intermed-transparent-white.svg"), alt: "intermed.ec · versión blanca" }
+                            }
+                        })}
+                        {frame("intermed.ec · splash", rsx! {
+                            img { class: "ui-brand-splash", src: asset!("/assets/intermed-cream-splash-colored.svg"), alt: "intermed.ec · ilustración de bienvenida" }
+                        })}
                     }
                     {frame("TrustLogoStrip", rsx! {
                         div {

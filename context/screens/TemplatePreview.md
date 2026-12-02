@@ -1,4 +1,4 @@
-# PersonaSanus — TemplatePreview (`/templates/:id/preview`)
+# intermed.ec — TemplatePreview (`/templates/:id/preview`)
 
 | Field | Value |
 |---|---|

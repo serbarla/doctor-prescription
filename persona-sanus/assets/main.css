@@ -1190,37 +1190,52 @@ input[type="file"]:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: var(--spacing-8);
-  color: var(--color-deep-teal);
+  flex-shrink: 0;
+  max-width: 100%;
   text-decoration: none;
 }
 
-.ui-logo:hover {
-  color: var(--color-bright-teal);
+.ui-logo-image {
+  display: block;
+  width: 220px;
+  height: 36px;
+  max-width: 100%;
 }
 
-.ui-logo-word {
-  font-family: var(--font-mint);
-  font-weight: var(--font-weight-medium);
-  font-size: var(--text-heading-sm);
-  line-height: 1.2;
-  letter-spacing: -0.01em;
+.ui-brand-splash {
+  display: block;
+  width: min(100%, 480px);
+  height: auto;
+  margin-inline: auto;
 }
 
-.ui-logo-mark {
-  width: 22px;
-  height: 22px;
-  border-radius: var(--radius-pill);
-  background-color: var(--color-mint-glass);
-  color: var(--color-deep-teal);
+.ui-hero .ui-brand-splash {
+  margin-top: var(--spacing-32);
+}
+
+.ui-brand-surface {
   display: grid;
   place-items: center;
+  background-color: var(--color-paper);
+  border-radius: var(--radius-cards);
 }
 
-.ui-logo-glyph {
-  width: 14px;
-  height: 14px;
+.ui-brand-surface--cream {
+  background-color: var(--color-cream);
+}
+
+.ui-brand-surface--dark {
+  background-color: var(--color-ink);
+}
+
+.ui-brand-artwork {
   display: block;
+  width: min(100%, 420px);
+  height: auto;
+}
+
+#gallery-brand .ui-gallery-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
 }
 
 .ui-trust {
@@ -2277,6 +2292,7 @@ input[type="file"]:focus-visible {
 
 .ui-navbar-brand {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--spacing-12);
   min-width: 0;
@@ -2341,19 +2357,6 @@ input[type="file"]:focus-visible {
   flex-wrap: wrap;
 }
 
-.ui-footer-brand .ui-logo-word {
-  font-size: var(--text-heading);
-}
-
-.ui-footer-brand .ui-logo-mark {
-  width: 26px;
-  height: 26px;
-}
-
-.ui-footer-brand .ui-logo-glyph {
-  width: 16px;
-  height: 16px;
-}
 
 .ui-footer-rule {
   width: 100%;
@@ -2420,6 +2423,7 @@ input[type="file"]:focus-visible {
   margin-inline: auto;
   padding: var(--spacing-24);
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: var(--spacing-16);

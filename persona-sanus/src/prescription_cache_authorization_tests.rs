@@ -31,6 +31,23 @@ fn cache(conn: &mut SqliteConnection, id: &str, doctor: Option<&str>, status: &s
     local::cache_prescription(conn, &prescription(id, "clinic", doctor, status)).unwrap();
 }
 
+fn creation_inputs(conn: &mut SqliteConnection) {
+    local::cache_patient(conn, &json!({
+        "id": "patient", "clinic_id": "clinic", "full_name": "Synthetic patient",
+        "client_id": "patient", "created_at": "2026", "updated_at": "2026"
+    })).unwrap();
+    local::cache_template(conn, &json!({
+        "id": "template-head", "owner_type": "clinic", "owner_id": "clinic",
+        "name": "Synthetic template", "status": "published", "current_version_id": "template",
+        "client_id": "template-head", "created_at": "2026", "updated_at": "2026"
+    })).unwrap();
+    local::cache_template_version(conn, &json!({
+        "id": "template", "template_id": "template-head", "version_no": 1,
+        "doc_json": crate::forms::default_document_json(), "variables_spec": "[]",
+        "status": "published", "created_at": "2026", "updated_at": "2026"
+    })).unwrap();
+}
+
 #[test]
 fn roles_identity_and_items_fail_closed() {
     let mut conn = database();
@@ -64,6 +81,7 @@ fn roles_identity_and_items_fail_closed() {
 fn unsynced_work_and_outbox_survive_identity_changes() {
     let mut conn = database();
     identity(&mut conn, "a", "doctor", Some("doctor-a"), "clinic");
+    creation_inputs(&mut conn);
     let created = local::create_local_prescription(&mut conn, "patient", "template", "clinic", Some("doctor-a"), "private", "", "", "a").unwrap();
     assert!(local::get_prescription(&mut conn, &created.id).unwrap().is_some());
     assert!(local::upsert_local_prescription_item(&mut conn, &created.id, None, "medicine", "", "", "", "", "", None, "", "a").is_ok());
@@ -218,6 +236,7 @@ fn refresh_never_overwrites_pending_or_failed_local_changes() {
 fn create_replay_cannot_reassign_local_work_after_identity_or_role_change() {
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
+    creation_inputs(&mut conn);
     let created = local::create_local_prescription(&mut conn, "patient", "template", "clinic", Some("a"), "private", "", "", "doctor-a").unwrap();
     let row = local::outbox_rows(&mut conn).unwrap().into_iter().find(|row| row["id"] == created.outbox_id).unwrap();
     let payload: Value = serde_json::from_str(row["payloadJson"].as_str().unwrap()).unwrap();
@@ -255,6 +274,7 @@ async fn server_refusal_cannot_be_mistaken_for_network_failure() {
     assert!(matches!(error, crate::http::RequestError::Response(_)));
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
+    creation_inputs(&mut conn);
     let created = local::create_local_prescription(&mut conn, "patient", "template", "clinic", Some("a"), "private", "", "", "doctor-a").unwrap();
     assert!(!crate::finish_prescription_replay(&mut conn, &created.outbox_id, 0, Err(error.clone())));
     let row = local::outbox_rows(&mut conn).unwrap().into_iter().find(|row| row["id"] == created.outbox_id).unwrap();

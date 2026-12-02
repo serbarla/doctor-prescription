@@ -2967,7 +2967,9 @@ pub async fn create_prescription(
             .map(|id| id.to_string())
             .ok_or_else(|| AuthError::BadRequest("La identidad de la receta debe ser UUID v7.".to_owned()))
     }).transpose()?;
-    let diagnosis = clean_rx_text(input.diagnosis, 2000);
+    let diagnosis = input
+        .diagnosis
+        .map(|value| value.trim().chars().take(2000).collect::<String>());
     let validity = clean_rx_text(input.validity, 200);
     let recetario_type = validate_recetario_type(input.recetario_type)?;
     let validity_days = validate_validity_days(input.validity_days)?;
@@ -2998,10 +3000,30 @@ pub async fn create_prescription(
             }
             let patient = db::find_patient_by_id(connection, &clinic_id, &patient_id)?
                 .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
-            let version =
-                template_version_for_prescription(connection, &clinic_id, &template_version_id)?;
-            let document =
-                crate::forms::parse_document(&version.doc_json).map_err(AuthError::BadRequest)?;
+            let version = db::find_template_version_by_id(connection, &template_version_id)?
+                .ok_or_else(|| AuthError::NotFound("Versión de plantilla no encontrada.".to_owned()))?;
+            let template = db::find_template_by_id(connection, &version.template_id)?
+                .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
+            template_access(
+                false,
+                role == Role::Nursing,
+                doctor_id.as_deref(),
+                Some(&clinic_id),
+                &template,
+                false,
+            )?;
+            if template.status == "archived"
+                || version.status != "published"
+                || template.current_version_id.as_deref() != Some(version.id.as_str())
+            {
+                return Err(AuthError::BadRequest(
+                    "Selecciona la versión publicada vigente de una plantilla no archivada.".to_owned(),
+                ));
+            }
+            let variables_spec = serde_json::from_str::<Value>(&version.variables_spec)
+                .map_err(|_| AuthError::BadRequest("Las variables de la plantilla no son válidas.".to_owned()))?;
+            let document = crate::forms::prescription_prefill(&version.doc_json, &variables_spec)
+                .map_err(AuthError::BadRequest)?;
             let diagnosis = match diagnosis.clone() {
                 Some(diagnosis) => Some(diagnosis),
                 None => clean_rx_text(Some(document.diagnosis.clone()), 2000),
@@ -3047,7 +3069,7 @@ pub async fn create_prescription(
                 let frequency = clean_rx_text(Some(medication.frequency.clone()), 500);
                 let duration = clean_rx_text(Some(medication.duration.clone()), 500);
                 let quantity = clean_rx_text(Some(medication.quantity.clone()), 500);
-                let quantity_number = None;
+                let quantity_number = validate_quantity_number(medication.quantity_number)?;
                 let notes = clean_rx_text(Some(medication.notes.clone()), 1000);
                 let item_id = Uuid::now_v7().to_string();
                 db::insert_prescription_item(

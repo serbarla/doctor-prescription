@@ -1,4 +1,4 @@
-# PersonaSanus — Architecture
+# intermed.ec — Architecture
 
 | Field | Value |
 |---|---|
@@ -229,6 +229,8 @@ Security findings in the current implementation:
 | Account enumeration | sign-up returns `409`; sign-in skipped Argon2 for unknown emails | email discovery and timing signal | closed: sign-in burns a dummy Argon2 hash for unknown emails with a uniform `401`, and `AUTH_RATE_LIMIT_PER_MINUTE` limits the endpoints (spec 12-L); sign-up keeps `409` — enumeration is inherent to account creation (accepted residual) |
 | No CSRF token or `Origin` check | cookie auth with JSON `POST` | `SameSite=Lax` mitigates, but lacks defense in depth | closed: `server::origin_guard` rejects state-changing `Origin` headers outside `PERSONA_WEB_ORIGINS`, `x-forwarded-host`/`Host`, or the `dx serve` proxy's loopback devserver origin (spec 12-L) |
 | No security headers or CORS layer | router composition | no CSP/HSTS surface; a browser-served second origin would fail without CORS | closed: CSP, `nosniff`, `Referrer-Policy`, `X-Frame-Options`, optional HSTS, and credentialed CORS (spec 12-L) |
+
+Debug builds permit JavaScript `unsafe-eval` in CSP because the Dioxus development bundle requires dynamic function construction for hydration. Release builds retain `wasm-unsafe-eval` without JavaScript `unsafe-eval`. This distinction is compile-time, not controlled by deployment environment variables; deployed production artifacts must use release builds.
 
 ## 6. Data access contract
 

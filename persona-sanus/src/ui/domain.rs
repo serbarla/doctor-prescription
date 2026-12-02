@@ -198,7 +198,7 @@ pub fn VerificationResultCard(verification: api::VerificationResult) -> Element 
     let (title, copy) = match slug {
         "valid" => (
             "Receta auténtica",
-            "Esta receta fue emitida y firmada por un profesional autorizado en PersonaSanus.",
+            "Esta receta fue emitida y firmada por un profesional autorizado en intermed.ec.",
         ),
         "voided" => (
             "Receta anulada",

@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" role="img" aria-label="intermed.ec">
+  <title>intermed.ec</title>
+  <rect width="64" height="64" rx="12" fill="#fffded"/>
+  <g transform="translate(32 32) scale(0.078) translate(-768 -382)">
+<g id="monogram">
+  <circle id="i-dot" cx="539" cy="191" r="55" fill="#b9ffe8" stroke="#0b978e" stroke-width="16" stroke-linejoin="round"/>
+  <rect id="i-stem" x="489" y="259" width="94" height="307" rx="43" fill="#006e75"/>
+  <path id="m" fill="#006e75" d="M593 360 C593 297 644 252 710 252 C749 252 783 265 806 290 C831 265 864 252 900 252 C967 252 1020 295 1020 360 L1020 478 Q1020 491 1008 498 L950 533 Q934 543 934 526 L934 387 C934 356 915 338 884 338 C849 338 824 365 800 403 C776 365 750 338 716 338 C692 338 679 358 679 387 L679 523 C679 549 661 566 636 566 C611 566 593 549 593 523 Z"/>
+  <path id="medical-cross" fill="#b9ffe8" stroke="#0b978e" stroke-width="16" stroke-linejoin="round" d="M781 420 H800 Q818 420 818 438 V465 H845 Q863 465 863 483 V498 Q863 516 845 516 H818 V544 Q818 562 800 562 H781 Q763 562 763 544 V516 H736 Q718 516 718 498 V483 Q718 465 736 465 H763 V438 Q763 420 781 420 Z"/>
+  <path id="orbit" fill="#0b978e" d="M473 434 C430 475 423 509 461 542 C527 599 671 616 824 590 C961 567 1071 490 1093 420 C1109 375 1083 340 1030 315 Q1026 312 1031 312 C1100 329 1138 365 1124 422 C1108 496 1005 574 836 612 C663 650 501 625 436 572 C386 531 406 482 469 435 Q476 430 473 434 Z"/>
+</g>
+  </g>
+</svg>

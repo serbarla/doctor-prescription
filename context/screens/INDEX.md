@@ -1,4 +1,4 @@
-# PersonaSanus — Screen specs index
+# intermed.ec — Screen specs index
 
 | Field | Value |
 |---|---|
@@ -21,7 +21,7 @@
 
 ### 1.2 Shape (identical for every file)
 
-1. H1 `PersonaSanus — <Name> (<route or surface>)`, then the header field table. Rows: `Source`, `Component`, `Route` (chrome files use `Rendered on` / `Not rendered on` instead), `Layout`, `Locale`, `Status`. `Source` names the sitemap sections, the PRD sections/FRs, and the `Design.md` blocks the file draws on.
+1. H1 `intermed.ec — <Name> (<route or surface>)`, then the header field table. Rows: `Source`, `Component`, `Route` (chrome files use `Rendered on` / `Not rendered on` instead), `Layout`, `Locale`, `Status`. `Source` names the sitemap sections, the PRD sections/FRs, and the `Design.md` blocks the file draws on.
 2. `## 1. Purpose` — what the screen is for, in ordered jobs, plus what it must never render (PHI rules, billing copy per D-04, signature/stamp images per D-06, rich text per D-21).
 3. `## 2. Structure` — ordered region table: order, region, `id` / class, band tone, contents. Subsection per state group (per role, per status, per surface).
 4. `## 3. Copy text` — every user-facing string verbatim in `es-EC`, punctuation included, in tables keyed by region.
@@ -141,7 +141,7 @@ Sitemap §1.3 non-routes fold into the screen that hosts them; no separate file,
 | Download PDF · Print · Share | `done/PrescriptionPreview.md` (+ the row actions in `done/Prescriptions.md`) | `GET /api/prescriptions/:id/pdf` streams the `printpdf` render; the desktop writes it in-process. No PDF is stored |
 | Image upload / delete | `done/SettingsClinic.md` and `done/TemplateEdit.md` | Quota, format, and MinIO rules are one set; both hosts restate nothing |
 | Sync / outbox indicator | `done/Header.md` (+ the dashboard widget in `done/Dashboard.md`) | FR-043 lives in the shell; the pending count links to `/prescriptions?status=pending_sync` |
-| PayPhone checkout + confirmation | `SettingsBilling.md` (v1.1) | External payment button; no card form in PersonaSanus |
+| PayPhone checkout + confirmation | `SettingsBilling.md` (v1.1) | External payment button; no card form in intermed.ec |
 | Renewal / retention / purge jobs | `context/runbook.md`, `context/architecture.md` | In-process scheduler, no surface |
 | Auth API (`/api/auth/*`) | `context/architecture.md` | Endpoints, not Dioxus routes |
 | `/dev/ui` design-system gallery | `context/done-plans/UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` step 9/18 | Debug-only, no role, not a product route; sitemap §1.3 gets the row, not a screen file |

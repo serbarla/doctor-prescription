@@ -1,4 +1,4 @@
-# PersonaSanus — TemplateEdit (`/templates/:id/edit`)
+# intermed.ec — TemplateEdit (`/templates/:id/edit`)
 
 | Field | Value |
 |---|---|

@@ -200,7 +200,7 @@ pub struct PrescriptionCreateRequest {
     warning_signs: Option<String>,
     #[serde(default)]
     instructions: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "seed_template_medications")]
     seed_template_medications: Option<bool>,
 }
 
@@ -500,7 +500,7 @@ fn template_version_json(version: &db::TemplateVersion) -> Value {
         "versionNo": version.version_no,
         "docJson": version.doc_json,
         "variablesSpec": serde_json::from_str::<Value>(&version.variables_spec)
-            .unwrap_or_else(|_| json!([])),
+            .unwrap_or(Value::Null),
         "theme": version.theme,
         "status": version.status,
         "createdAt": version.created_at,

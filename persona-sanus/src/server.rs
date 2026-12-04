@@ -156,19 +156,26 @@ async fn origin_guard(request: Request<Body>, next: Next) -> Response {
     next.run(request).await
 }
 
-fn content_security_policy(development: bool) -> &'static str {
-    if development {
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
+fn content_security_policy(development: bool, asset_endpoint: Option<&str>) -> String {
+    let script = if development {
+        "'self' 'wasm-unsafe-eval' 'unsafe-inline' 'unsafe-eval'"
     } else {
-        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'"
-    }
+        "'self' 'wasm-unsafe-eval' 'unsafe-inline'"
+    };
+    let asset_origin = asset_endpoint
+        .and_then(|endpoint| reqwest::Url::parse(endpoint).ok())
+        .filter(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+        .map(|url| format!(" {}", url.origin().ascii_serialization()))
+        .unwrap_or_default();
+    format!("default-src 'self'; script-src {script}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:{asset_origin}; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'self'")
 }
 
 fn security_headers(router: Router, cookie_secure: bool) -> Router {
-    let csp = content_security_policy(cfg!(debug_assertions));
+    let endpoint = env_non_empty("ASSETS_PUBLIC_ENDPOINT").or_else(|| env_non_empty("ASSETS_ENDPOINT"));
+    let csp = content_security_policy(cfg!(debug_assertions), endpoint.as_deref());
     let router = router.layer(SetResponseHeaderLayer::overriding(
         header::HeaderName::from_static("content-security-policy"),
-        HeaderValue::from_static(csp),
+        HeaderValue::from_str(&csp).expect("valid content security policy"),
     ));
     let router = router.layer(SetResponseHeaderLayer::overriding(
         header::HeaderName::from_static("x-content-type-options"),
@@ -307,7 +314,7 @@ pub async fn router() -> Result<Router> {
         .map_err(|error| anyhow::anyhow!("{error:?}"))?;
     if auth_server::staging_admin_enabled() {
         eprintln!(
-            "WARNING: Shared staging test administrator enabled; staging must contain synthetic data only."
+            "WARNING: Shared test administrator enabled; use only isolated environments with synthetic data."
         );
     }
     jobs::spawn(state.clone());
@@ -377,12 +384,20 @@ mod security_header_tests {
 
     #[test]
     fn javascript_evaluation_is_development_only() {
-        let release = content_security_policy(false);
-        let development = content_security_policy(true);
+        let release = content_security_policy(false, None);
+        let development = content_security_policy(true, None);
         assert!(!release.contains("'unsafe-eval'"));
         assert!(release.contains("'wasm-unsafe-eval'"));
         assert!(development.contains("'unsafe-eval'"));
         assert_eq!(development.replace(" 'unsafe-eval'", ""), release);
+    }
+
+    #[test]
+    fn image_policy_allows_only_configured_http_origin() {
+        let policy = content_security_policy(false, Some("https://storage.example:9443/path"));
+        assert!(policy.contains("img-src 'self' data: blob: https://storage.example:9443;"));
+        assert_eq!(content_security_policy(false, Some("javascript:alert(1)")), content_security_policy(false, None));
+        assert_eq!(content_security_policy(false, Some("https://bad.example; script-src *")), content_security_policy(false, None));
     }
 
     #[tokio::test]
@@ -399,7 +414,7 @@ mod security_header_tests {
             let headers = response.headers();
             assert_eq!(
                 headers[header::CONTENT_SECURITY_POLICY],
-                content_security_policy(cfg!(debug_assertions))
+                content_security_policy(cfg!(debug_assertions), env_non_empty("ASSETS_PUBLIC_ENDPOINT").or_else(|| env_non_empty("ASSETS_ENDPOINT")).as_deref())
             );
             assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(headers[header::REFERRER_POLICY], "same-origin");

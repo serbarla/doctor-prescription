@@ -1,5 +1,7 @@
 # Spec 01 — Phase A: App schema and DB runtime
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes the prescription-number block schema requirements below.
+
 - Source: `context/database-design.md` §5 (SQLite DDL), §6, §8 (migrations); `context/architecture.md` §2, §6, §16, §18.
 - Depends on: nothing.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

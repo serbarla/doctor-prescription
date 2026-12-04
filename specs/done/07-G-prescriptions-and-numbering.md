@@ -1,5 +1,7 @@
 # Spec 07 — Phase G: Prescriptions and numbering
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes block-based issuance with automatic server-side clinic numbering.
+
 - Source: `context/PRD.md` §5.2 (FR-010–014), D-02, D-20; `context/sitemap.md` §1.2 (`/prescriptions*`), §1.3 (LLM link); `context/database-design.md` §5, §6 (block-allocated numbers, state machine, immutability).
 - Depends on: 02-B, 03-C, 04-D, 05-E.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

@@ -1,5 +1,7 @@
 # Spec 18 — Phase R: UI domain status and billing
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes the prescription-number block controls and provisional issuance status below.
+
 - Source: `UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` steps 7–8; `context/Design.md` §§Components, Tokens, Surfaces, Elevation, Layout; `context/database-design.md` §4; `context/PRD.md` FR-043, FR-050, FR-080–085, D-06, D-21; `context/architecture.md` §3.
 - Depends on: 15-O, 16-P.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

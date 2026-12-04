@@ -1,5 +1,7 @@
 # Spec 29 — Phase AC: Prescriptions screens close
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes prescription number reservation and the offline provisional issuance path below.
+
 - Source: `context/screens/done/Prescriptions.md`, `PrescriptionNew.md`, `PrescriptionDetail.md`, `PrescriptionPreview.md` (Status rows); `context/sitemap.md` §1.2 (`/prescriptions*`), §3 flows 1, 2, 5, 6; `context/PRD.md` FR-010–FR-014, FR-022, FR-030–FR-034, FR-040–FR-043; `context/Design.md` §§Components (Primary Action Button, A4 Preview Card), Layout, Do/Don't.
 - Depends on: 28-AB.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

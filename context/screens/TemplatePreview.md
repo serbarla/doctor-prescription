@@ -125,12 +125,14 @@ Status labels in the version options are `Borrador`, `Publicada`, `Archivada`, `
 | Element | Copy |
 |---|---|
 | Missing image fallback | `Imagen: {caption}` |
-| Provisional QR label | `QR provisional` |
+| Template sample QR placeholder | `QR provisional` |
 | Verification QR label | `QR de verificación` |
 | Page number | `Página {page} de {total}` |
 | Printed signature rule | `Firma: ______________________________` |
 
 The document body, letterhead, footer, variables, and medication lines are stored template content plus `forms::sample_values`; they are not page-owned copy; never a real patient value. The page adds no caption, watermark, or “example” badge over the sheet.
+
+This placeholder is for a template sample, not a prescription or an offline issuance state. Template sample values and asset behavior are unchanged.
 
 ## 4. Displayed information
 

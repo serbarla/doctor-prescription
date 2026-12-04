@@ -117,7 +117,7 @@ Transparent background, no border, text #061d29 at 16px mint 400, padding 8px 16
 ### Form Input and Textarea
 **Role:** The only text entry in the product (PRD D-21) — prescriptions, templates, patients, and settings
 
-Plain Dioxus form controls only: single-line inputs for short values (names, cédula, dose, route), multi-line textareas for body text, diagnosis, and instructions, selects and check controls for enumerated values. Background #ffffff, 1px #e5e7eb border, 8px radius, mint 400 at 16px in #061d29, padding 8px 12px; labels mint 500 at 14px in #061d29 above the field; focus is a 1px #006e75 outline with visible focus ring. No formatting toolbar, no bold/italic/underline controls, no contenteditable surface: values are plain text only. The same component renders on web and desktop, online and offline (desktop queues the plain-text value in the outbox), so entry looks and behaves identically in both states. Never place a rich-text toolbar or editor chrome on any form.
+Plain Dioxus form controls only: single-line inputs for short values (names, cédula, dose, route), multi-line textareas for body text, diagnosis, and instructions, selects and check controls for enumerated values. Background #ffffff, 1px #e5e7eb border, 8px radius, mint 400 at 16px in #061d29, padding 8px 12px; labels mint 500 at 14px in #061d29 above the field; focus is a 1px #006e75 outline with visible focus ring. No formatting toolbar, bold/italic/underline controls, or contenteditable. Share the same controls for supported desktop offline workflows without implying the same actions: a local prescription save is a draft and issuance requires the server (PRD D-22).
 
 ### Green Pill Badge
 **Role:** Pill-shaped highlight badge next to the logo

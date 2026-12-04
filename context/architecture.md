@@ -2,16 +2,18 @@
 
 | Field | Value |
 |---|---|
-| Source | `context/PRD.md` (Draft v0.8 — 2026-11-12) §5.4, §5.8, §7–§9, `context/database-design.md`, `context/sitemap.md` |
+| Source | `context/PRD.md` (especially D-22), `context/database-design.md`, `context/sitemap.md` |
 | Baseline | Working tree 2026-11-17 — specs 01-A–12-L and 14-N done; 13-M shipped with open divergences in `specs/divergences/` |
 | Runtime | Dioxus 0.7.1 requirement, locked 0.7.10 (`router`, `fullstack`) · axum 0.8 · Diesel 2.3 (`sqlite`, `r2d2`) · Argon2 0.6 · `qrcode-generator` 6.1.2 (`std`, `qr`, `image`) for QR PNG output · `printpdf` 0.12.9 (`default-features = false`, `text_layout`, `jpeg`, `png`) · icons 0.19 (`dioxus`) |
 | Topology | One fullstack node: server binary + wasm bundle; one SQLite file on local disk |
 | Datastore | `app.db` locally · `/data/app.db` in Docker (`persona-data` volume) |
-| Public surface | `:8080` — Dioxus pages incl. ✅ `/verify/:code`, `/api/auth/*` (incl. `mfa/*`), `/health`, ✅ `/api/patients*`, `/api/templates*`, `/api/prescriptions*` (incl. `:id/pdf`, `:id/preview`), `/api/assets*`, `/api/clinic*`, `/api/verify/:code`, `/api/sync/*` (SSE), `/api/rx/*`, `/api/devices*`, `/api/settings/*`, `/api/audit`, `/api/me`, `/api/updates/manifest` |
+| Public surface | `:8080` — Dioxus pages incl. `/verify/:code`, `/api/auth/*` (incl. `mfa/*`), `/health`, `/api/patients*`, `/api/templates*`, `/api/prescriptions*` (incl. `:id/pdf`, `:id/preview`), `/api/assets*`, `/api/clinic*`, `/api/verify/:code`, `/api/sync/*` (SSE), `/api/devices*`, `/api/settings/*`, `/api/audit`, `/api/me`, `/api/updates/manifest`. |
 | Build | `dx build --release --fullstack` → `target/dx/persona-sanus/release/web/{server,public}` |
 | Status key | ✅ Implemented · 🟡 Partial · ⬜ Planned |
 
 This document records how the PRD, sitemap, and database design are realized in the `persona-sanus` crate, and what is missing before v1. It adds no product scope.
+
+See [68-BP](../specs/done/68-BP-online-first-prescriptions.md) for prescription cutover acceptance and PRD §3 for the prescription vocabulary.
 
 ## 1. System shape
 
@@ -32,6 +34,7 @@ The server process is the unit of deployment. There is no separate API service, 
 | Templates forms and inputs (forms on web + desktop, online and offline, D-21) | ✅ | `src/forms.rs` |
 | A4 PDF + QR | ✅ | `src/pdf.rs`, `src/pdf_server.rs`, PRD §5.4 |
 | Desktop cache + outbox + sync | ✅ | `src/desktop_local.rs`, `src/sync_server.rs`, specs 10-J/11-K |
+| Online-only issuance and desktop draft/issued cache split | ⬜ | Spec 68-BP; existing routes and transport are reused |
 | Billing + scheduler (v1.1) | ⬜ | PRD §5.7, D-04 |
 | Image library (1 image in v1; MinIO, 15-min signed URLs) | ✅ | `src/assets.rs`, `/api/assets*` |
 | Branding asset upload (logo only) | ✅ | `/api/clinic/logo`, `/settings/clinic` |
@@ -116,14 +119,14 @@ Rules:
 | `src/schema.rs` | server | Diesel `table!` definitions | drift from migrations |
 | `src/server.rs` | server | axum composition, `AppState`, `/health`, origin guard, security headers, CORS | query the database directly |
 | `src/service.rs` | server | authorized service layer: role and clinic scoping, mutation invariants, audit writes | be bypassed by a handler; hold network I/O in a transaction |
-| `src/api.rs` + `src/api_server.rs` | client + server | typed REST calls for the app pages; `/api/*` handlers (patients, templates, prescriptions, assets, clinic, settings, devices, audit, rx blocks, me) | contain SQL or layout logic |
-| `src/sync_server.rs` | server | `GET /api/sync/state`, `GET /api/sync/events` SSE; idempotent outbox drain | duplicate service logic |
+| `src/api.rs` + `src/api_server.rs` | client + server | typed REST calls for the app pages; `/api/*` handlers (patients, templates, prescriptions, assets, clinic, settings, devices, audit, me) | contain SQL or layout logic |
+| `src/sync_server.rs` | server | `GET /api/sync/state`, `GET /api/sync/events` (SSE); cursor and change notifications | issue from the outbox or duplicate service logic |
 | `src/verify_server.rs` | server | public `/api/verify/:code`, per-IP limiter | return PHI |
 | `src/device.rs` | client + server | device registration and revocation flow | skip `sessions.device_id` checks |
 | `src/jobs.rs` | server | scheduler: session purge, stale pending-asset cleanup, retention trim, daily backup; serves the signed update manifest | run on the reactor; discard job errors |
 | `src/update.rs` | desktop + server | desktop update check, manifest signature and version verification, staged apply with `.prev` rollback | carry clinical data |
 | `src/http.rs` | client | base-URL split (relative wasm / configured native origin) and shared transport errors | hardcode an origin |
-| `src/desktop_local.rs` | desktop | local SQLite cache, outbox, rx-block consumption, asset cache | act as the authority; the server reconciles |
+| `src/desktop_local.rs` | desktop | SQLite read cache, local drafts, eligible outbox mutations, asset cache | issue prescriptions or assign numbers |
 | `src/dev_db.rs` | server | loopback-only SQLite browser in debug builds (`/dev/db`, spec 14-N) | ship in release |
 | `migrations/` | server | schema history | be edited after release |
 
@@ -134,7 +137,7 @@ Server components shipped with the same split rather than new top-level patterns
 | Component | Module | Responsibility | Gate | Status |
 |---|---|---|---|---|
 | Authorized service layer | `src/service.rs` | mutations/reads with session, role, clinic membership (entitlement is v1.1) | every app write | ✅ |
-| Sync API | `src/sync_server.rs` | idempotent outbox drain, cache reconciliation, SSE push | v1: none; v1.1: `can_sync` | ✅ |
+| Sync API | `src/sync_server.rs` | sync cursor and SSE change notifications; desktop replays eligible writes through authorized REST handlers | v1: none; v1.1: `can_sync` | ✅ transport; 68-BP changes the prescription payload |
 | Billing (v1.1) | — | PayPhone tokenization client (`ctoken` capture, `/api/transaction/web` charges), consent, entitlement transitions | administrator | ⬜ v1.1 |
 | Jobs | `src/jobs.rs` | v1: retention (on in v1, D-12), session purge, asset cleanup, daily backup; v1.1: trial, renewal, polling, dunning | server-only, single node | ✅ (gaps in `specs/divergences/13-M-*`) |
 | Assets | `src/assets.rs`, `src/api_server.rs` | image library 1 per clinic in v1 (5/1/0 in v1.1), logo excluded, validation, quota, 15-min signed URLs | role + quota (v1); clinic state (v1.1) | ✅ |
@@ -213,7 +216,7 @@ Rules:
 - Sessions expire after 30 days. The cookie is `persona_session; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`, plus `Secure` when `PERSONA_COOKIE_SECURE` is true.
 - Sign-out deletes only the presented session; revoking a device invalidates the sessions carrying its `sessions.device_id`.
 - **Mandatory privileged MFA (spec 46-AT).** Doctors and administrators cannot obtain a normal session, call `/api/me`, data, PDF, sync, device registration, or mutations until TOTP is enrolled and confirmed. `resolve_actor` and `get_session` require `clinic_members.role` ∈ {doctor, administrator}, an enabled `user_mfa` factor, and `sessions.mfa_verified = 1`; role is read server-side on every request, never inferred from client state. Nursing and secretary keep the password-only policy.
-- **Synthetic staging administrator (spec 53-BA).** Only exact server `PERSONA_ENV=staging` provisions reserved user `019ad8f0-0000-7000-8000-000000000001` with exact email `admin@admin.com` and initial password `admin`, active profile and real Administrator membership in a separate empty `Staging Demo Clinic`, after migrations and before jobs. This publicly guessable shared account requires synthetic data and an isolated staging deployment. Existing valid seed data and changed passwords are preserved on restart; unrelated email ownership or malformed seed aborts startup without overwriting data. Only this ID/email pair in staging bypasses enabled-factor/session-MFA requirements, never password verification, membership, clinic permissions, disabled profiles, device revocation or expiry. Its sessions, including password rotations, retain `mfa_verified=0`; MFA status reports `required=false` without fabricating factor enrollment. Every other administrator/doctor retains mandatory MFA. Outside exact staging, seed login is denied and presented seed sessions are deleted, even if previously MFA-assured.
+- **Synthetic development and staging administrator (specs 53-BA, 66-BN).** Only exact server `PERSONA_ENV=development` or `PERSONA_ENV=staging` provisions reserved user `019ad8f0-0000-7000-8000-000000000001` with exact email `admin@admin.com` and initial password `admin`, active profile and real Administrator membership in a separate empty `Staging Demo Clinic`, after migrations and before jobs. This publicly guessable shared account requires synthetic data and an isolated development or staging deployment. Existing valid seed data and changed passwords are preserved on restart; unrelated email ownership or malformed seed aborts startup without overwriting data. Only this ID/email pair in those environments bypasses enabled-factor/session-MFA requirements, never password verification, membership, clinic permissions, disabled profiles, device revocation or expiry. Its sessions, including password rotations, retain `mfa_verified=0`; MFA status reports `required=false` without fabricating factor enrollment. Every other administrator/doctor retains mandatory MFA. Outside those exact environments, seed login is denied and presented seed sessions are deleted, even if previously MFA-assured.
 - **Authorized offline resumption (spec 47-AU amendment).** Desktop may restore a previously MFA-authenticated, unexpired cached session without a new challenge after restart. Legacy privileged caches without token-bound local assurance are denied. First login, enrollment, challenge and recovery still require the server. A reachable server refusal clears cached authentication; remote revocation and membership changes cannot be detected while disconnected. Local assurance metadata relies on app-data permissions and OS disk encryption, not on server-verifiable offline credentials.
 - Password authentication for a privileged account returns only a short-lived (5-minute), purpose-bound `mfa_tickets` credential. `purpose='challenge'` is single-use at `mfa/verify`; `purpose='enroll'` drives `mfa/enroll` + `mfa/confirm`. Both are bound to the user, stored as SHA-256 hashes, rate-limited by `AUTH_RATE_LIMIT_PER_MINUTE`, and consumed inside `BEGIN IMMEDIATE` transactions. Successful challenge or confirmation mints a fresh `persona_session`; the old ticket never becomes a cookie.
 - TOTP steps are recorded in `user_mfa.last_step` with a conditional update, so a code replayed across concurrent challenges or enrollment confirmation fails. Recovery codes are 10 single-use values shown once, stored as salted SHA-256 hashes; registration requires a fully MFA-verified session and invalidates the old set.
@@ -241,9 +244,9 @@ Storage conventions follow DB §1: UUID v7 `TEXT` ids, RFC3339 UTC timestamps, `
 Connection rules:
 
 1. **Foreign keys.** SQLite requires `PRAGMA foreign_keys = ON` per connection. `db::ConnectionPragmas`, an r2d2 `CustomizeConnection`, sets it on every acquire, so no query path can bypass it; `/health` exposes the effective value through the pool.
-2. **Concurrency.** The customizer sets `journal_mode = WAL`, `busy_timeout = 5000`, and `synchronous = NORMAL`. `db::write_transaction` (deferred `BEGIN`) and `db::immediate_transaction` (raw `BEGIN IMMEDIATE`) retry `database is locked` with bounded attempts; allocation and quota paths must use `immediate_transaction`, never their own `BEGIN IMMEDIATE` or retry loop.
+2. **Concurrency.** The customizer sets `journal_mode = WAL`, `busy_timeout = 5000`, and `synchronous = NORMAL`. `db::write_transaction` (deferred `BEGIN`) and `db::immediate_transaction` (raw `BEGIN IMMEDIATE`) retry `database is locked` with bounded attempts. Issuance and quota paths use `immediate_transaction`, not their own `BEGIN IMMEDIATE` or retry loop.
 3. **Blocking work.** Diesel calls and Argon2 run in `spawn_blocking`. Never hold a pooled connection or a Dioxus signal lock across `.await`; `clippy.toml` already rejects the signal-lock case.
-4. **Transactions.** Multi-row invariants belong in one transaction: sign-up (user + session), signing (rx block, prescription, items, verification code, audit), payment resolution (event + transaction + subscription, v1.1), and retention trim. Sign-up and prescription signing use the helper today. Use the `db` helpers instead of Diesel `transaction()` when the transaction must take the write lock up front.
+4. **Transactions.** Multi-row invariants belong in one transaction: sign-up (user + session), issuance (clinic counter, issued prescription and document snapshot, verification code, audit), payment resolution (event + transaction + subscription, v1.1), and retention trim. Use the `db` helpers instead of Diesel `transaction()` when the transaction must take the write lock up front.
 5. **Migrations.** Append-only and embedded. Planned order: `create_auth` ✅ → app schema ✅ → `sessions.device_id` ✅ (spec 04-D) → billing ⬜ v1.1 (DB §8). Update `src/schema.rs` in the same change as each migration; startup applies pending migrations before serving.
 6. **Scoping.** Clinic and role filters belong in the service layer, never in client-supplied query parameters. The dashboard and route guards are not an authorization boundary.
    Prescription reads and mutations also enforce ownership and lifecycle status. Doctors see their own rows and unassigned drafts; nursing reads clinic rows and edits drafts; secretaries read issued rows; administrators read clinic-wide. Only the owning doctor signs an assigned draft or transitions an issued row; a doctor may sign an unassigned draft. Desktop cache reads additionally require matching identity and role provenance. Legacy rows without provenance remain hidden until authorized online; unsynced work and its outbox are preserved.
@@ -293,44 +296,39 @@ Decision: application data is exposed as REST under `/api/*` with the session co
 | Patients | CRUD, cédula dedupe, soft delete | `patients` | role + clinic | ✅ | FR-001–003 |
 | Templates | draft, publish immutable version, pin assets | `templates`, `template_versions`, `template_version_assets`, `assets` | doctor owner or administrator | ✅ | FR-020–024 |
 | Images | upload/delete, v1 quota (1), 15-min signed URLs, template pinning; placeholder rendering is v1.1 | `assets`, `template_version_assets` | role + quota | ✅ | FR-080–085 |
-| Prescriptions | draft→signed→superseded/voided, ordered items, block-allocated number | `prescriptions`, `prescription_items`, `rx_counters`, `rx_blocks` | doctor signs; nursing drafts; secretary reads/reprints; administrator reads clinic-wide | ✅ | FR-010–014 |
+| Prescriptions | `draft → signed → superseded/voided`; the server assigns numbers at issuance | `prescriptions`, `prescription_items`, `rx_counters`, `verification_codes` | Doctor issues; Nursing drafts; Secretary reads/reprints; Administrator reads clinic-wide | 🟡 68-BP cutover pending | FR-010–014 |
 | Verification | opaque code → public status, no PHI | `verification_codes` | public, rate limited | ✅ | FR-050 |
 | Audit | append-only actor/action/entity and sensitive reads (DB triggers block update/delete) | `audit_log` | administrator read | ✅ | PRD §6 |
-| Sync | idempotent mutations, block reconciliation, SSE push | client cache + outbox | v1: none; v1.1: `can_sync` | ✅ | FR-040–043 |
+| Sync | idempotent draft uploads and authorized issued-record downloads; SSE notifications | client cache + outbox | v1: none; v1.1: `can_sync` | 🟡 68-BP prescription contract pending | FR-040–043 |
 | Billing (v1.1) | plan, trial, subscription, transactions, events | billing tables (not in v1) | administrator | ⬜ v1.1 | FR-060–070 |
 
 `users` is auth-owned. The app profile is `profiles`, linked by `auth_user_id`, because the two names collide in PRD §6 (DB §1). UI labels such as "Users" map to profiles plus `clinic_members`, not to the auth table.
 
-## 9. Offline sync contract
+## 9. Desktop continuity and online issuance
 
 ```mermaid
-flowchart TD
-    A["Draft created offline<br/>local cache"] --> B["Sign locally<br/>consume rx_number from active block"]
-    B --> C["outbox row pending<br/>payload + client_id + rx_block_id"]
-    C --> D{"online?"}
-    D -- no --> C
-    D -- yes --> E["server function<br/>client_id"]
-    E --> F{"number belongs to a block<br/>issued to this device and unused?"}
-    F -- no --> G["reject: duplicate or foreign number<br/>outbox kept, user notified"]
-    F -- yes --> H["one transaction:<br/>prescription · items · verification_code<br/>rx_block consumed · audit"]
-    H --> I["ack: id, rx_number, signed_at, code"]
-    I --> J["cache synced_at set<br/>QR active · final PDF"]
-    G -. fix / retry .-> E
+flowchart LR
+    D["Desktop draft · local or cached"] --> Q["Outbox · draft changes"]
+    Q -->|reconnect| A["Server draft · acknowledged revision"]
+    Q -->|revision conflict| C["Keep local and server drafts for review"]
+    C -->|resolved| A
+    A -->|explicit doctor action · online| I["One write transaction · counter, snapshot, code, audit"]
+    I --> H["Server-issued record"]
+    H -->|authorized cache download| V["Offline history, detail and A4 view · read-only"]
 ```
 
-Required server behavior:
-
-- Every outbox row carries the client-generated id. A replay must return the existing record, not duplicate it.
-- `prescriptions.client_id` is the only modeled idempotency key (DB §5). Patient create and template publish have no equivalent column, so a replay duplicates rows; an update is naturally idempotent when it carries the full state. Add a `client_id` (or request id) before M2, or make the server derive a stable key from the outbox payload.
-- Drain oldest-first with `attempts`, `next_retry_at`, and a visible failure state. Never discard the outbox; a rejected row stays visible until resolved.
-- Offline signing consumes the next number in the device's active `rx_blocks` row; on sync the server validates block ownership and non-reuse before accepting the write. A web client registers a `devices` row with `platform='web'` and allocates a block the same way. Burned block tails remain gaps (D-02).
-- v1 has no entitlement gate. v1.1 re-evaluates `can_sync` on every mutation; reads of retained data stay allowed, and `locked`/`canceled` reject writes with `402 sync_locked`.
+- Desktop replays eligible draft mutations oldest-first with stable operation identity, `attempts`, `next_retry_at`, and a visible failure state. Replays do not duplicate server records. Sync writes never issue, void, or supersede prescriptions.
+- Compare draft revisions on the server. Keep the local working draft and queued edits across restart, failed upload, or conflict. The doctor may issue only after draft edits are acknowledged and conflicts resolved.
+- Validate the doctor, clinic, draft revision, and acknowledgment of warnings on the server. In one `BEGIN IMMEDIATE` transaction, increment the clinic counter once, freeze the issued document, create the code, and audit. A correction records the replacement and changes the original's lifecycle status in the same transaction. No device reserves numbers or submits an issued snapshot.
+- If the issue response is lost, fetch the authoritative state or retry the same request. A committed issue returns the same result; a failed or offline request never queues a lifecycle write or invents a local issue.
+- Desktop downloads authorized issued records and their frozen render inputs. Do not use the cache to bypass an explicit server refusal. Cache misses and expired records require connection.
+- v1 has no entitlement gate. Deferred v1.1 sync re-evaluates `can_sync` for gated writes; see PRD O-10 for the unresolved issuance policy.
 - Server wins for signed data. Only an in-progress draft prompts for a conflict choice.
-- Cache eviction applies only to server-backed rows older than `clinics.retention_days` (default 30). Rows with no server copy are never evicted.
+- Eviction applies only to server-backed rows outside `clinics.retention_days` (default 30). Keep local-only drafts, unacknowledged edits, conflicts, and recovery copies.
 - Desktop template drafts are separate durable, actor/clinic-scoped records, not cached published versions. Local Save validates and atomically stores the document, theme/margin and captured server baseline without queuing a version mutation. Draft-backed template rows and their linked server identities are protected from cache eviction.
-- Desktop editor and preview prefer the saved local draft. Cached referenced image bytes render offline; missing bytes show a placeholder. Malformed documents and cache-read failures show an error instead of an editable default. Web remains online-only.
+- The **template** editor and preview prefer the saved local template draft. They can render cached referenced images and use placeholders when bytes are missing. Malformed documents and cache-read failures show an error instead of an editable default. Web remains online-only. Offline **prescription** drafts use text-only image and QR placeholders (§11).
 - Explicit template server save compares the captured version identity and revision before using the existing authorized version API. Conflicts, missing or archived versions, transport failures and refusals preserve local content. Only successful server save clears the unsynced marker; a local-only or changed draft cannot publish. Existing outbox rows are retained.
-- `pending_sync` is derived from the outbox, never a server column. Its PDF carries `PENDIENTE DE SINCRONIZACIÓN` and no active QR until the upload is reconciled.
+- `pending_sync` is derived from the outbox, not a prescription lifecycle state or a PDF mode. A synchronized draft is still a draft; issued content remains server-authoritative.
 
 Sync pushes over SSE from the existing axum router, with a 30-second polling fallback (PRD D-11). Do not add a second socket server.
 
@@ -383,7 +381,7 @@ Rules:
 - Reserve a `pending` row in a `BEGIN IMMEDIATE` transaction before the PUT, so the state quota cannot be raced. A failed upload deletes the row and object; a cleanup job removes `pending` rows older than one hour.
 - The MinIO bucket is private, served only through 15-minute signed GET URLs. Object keys and URLs carry no PHI.
 - Publishing a template writes `template_version_assets`. Deleting an image is blocked while any published version or retained prescription references it; delete the object last. The `canceled` soft-delete and object purge are v1.1 and leave pins intact with placeholder rendering (D-05).
-- Offline rendering caches images pinned by published templates, verifies SHA-256, and caps each cached asset at its 10 MiB upload cap (logo + library ≤ 20 MiB in v1; 60 MiB at the v1.1 five-image quota). Never evict an image still referenced by a cached template.
+- Cache pinned images for supported offline template previews and cached issued-document rendering; verify SHA-256 and cap each file at its 10 MiB upload cap. Never evict an asset referenced by a retained cached template or issued record. Offline prescription draft output uses text-only placeholders instead of these bytes.
 - Uploads are online-only in v1: the desktop caches existing images but does not queue image files in the outbox.
 - Upload and delete (including the cancellation purge) write `audit_log` rows (`asset_upload`, `asset_delete`) with metadata only.
 
@@ -391,11 +389,11 @@ Rules:
 
 Pipeline:
 
-1. `GET /api/prescriptions/:id/pdf`: authorize the session, role, and clinic membership. `draft` is rejected (`422`); signed, superseded, and voided documents render. Provisional (`pending_sync`) documents exist only in the desktop cache (no server row), so the route never serves them; the desktop renders them locally.
-2. Load the pinned `template_versions.doc_json`, the pinned `template_version_assets`, the variable set (patient, doctor, clinic, prescription, medications), and the stored plaintext `verification_codes.code` (reprints reuse it, so the issued QR stays valid). Never the current template (FR-024).
+1. `GET /api/prescriptions/:id/pdf` authorizes the session, role, and clinic. It renders server-issued records (`signed`, `superseded`, `voided`) and rejects drafts (`422`).
+2. Use the immutable issuance snapshot, pinned asset bytes, and original `verification_codes.code` for an issued document. Do not substitute current clinical data, templates, or images.
 3. `pdf::render` builds a `PdfDocument` and one `PdfPage` per A4 sheet (210×297 mm) with explicit ops: embedded TTF text runs, rules, image XObjects, and the QR PNG. Page breaks, repeated header/footer, and margins are computed by the renderer — there is no CSS engine.
-4. The QR encodes `https://<domain>/verify/{code}`, generated by `qrcode-generator` (`qr::Encoder` → `Renderer::to_png_vec()`), and is embedded as a PNG XObject; the payload carries no PHI (FR-033). A provisional document draws a placeholder frame plus `PENDIENTE DE SINCRONIZACIÓN` and no scannable code.
-5. `save(&PdfSaveOptions::default(), &mut warnings)` returns the bytes. Web: the handler sends `application/pdf` with `Content-Disposition: attachment; filename="{Patient}-receta-{DD-MM-AAAA}-{Doctor}.pdf"` (FR-032). Desktop: the same `pdf::render` call runs in-process and writes the file locally — the route is not needed offline.
+4. Issued output embeds an opaque QR at `https://<domain>/verify/{code}` without PHI. Offline desktop draft preview/print uses the draft's real clinical fields and layout, the `BORRADOR — NO EMITIDO` marker, and text-only labels for QR and image slots. It never uses cached logo/image bytes, a verification value/link, or a final number/timestamp.
+5. Web serves issued bytes with the documented `Content-Disposition` filename (FR-032). Desktop uses the same renderer in-process for authorized cached issued documents and eligible offline draft copies. PDF actions remain explicit; neither the server nor the desktop cache stores generated PDF bytes.
 6. Regeneration uses the pinned version and the same renderer build, so a reprint reproduces the issued content (not guaranteed byte-identical across renderer upgrades).
 
 Constraints:
@@ -415,7 +413,7 @@ Constraints:
 - Plan amounts are seeded tax-inclusive; the IVA rate is effective-dated in `tax_rates`, and each transaction snapshots `tax_rate_bps`, `net_cents`, and `tax_cents` (DB §8). Later price or IVA changes never rewrite history.
 - Checkout (first charge) inserts a `payment_transactions` row whose UUID v7 is the PayPhone `clientTransactionId`, then redirects to the PayPhone payment button/box (Visa/Mastercard) with the plan amount, reference, and an HTTPS `responseUrl`. PayPhone returns `id`, `clientTransactionID`, and `ctoken`; the server confirms the charge and stores the token after consent (`payment_methods`). Renewals POST `/api/transaction/web` with the stored `ctoken` and an AES-256-CBC `cardHolder`. PayPhone states tokenization is not automatic recurring — the app schedules charges.
 - `can_sync` is derived from status plus time, not a mutable flag. It allows `trialing` before `trial_ends_at` and `active`/`past_due` before the grace deadline. `locked` and `canceled` deny writes with `402 sync_locked`.
-- Payment state never gates clinical work: patients, templates, editing forms, PDF/print, local history, already-issued QR verification, auth, and public verification remain available.
+- Keep authorized desktop draft work, cached issued viewing and reprints, auth, and public verification available independently of billing. The entitlement policy for online issuance under v1.1 is unresolved (PRD O-10); no gate ships in v1.
 - One in-flight pending transaction per subscription. Renewals are tokenized charges; a decline gets a 7-day `past_due` grace with retries on days 0, +2, and +4 before `locked`. Only Visa and Mastercard are eligible, and explicit consent is required before storing the token.
 - After a lapse, data beyond the free window is exportable for 30 days before the trim. The trim job runs by default (D-12) and never deletes the first 3 months; counsel sign-off remains a production prerequisite (PRD §9).
 - The image library is state-based: `active` uploads 5 and renders all; `past_due` uploads 5 but renders 1; `trialing` uploads 1; `locked` uploads none but renders 1; `canceled` uploads none and soft-deletes assets.
@@ -527,7 +525,7 @@ MinIO runs as a Compose service; `ASSETS_ENDPOINT` points at it and the bucket s
 | A supersede gets a new `rx_number` and verification code; the replaced row keeps its own and becomes `superseded` | transaction + `uq_prescriptions_rx` (✅) |
 | The printed/QR verification code is recoverable for reprints (`code` + `code_hash`) | schema (✅) |
 | A nursing draft may lack a doctor; any non-draft row requires one | table CHECK + service layer (✅) |
-| `rx_number` is unique and monotonically increasing per clinic, assigned from a server-issued block and validated on sync; burned tails are recorded gaps | transaction + partial unique index + `rx_blocks` (✅) |
+| The server assigns the next clinic `rx_number` only on a committed issue; no local lifecycle write or number reservation | issuance transaction + `rx_counters` + partial unique index (68-BP target) |
 | Money is integer cents; transactions snapshot the plan amounts (v1.1) | schema + service layer (⬜) |
 | PHI never appears in a URL, QR, log, or provider payload | service/output layer (✅) |
 | The outbox is never discarded; only server-backed cache rows expire | desktop cache (✅ — acked rows flip to `synced` and stay as history) |
@@ -556,7 +554,7 @@ MinIO runs as a Compose service; `ASSETS_ENDPOINT` points at it and the bucket s
 | 16 | ~~Image deletion or cancellation breaks an issued PDF~~ resolved | `template_version_assets` pin + reference guard in `delete_asset` (spec 06-F) | — | v1.1 cancellation accepts placeholders (PRD D-05) |
 | 17 | IVA changes misstate historical charges (v1.1) | `tax_rates` effective-dated | P2 | snapshot `tax_rate_bps`, `net_cents`, and `tax_cents` per transaction |
 | 18 | ~~Device revocation not enforceable until `sessions.device_id` lands~~ resolved | `20261112000001_add_session_device`, `src/device.rs` (spec 04-D) | — | revocation rejects the session's device on load |
-| 19 | ~~Preallocated numbering gaps or block exhaustion~~ resolved | `rx_counters`/`rx_blocks`, `allocate_rx_block`, block-status UI (spec 07-G/11-K) | — | gaps stay by design (D-02); exhaustion blocks signing with a visible count |
+| 19 | Concurrency or an interrupted issue response could duplicate issuance | PRD D-22 / 68-BP | P1 | Serialize the clinic counter update with issuance, enforce uniqueness, and make the same request idempotent |
 | 20 | `printpdf` layout fidelity with manual page ops (no CSS engine), and an upstream crate whose HTML layout is experimental | `src/pdf.rs` shipped; no golden A4 fixture in the repo yet | P1 | golden A4 fixture diffed per PR; explicit ops only, never `from_html`; pin `printpdf` `=0.12.9` and re-run the fixture on upgrade |
 | 21 | Auto-update key compromise or bad release | channel ships (`src/update.rs`, signed manifest with rollout identity, HTTPS transport, and installer digest); installers remain unsigned | P1 | signing credentials per `13-M-signed-installers.md` (key custody in runbook §3) |
 | 22 | PayPhone tokenization gated on merchant authorization; 10% of tokenized balances held 6 months; Visa/Mastercard only; `ctoken` is a bearer secret | `docs.payphone.app/tokenizacion` | P1 | apply before M4; consent + encrypted `cardHolder`; revoke on cancel; dunning on declines |
@@ -574,6 +572,7 @@ Repository policy is end-to-end and integration testing; unit tests are not requ
 | Schema design or migration SQL | `sqlite-schema-check` |
 | Image upload, quota, signed URL | `asset-probe` |
 | PDF route and A4 output | `pdf-probe`: `200`, `application/pdf`, `%PDF-` magic, `MediaBox` floats within ±1 pt of 595.28×841.89 (A4 in points), sanitized `Content-Disposition`, QR decodes to `/verify/`, draft 422 |
+| Online-first prescriptions | `specs/done/68-BP-online-first-prescriptions.md` §3: server and desktop gates plus browser/desktop workflow; legacy probe output is not acceptance evidence |
 
 ```bash
 python3 .blocks/persona-smoke.py --dir persona-sanus --port 8091
@@ -602,6 +601,6 @@ Known drift to reconcile in implementation:
 
 1. The sitemap places `/` and `/login` outside the authenticated shell; the current `Route` enum applies `Navbar` to all routes.
 2. The `/dashboard` guard is client-side only, with no server middleware; server-side authorization is the service layer's job (spec 02-B).
-3. The database design describes the full app and billing schema; the auth, app-schema, session-device, and hardening migrations exist and match it; billing is v1.1.
+3. The database design shows the approved target. Current prescription and desktop schemas still need the 68-BP cutover; billing is v1.1.
 4. The PRD decision log (§14) supersedes earlier statements in this document and in the DB/sitemap about PDF rendering, billing scope, numbering, roles, image quota, verification codes, asset kinds, and the editing model (D-21); where they differ, the PRD decision log wins.
 5. The v1.1 provider is PayPhone **Tokenization** (`ctoken` + `/api/transaction/web`), not API Sale; PRD §5.7/FR-063–072 and DB §1/§5 are authoritative.

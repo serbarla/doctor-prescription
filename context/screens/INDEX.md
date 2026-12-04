@@ -10,6 +10,7 @@
 | Count | 24 specs in scope — 23 written, 1 deferred (`SettingsBilling.md`, v1.1) |
 | Locale | `es-EC` on every quoted label. `receta`, `cédula` keep Ecuador Spanish spelling |
 | Status | ✅ Complete for v1 — 23 of 24 written. `SettingsBilling.md` stays deferred by PRD D-04/D-14 |
+| Prescriptions | [68-BP](../../specs/done/68-BP-online-first-prescriptions.md) defines online issuance and offline desktop draft work and issued viewing. See §3 of that spec for verification evidence. |
 
 ## 1. Rules for this doc set
 
@@ -37,6 +38,7 @@
 |---|---|
 | Route, roles, guard, status | `context/sitemap.md` |
 | Feature scope, v1 vs. v1.1, FR ids | `context/PRD.md` |
+| Online issue and desktop prescription behavior | `specs/done/68-BP-online-first-prescriptions.md` |
 | Tokens, palette, type, elevation, do/don't | `context/Design.md` |
 | Component names, `PageShell` ids, the one primary action per page | `context/done-plans/UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` |
 | Region order, copy strings, geometry, states | the screen file itself |
@@ -95,8 +97,8 @@ Ordered by the primary flows of `context/sitemap.md` §3, so each file lands bef
 **Wave 1 — issue path (flows 1–2, PRD target < 60 s)**
 
 - [x] 1. `done/PrescriptionNew.md` — patient/template pickers from `?patient_id=&template_id=`, draft creation, one primary `Crear borrador`.
-- [x] 2. `done/PrescriptionDetail.md` — the largest state matrix in the app: `draft` vs. `signed`, four roles, sign/void/supersede, per-medication blocks, the external LLM link (FR-012), `RxBlockIndicator`.
-- [x] 3. `done/PrescriptionPreview.md` — true-scale A4 1:1, `Firmar y emitir`, PDF/print/share actions, provisional offline state with `PENDIENTE DE SINCRONIZACIÓN` and placeholder QR (FR-030–034, FR-043).
+- [x] 2. `PrescriptionDetail.md` — role-scoped draft editing, online issue/correct/void, automatic numbering and read-only issued detail.
+- [x] 3. `PrescriptionPreview.md` — true-scale A4, online issue, issued PDF actions, and offline `BORRADOR — NO EMITIDO` copies with text-only QR and image slots.
 - [x] 4. `done/AuthPage.md` — sign in / sign up, `es-EC` copy from the UI plan; shipped MFA challenge documented, device registration silent.
 - [x] 5. `done/Dashboard.md` — role-aware blocks, drafts, pending-sync widget (desktop), quick actions.
 - [x] 6. `done/Patients.md` — search by name/cédula, clinic scoping, duplicate warnings.
@@ -106,7 +108,7 @@ Ordered by the primary flows of `context/sitemap.md` §3, so each file lands bef
 
 **Wave 2 — history and retention (flow 5, M2 states)**
 
-- [x] 10. `done/Prescriptions.md` — status filter (`draft → signed → superseded/voided`, FR-013), pending/failed sync rows, 30-day local-cache states and on-demand regeneration (desktop).
+- [x] 10. `Prescriptions.md` — lifecycle filters, pending/failed draft sync, authorized cached issued history, retention and issued PDF actions.
 
 **Wave 3 — templates (flow 3)**
 
@@ -138,9 +140,9 @@ Sitemap §1.3 non-routes fold into the screen that hosts them; no separate file,
 | Surface | Folded into | Why |
 |---|---|---|
 | *Explain with LLM* per medication | `done/PrescriptionDetail.md` | Opens an external tab from `clinics.llm_url_template` with the medication name only; no PHI, no page |
-| Download PDF · Print · Share | `done/PrescriptionPreview.md` (+ the row actions in `done/Prescriptions.md`) | `GET /api/prescriptions/:id/pdf` streams the `printpdf` render; the desktop writes it in-process. No PDF is stored |
+| PDF · Open · Print · Share | `PrescriptionPreview.md` (+ issued actions in `Prescriptions.md`) | Web serves issued PDF; desktop reuses its viewer and native actions. Offline draft output belongs to preview and is never issued |
 | Image upload / delete | `done/SettingsClinic.md` and `done/TemplateEdit.md` | Quota, format, and MinIO rules are one set; both hosts restate nothing |
-| Sync / outbox indicator | `done/Header.md` (+ the dashboard widget in `done/Dashboard.md`) | FR-043 lives in the shell; the pending count links to `/prescriptions?status=pending_sync` |
+| Sync / outbox indicator | `done/Header.md` (+ `Dashboard.md`) | FR-043 lives in the shell; `/prescriptions?status=pending_sync` shows pending draft changes, not pending issuance |
 | PayPhone checkout + confirmation | `SettingsBilling.md` (v1.1) | External payment button; no card form in intermed.ec |
 | Renewal / retention / purge jobs | `context/runbook.md`, `context/architecture.md` | In-process scheduler, no surface |
 | Auth API (`/api/auth/*`) | `context/architecture.md` | Endpoints, not Dioxus routes |

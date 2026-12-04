@@ -2,13 +2,15 @@
 
 | Field | Value |
 |---|---|
-| Source | `context/PRD.md` (Draft v0.8 — 2026-11-12) |
+| Source | `context/PRD.md`, including D-22 |
 | Product | intermed.ec — prescription generator for doctors (Ecuador, `es-EC`) |
-| Platforms | Desktop (macOS, Windows) offline-first + Web (Chromium) — same routes, same UX |
+| Platforms | Online-first Desktop (macOS, Windows) and Web (Chromium); desktop has offline drafts and synced history |
 | Router | Dioxus 0.7.1 `router` — single `Route` enum, `#[layout(Navbar)]` for authenticated shell |
 | Status key | ✅ Implemented · 🟡 Partial · ⬜ Planned (PRD target) |
 
 > Scope note: v1 = multi-user clinic (doctors + nursing/secretary staff, shared patients and templates), prescriptions only. No EHR, clinical/medical billing, diagnosis support, or patient app — no routes for those. Text entry everywhere is forms and inputs only (plain-text inputs, textareas, selects, check controls; no rich text — PRD D-21), identical online and offline. Subscription billing (3-month trial, $5/month or $50/year via **PayPhone Tokenization**, `https://docs.payphone.app/tokenizacion`) is **deferred to v1.1**: `/settings/billing` has no v1 surface, but the route stays reserved. The image library is 1 image per clinic in v1 (5 in v1.1 with billing), 10 MB each, surfaced in clinic settings and the template forms.
+
+Prescription routes follow [68-BP](../specs/done/68-BP-online-first-prescriptions.md): issue online; save desktop drafts and view previously synced issued records offline.
 
 ## 1. Route map
 
@@ -85,10 +87,10 @@ All routes below sit under `#[layout(Navbar)]`: persistent nav (Dashboard, Patie
 | `/patients/new` | Patients — create | Doctor, Nursing, Secretary | FR-001/002 | ✅ | Create patient (names, cédula, age/birth date, sex, phone, notes). Deduplication warning on cédula / likely duplicate. |
 | `/patients/:id` | Patient detail | Doctor, Nursing, Secretary (role-filtered); Administrator (read-only) | FR-001/003, §4 flow 5 | ✅ | Demographics, edit/delete actions, *New prescription*, and the patient-scoped prescription history are implemented. Actions: *New prescription*, *Edit* (not for the read-only Administrator). |
 | `/patients/:id/edit` | Patient edit | Doctor, Nursing, Secretary | FR-001 | ✅ | Update patient fields. Audited (§6 sensitive-read audit). |
-| `/prescriptions` | Prescriptions — history | Doctor (own), Nursing, Secretary (reprint), Administrator | §4 flow 5, FR-042 | ✅ | Search/filter history by patient, date, status (`draft → signed → superseded/voided`, FR-013). *Download PDF* / *Print* regenerates the same content from the final versioned document with `printpdf` (same content, not byte-identical across renderer versions). Desktop: only ≤ 30 days in local cache; older rows show on-demand regeneration. |
-| `/prescriptions/new` | Issue prescription | Doctor, Nursing (draft only) | §4 flows 1–2, FR-010 | ✅ | Create from `?patient_id=` + `?template_id=`. Prefills diagnosis, medications, and variables from the published template document (the server copies the template's medication blocks into prescription items on create and falls back to the template diagnosis when empty). Query params optional — patient/template pickers shown when absent. |
-| `/prescriptions/:id` | Prescription forms / detail | Doctor (own; sign), Nursing (draft fields only), Secretary (read + reprint only) | FR-010–014, §5.3 | ✅ | Forms and inputs only over the A4 template (plain-text inputs/textareas; no rich text — D-21), online and offline. `draft`: editable. `signed`: locked, read-only with *Download PDF*, *Print*, *Share*, *Void* (reason required), *Supersede* (new version referencing previous). Per-medication *Explain with LLM* (FR-012, external — §3 below). |
-| `/prescriptions/:id/preview` | A4 preview | Same as `/prescriptions/:id` | FR-022, FR-030–034 | ✅ | True-scale A4 (210×297 mm) 1:1 preview; the browser projection of the same layout model `printpdf` renders. Actions: *Sign and issue* (from draft), *Download PDF* (`GET /api/prescriptions/:id/pdf`), *Print* (opens the rendered PDF in the system viewer; desktop renders locally), *Share* (web). Filename `{PatientName}-receta-{DD-MM-AAAA}-{DoctorName}.pdf` via `Content-Disposition` (FR-032, `es-EC`). QR + readable verification code in header/footer (FR-033/034). A provisional offline PDF shows `PENDIENTE DE SINCRONIZACIÓN` and a placeholder QR; the active QR appears only after sync (FR-043). |
+| `/prescriptions` | Prescriptions — history | Doctor (own), Nursing, Secretary (reprint), Administrator | §4 flow 5, FR-042 | ✅ | Search by patient, date, or lifecycle. Desktop shows pending draft writes separately and keeps authorized recent issued records for read-only offline viewing. Reconnect for records outside the cache. |
+| `/prescriptions/new` | Create prescription draft | Doctor, Nursing | §4 flows 1–2, FR-010 | ✅ | Create a draft from `?patient_id=` and `?template_id=` or the pickers; prefill from the published template. Desktop can create an authorized draft offline using available local data. No number is assigned here. |
+| `/prescriptions/:id` | Prescription forms / detail | Doctor (own; issue), Nursing (draft fields only), Secretary (read + reprint), Administrator (read) | FR-010–014 | ✅ | Edit eligible drafts, including offline on desktop. The doctor issues, voids or supersedes online only. Issued content is immutable. Per-medication *Explain with LLM* remains an explicit external link (FR-012). |
+| `/prescriptions/:id/preview` | A4 preview | Same as `/prescriptions/:id` | FR-022, FR-030–034 | ✅ | A4 projection of the shared renderer. *Sign and issue* requires an acknowledged draft and a live server. Offline desktop draft preview/print shows `BORRADOR — NO EMITIDO` and text-only QR, logo, and image placeholders. Cached issued previews use frozen content and original verification data. |
 | `/templates` | Templates — list | Doctor (own + clinic master), Administrator (master) | FR-020/024 | ✅ | List per-doctor templates and clinic master templates; status and current version. Actions: *New template*, *Use for prescription*. |
 | `/templates/new` | Template create | Doctor, Administrator | §4 flow 3, FR-020 | ✅ | Create template: letterhead (clinic logo via `asset_id`, doctor/clinic details, colors) + body + footer (printed signature line, QR, contact). Clinics can insert the 1 library image (v1 quota; 5 in v1.1). No signature or stamp images (D-06). |
 | `/templates/:id/edit` | Template forms | Owner doctor; Administrator for master | FR-020/021/023, FR-080–085 | ✅ | Forms and inputs only (no rich text — D-21): letterhead fields, body text (textarea), footer fields, variable insertion, image slots, medication blocks — plain-text values, online and offline. Insert images from the clinic library; the upload prompt appears when the v1 quota (1 image) blocks an upload. Variables: `patient.{name,national_id,age}`, `doctor.{name,specialty,national_id,contact}`, `clinic.{name,address,phone}`, `prescription.{number,date,diagnosis}`, `medications[]`. Unknown variables warn pre-signing. Stored as versioned `doc_json` built from form fields, never HTML. *Publish* pins every referenced `asset_id` and creates an immutable version (FR-024). |
@@ -105,9 +107,9 @@ All routes below sit under `#[layout(Navbar)]`: persistent nav (Dashboard, Patie
 | Surface | Trigger | PRD | Notes |
 |---|---|---|---|
 | Explain with LLM | *Explain with LLM* link per medication line in `/prescriptions/:id` | FR-012, §4 flow 6 | **Not a route.** Opens external LLM page in a new tab via `clinics.llm_url_template` (e.g. `https://chat.openai.com/?q={med}`) with medication name only — never PHI; app never sends data itself. Shows disclaimer. |
-| PDF download / print / share | Actions on `/prescriptions/:id/preview` and `/prescriptions` | FR-030/031 | ✅ **Not a page.** `GET /api/prescriptions/:id/pdf` streams the `printpdf` render as `application/pdf` with a sanitized `Content-Disposition` filename; *Print* opens it in the system viewer; Web Share on web. Desktop calls the same renderer in-process and writes the file locally (offline). No PDF is stored. |
-| Image upload / delete | Upload from `/settings/clinic` (Administrator) or `/templates/:id/edit` (Doctor, own); delete from the library | §5.8 FR-080–085 | **Not a route.** v1 quota: 1 image per clinic, 10 MB, JPEG/PNG only (WebP/SVG rejected), private MinIO bucket + 15-minute signed URLs. A second upload or oversized file is rejected; the logo does not count; deleting an image pinned to a published version or retained prescription is blocked. Uploads are online-only; cached images render offline. The 5/1/0 state tiers and placeholders are v1.1. |
-| Sync / outbox status | Navbar indicator + dashboard widget (desktop) | FR-040–043 | Not a page in v1; count of pending uploads links to filtered `/prescriptions?status=pending_sync`. Offline queue uses idempotent `client_id`; the device's remaining number block is shown. `sync_locked` is v1.1 behavior. |
+| PDF download / print / share | Prescription A4 preview and issued history | FR-030–034 | The issued endpoint `GET /api/prescriptions/:id/pdf` renders `application/pdf` on demand and rejects drafts. Desktop uses the same renderer for authorized cached issued documents and clearly marked offline draft copies. Web share applies to issued PDFs. |
+| Image upload / delete | `/settings/clinic` (Administrator) or `/templates/:id/edit` (Doctor, own) | §5.8 FR-080–085 | Online-only uploads. v1: 1 library image per clinic, 10 MB, JPEG/PNG, private MinIO and signed URLs. The logo does not consume the slot. Pinned assets cannot be deleted while referenced. Cached images support template previews and cached issued records, not offline draft prescription copies. Billing-driven image tiers and placeholders are v1.1. |
+| Sync / outbox status | Navbar indicator + dashboard widget (desktop) | FR-040–043 | Pending draft changes link to `/prescriptions?status=pending_sync`. Reconnect uploads eligible draft changes and downloads authorized issued history; it does not issue a draft. `sync_locked` is v1.1 behavior. |
 | PayPhone checkout (v1.1) | *Subscribe* / *Renew* on `/settings/billing` | §5.7 FR-063/071 | **Not a route, not in v1.** Server creates the transaction and redirects to the PayPhone payment button/box (Visa/Mastercard) with an HTTPS `responseUrl`; the response returns `ctoken` plus cardholder data, stored in `payment_methods` after consent. No card form in intermed.ec. |
 | PayPhone confirmation (v1.1) | Provider → `responseUrl` (first charge) or `/api/transaction/web` response (renewal) | §5.7 FR-064, §9 | **Not a route, not in v1.** Treated as a hint; the server confirms the charge with PayPhone, records `payment_events`, and applies entitlement idempotently. |
 | Renewal / retention jobs | In-process scheduler (single node) | §5.7 FR-061/065/069/072, §7 Jobs | v1: retention trim after `data_grace_ends_at` (on in v1, D-12), session purge, orphan cleanup. v1.1: trial expiry, tokenized charges (`/api/transaction/web`) at `next_charge_at`, dunning retries. |
@@ -145,22 +147,23 @@ flowchart LR
     P --> N["/prescriptions/new<br/>patient + template"]
     T["/templates"] --> N
     N --> E["/prescriptions/:id<br/>form-based editing"]
-    E --> V["/prescriptions/:id/preview<br/>A4 · Sign and issue"]
-    V --> PDF["Download PDF / Print<br/>QR → /verify/:code"]
+    E --> V["/prescriptions/:id/preview<br/>A4 draft preview"]
+    V -->|online and explicit| I["Server issues · number and code"]
+    I --> PDF["Download PDF / Print<br/>QR → /verify/:code"]
     PDF --> PUB["/verify/:code<br/>public, no PHI"]
     E -. "per medication" .-> LLM["External LLM tab<br/>med name only"]
-    S["Offline sign<br/>preallocated number"] -. "outbox · client_id" .-> SYNC["Sync<br/>reconcile block · activate QR"]
-    SYNC -. "v1.1 (deferred)" .-> B["/settings/billing"]
+    S["Desktop offline draft<br/>text placeholders"] -->|reconnect · draft upload| E
+    I -->|desktop cache sync| H["Offline view of issued history"]
 ```
 
 1. **Issue (online)** — `/login` → `/patients` (search/create) → `/prescriptions/new` → `/prescriptions/:id` → `/prescriptions/:id/preview` → *Sign and issue* → *Download PDF* / *Print*. Target < 60 s (§2).
-2. **Issue (offline, desktop)** — same routes against local cache; signing consumes a preallocated number and the prescription queues with `pending_sync`; its PDF is provisional (no active QR). On reconnect the sync API uploads with idempotent `client_id`, reconcile the number block, and the final PDF with an active QR is regenerated. Server wins for signed data; only in-progress drafts prompt on conflict.
+2. **Draft (offline, desktop)** — create or edit using authorized cached data. Preview or print an unissued draft copy with text placeholders. Reconnect, sync the changes and resolve any conflict before explicitly issuing online; reconnect never issues automatically.
 3. **Personal template** — `/templates/new` → `/templates/:id/edit` (logo, letterhead/footer, variables) → `/templates/:id/preview` → *Publish* (immutable version).
 4. **Verification** — QR on PDF → `/verify/:code` → "Receta auténtica" + doctor/date/number + status.
-5. **Re-issue history** — `/prescriptions` → *Download PDF* / *Print* (same content from the pinned version, same `printpdf` renderer); desktop rows older than 30 days regenerate on demand.
+5. **View and reprint history** — `/prescriptions` → open the read-only record or regenerate its PDF from the frozen issuance inputs. Desktop can view recent synced issued records offline and requires connection on cache miss or expiry.
 6. **Explain medication** — `/prescriptions/:id` → external LLM tab (medication name only).
 7. **Subscribe / renew (v1.1, not in v1)** — `/settings/billing` → choose $5 monthly / $50 yearly → consent to store a card token → PayPhone payment button/box with a Visa or Mastercard → `ctoken` returned and stored → sync entitlement updates and the local backlog uploads. Each later period is charged with the stored token; a decline gives 7 days of `past_due` with sync, then `locked`. Billing is deferred (PRD D-04, D-14).
-8. **Post-trial free use (v1.1)** — trial expires with no plan → `sync_locked` on new server writes → desktop keeps working locally; web is read-only over the first 3 months retained on the server. Not applicable in v1, which has no billing states.
+8. **Post-trial free use (v1.1)** — under the deferred lock design, web reads retained data while desktop keeps eligible offline draft and viewing features. Issuance always requires the server; the v1.1 entitlement decision remains open (PRD O-10). No billing gate in v1.
 9. **Image upload** — `/settings/clinic` or `/templates/:id/edit` uploads the single v1 library image (10 MB) → server validates and stores it in the private MinIO bucket → the image is inserted into a template → *Publish* pins it to the immutable version. The five-image state tiers are v1.1.
 
 ## 4. Current vs. target
@@ -173,7 +176,7 @@ Spec phases (`specs/01`–`14`) are the execution order and may deliver roadmap 
 |---|---|
 | M0 — foundation | `/login` ✅, `/dashboard` ✅ (role-aware: session, quick actions, recent, drafts, sync widget), `/patients*` ✅ (Rx history spec 07-G), `/settings/users` ✅, roles + authorized service layer ✅, Docker Compose deployment ✅ |
 | M1 — forms + PDF | `/templates*` ✅, `/prescriptions/new` ✅, `/prescriptions/:id` ✅, `/prescriptions/:id/preview` ✅, `/verify/:code` ✅, `printpdf` A4 renderer + QR ✅, logo/one-image upload ✅ (specs 05-E–08-H) |
-| M2 — offline | Same routes on desktop cache/outbox ✅, preallocated number blocks + provisional PDFs ✅, SSE/polling sync indicators ✅, 30-day retention states in `/prescriptions` ✅ (specs 10-J/11-K) |
+| M2 — desktop continuity | Desktop cache/outbox, SSE/polling and retention are present. Online-only issuance, draft print placeholders, and offline viewing verification are tracked in 68-BP. |
 | M3 — hardening | `/audit` ✅, MFA on `/login` ✅, device registration/revocation ✅ (spec 04-D), `/settings/clinic` ✅ (spec 06-F), verification rate limiting ✅ (spec 09-I); auto-update channel ships, signed installers OPEN (`specs/divergences/13-M-signed-installers.md`) |
 | M4 — beta release | Retention/export job ✅ (on in v1, D-12), session purge ✅, orphan cleanup ✅ (audit-atomicity gap in `13-M-stale-asset-cleanup.md`), runbook ✅; beta telemetry ⬜ |
 | v1.1 — billing (deferred) | `/settings/billing`, trial + `sync_locked` state in the shell, PayPhone Tokenization (payment button, `ctoken`, renewals), renewal/dunning jobs, image library (5/1 tiers × 10 MB), `tax_rates`-based IVA snapshot, quota + signed URLs |

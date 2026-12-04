@@ -213,6 +213,7 @@ No field here is a hidden API input: the four data strings are exactly what `upd
 - No new endpoint, route, table, column, role, or permission. Reuse `GET /api/clinic`, `PUT /api/clinic`, `GET /api/assets`, `POST /api/clinic/logo`, `POST /api/assets`, `DELETE /api/assets/{id}`, and `GET /api/clinic/export`.
 - A failed settings read and a failed asset read are separate failures: each has its own fallback; neither fabricates the other's data, and neither clears the other's typed values.
 - The page never claims an image renders offline beyond the cached signed URL's lifetime; an expired URL becomes a placeholder, not an invented thumbnail.
+- 68-BP target: no prescription-number reservation, allocation, or block size fields. The server assigns clinic numbers on issue. Asset management, thumbnails, retention and export here are unchanged.
 
 ### 4.3 Dynamic states
 

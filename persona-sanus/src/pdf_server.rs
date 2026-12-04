@@ -15,8 +15,14 @@ use crate::service::{self, PrescriptionDocument};
 pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/prescriptions/{id}/pdf", get(prescription_pdf))
+        .route("/api/pdf/config", get(pdf_config))
         .route("/api/prescriptions/{id}/preview", get(prescription_preview))
         .with_state(state)
+}
+
+async fn pdf_config(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, AuthError> {
+    require_actor(&state, &headers).await?;
+    Ok(Json(json!({"publicBaseUrl": public_base_url()})))
 }
 
 pub async fn prescription_pdf(
@@ -48,7 +54,7 @@ pub async fn prescription_pdf(
     let bytes = tokio::task::spawn_blocking(move || pdf::render(&input))
         .await
         .map_err(|_| AuthError::Internal)?
-        .map_err(|_| AuthError::Internal)?;
+        .map_err(AuthError::Unprocessable)?;
     let mut response = bytes.into_response();
     response.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -72,12 +78,18 @@ pub async fn prescription_preview(
     let actor = require_actor(&state, &headers).await?;
     let document = service::prescription_document(&state.pool, &actor, id, true).await?;
     let pinned = pinned_assets(&state, &document).await?;
+    for (_, bytes) in &pinned {
+        if printpdf::RawImage::decode_from_bytes(bytes, &mut Vec::new()).is_err() {
+            return Err(AuthError::Unprocessable("No se puede leer una imagen original de la receta. Contacte al administrador.".to_owned()));
+        }
+    }
     let base = public_base_url();
-    let provisional = document.verification_code.is_none();
-    let qr_data_url = document.verification_code.as_ref().and_then(|code| {
+    let qr_data_url = document.verification_code.as_ref().map(|code| {
         let payload = format!("{base}/verify/{code}");
-        pdf::qr_png(&payload).map(|png| data_url("image/png", &png))
-    });
+        pdf::qr_png(&payload)
+            .map(|png| data_url("image/png", &png))
+            .ok_or_else(|| AuthError::Unprocessable("No se pudo generar el código de verificación. Intente nuevamente.".to_owned()))
+    }).transpose()?;
     let image_sources: Vec<_> = pinned
         .iter()
         .map(|(asset_id, bytes)| {
@@ -98,7 +110,6 @@ pub async fn prescription_preview(
         "rxNumber": document.rx_number,
         "verificationCode": document.verification_code,
         "issuedAt": document.issued_at,
-        "provisional": provisional,
         "docJson": document.doc_json,
         "marginMm": document.margin_mm,
         "variables": variables,
@@ -177,31 +188,9 @@ fn public_base_url() -> String {
 }
 
 fn pdf_filename(document: &PrescriptionDocument) -> String {
-    let patient = sanitize_part(&document.patient_name, 45);
-    let doctor = sanitize_part(&document.doctor_name, 45);
-    let name = format!("{}-receta-{}-{}.pdf", patient, document.file_date(), doctor);
-    name.chars().take(120).collect()
+    pdf::filename(&document.patient_name, &document.file_date(), &document.doctor_name)
 }
 
-fn sanitize_part(value: &str, limit: usize) -> String {
-    let cleaned: String = value
-        .chars()
-        .filter(|character| {
-            !matches!(
-                character,
-                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
-            ) && !character.is_control()
-        })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<&str>>().join(" ");
-    let collapsed = collapsed.trim();
-    let text = if collapsed.is_empty() {
-        "Sin nombre"
-    } else {
-        collapsed
-    };
-    text.chars().take(limit).collect()
-}
 
 fn ascii_fallback(value: &str) -> String {
     let text: String = value

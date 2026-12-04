@@ -131,7 +131,7 @@ The band adds no fetch beyond these contexts and the route effect it already own
 | State | Header behaviour |
 |---|---|
 | Session check in flight | Signed-out group renders (SSR first paint), then flips after hydration; `min-height: 64px` holds the band height, so nothing below shifts |
-| Desktop offline | `Sin conexión` + `· {n} pendientes` link; every link and action stays enabled — offline issuance is supported (FR-040) |
+| Desktop offline | 68-BP target: `Sin conexión` and pending link when count is nonzero. Navigation stays available. Issue, correction and void require the server; pending prescription changes are drafts, not issued documents |
 | `pending > 0`, online | `Sincronizando` + pending link |
 | `failed > 0` | `Error de sincronización` + the failed link, alongside the pending link when both counts are non-zero |
 | Web build | `probe_sync_status()` reports reachability only; both counts are 0, so neither count link renders (FR-043 counting is desktop behaviour) |
@@ -209,7 +209,7 @@ The brand mark is the supplied `logo-intermed-transparent-color.svg`, not an `Ic
   - `curl -s http://127.0.0.1:8080/` contains `class="ui-navbar"`, `intermed.ec`, `Receta verificable`, and `Iniciar sesión`; contains no `Sign in`, no `Mi perfil`, and no `ui-button--primary` inside the band (the hero keeps exactly one);
   - `curl -s http://127.0.0.1:8080/verify/PS-TEST` contains no `ui-navbar` — the layout claim of §2.2, held by the route declaration order;
   - a signed-in browser pass on `/dashboard` shows exactly five links with `Panel` active, the email, and `Cerrar sesión`, and no `Home`, `Usuarios`, or `Auditoría` entries;
-  - desktop with a queued prescription: the band shows `Sincronizando` and `· {n} pendientes`, and that link lands on `/prescriptions?status=pending_sync` with the select preset to `Pendientes de sincronización`;
+  - desktop with a queued draft change: the band shows `Sincronizando` when online and `· {n} pendientes`; the link opens `Pendientes de sincronización`. This 68-BP target does not imply issue or auto-issuance;
   - `caveman-blocks run persona-smoke --dir persona-sanus --port 8091` still returns `"ok": true`;
   - `caveman-blocks run markdown-table-check --path context/screens/done/Header.md` passes.
 - Do not add: a sixth nav entry, a dropdown or hamburger, a filled teal action in the band, a search field, an avatar, a notification bell, a sticky or fixed position, a language switcher, legal text, or a sync label that hides a non-zero count.

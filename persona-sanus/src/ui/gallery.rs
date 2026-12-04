@@ -51,20 +51,6 @@ fn sample_asset(id: &str, name: &str, status: &str, url: Option<String>) -> api:
     }
 }
 
-fn sample_rx_status(active: bool, remaining: i32, exhausted: bool) -> api::RxBlockStatus {
-    api::RxBlockStatus {
-        active,
-        block_id: active.then(|| "block-demo".to_owned()),
-        start_number: active.then_some(1),
-        end_number: active.then_some(100),
-        consumed: active.then_some(100 - remaining),
-        remaining,
-        limit: 100,
-        exhausted,
-        device_id: active.then(|| "device-demo".to_owned()),
-    }
-}
-
 fn sample_verification(status: &str) -> api::VerificationResult {
     api::VerificationResult {
         status: status.to_owned(),
@@ -494,8 +480,6 @@ pub fn DevUiGallery() -> Element {
                         {frame("Prescription signed", rsx! { PrescriptionStatusBadge { status: "signed".to_owned() } })}
                         {frame("Prescription superseded", rsx! { PrescriptionStatusBadge { status: "superseded".to_owned() } })}
                         {frame("Prescription voided", rsx! { PrescriptionStatusBadge { status: "voided".to_owned() } })}
-                        {frame("Prescription pending_sync", rsx! { PrescriptionStatusBadge { status: "pending_sync".to_owned() } })}
-                        {frame("Prescription failed", rsx! { PrescriptionStatusBadge { status: "failed".to_owned() } })}
                         {frame("Prescription unknown", rsx! { PrescriptionStatusBadge { status: "other".to_owned() } })}
                         {frame("Template draft", rsx! { TemplateStatusBadge { status: "draft".to_owned() } })}
                         {frame("Template published", rsx! { TemplateStatusBadge { status: "published".to_owned() } })}
@@ -506,21 +490,6 @@ pub fn DevUiGallery() -> Element {
                         {frame("Account unknown", rsx! { AccountStatusBadge { status: "other".to_owned() } })}
                         {frame("Device active", rsx! { DeviceStatusBadge { revoked: false } })}
                         {frame("Device revoked", rsx! { DeviceStatusBadge { revoked: true } })}
-                        {frame("Rx none", rsx! {
-                            RxBlockIndicator { status: None, allocating: false, on_allocate: move |_event: MouseEvent| {} }
-                        })}
-                        {frame("Rx inactive", rsx! {
-                            RxBlockIndicator { status: Some(sample_rx_status(false, 0, false)), allocating: false, on_allocate: move |_event: MouseEvent| {} }
-                        })}
-                        {frame("Rx active", rsx! {
-                            RxBlockIndicator { status: Some(sample_rx_status(true, 42, false)), allocating: false, on_allocate: move |_event: MouseEvent| {} }
-                        })}
-                        {frame("Rx exhausted", rsx! {
-                            RxBlockIndicator { status: Some(sample_rx_status(true, 0, true)), allocating: false, on_allocate: move |_event: MouseEvent| {} }
-                        })}
-                        {frame("Rx allocating", rsx! {
-                            RxBlockIndicator { status: Some(sample_rx_status(true, 0, true)), allocating: true, on_allocate: move |_event: MouseEvent| {} }
-                        })}
                     }
                 }
                 section { id: "gallery-verification", class: "ui-gallery-section",

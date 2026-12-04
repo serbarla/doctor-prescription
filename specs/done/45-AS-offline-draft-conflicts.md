@@ -1,5 +1,7 @@
 # Spec 45-AS — Offline draft conflicts
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes queued signatures and provisional snapshot recovery, not draft conflict protection.
+
 - Source: `context/PRD.md` §4 flow 2, FR-013–014 and FR-040–043; `context/architecture.md` §9; `context/database-design.md` §§6–7; `persona-sanus/src/main.rs` (`replay_outbox_row`, `drain_outbox`, cache refresh), `persona-sanus/src/desktop_local.rs`, `persona-sanus/src/service.rs` (prescription mutations), `persona-sanus/src/api.rs`.
 - Depends on: 44-AR.
 - Project root: `/Users/sergiobarba/projects/doctor-prescriptions`. All paths and commands below are relative to it.

@@ -6,6 +6,8 @@ mod api_server;
 mod auth;
 #[cfg(feature = "desktop")]
 mod desktop_local;
+#[cfg(feature = "desktop")]
+mod desktop_pdf;
 #[cfg(all(test, feature = "desktop"))]
 mod prescription_cache_authorization_tests;
 #[cfg(all(test, feature = "server"))]
@@ -58,7 +60,7 @@ use crate::ui::{
     ConfirmPanel, DataTable, DetailGrid, DetailItem, DeviceStatusBadge, EmptyState, ErrorText,
     FileField, FilterBar, FormColumns, FormGrid, Hero, HintText, Icon, IconName, ImageLibrary,
     LinkAction, ListRow, LlmExplainLink, LoadingState, LogoLockup, Notice, NoticeTone,
-    NumberedStepCard, PageHeader, PageShell, PillBadge, PrescriptionStatusBadge, RxBlockIndicator,
+    NumberedStepCard, PageHeader, PageShell, PillBadge, PrescriptionStatusBadge,
     SearchField, SectionBand, SectionCard, SectionHeader, SelectField, SurfaceTone, SyncStatus,
     TemplateStatusBadge, TextAreaField, TextField, TrustSecurityRow, VerificationCodeForm,
     VerificationResultCard,
@@ -284,6 +286,14 @@ fn populate_local_cache(profile: &Me) {
         if session_token.is_none() || session_profile.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()) != expected_profile {
             return;
         }
+        if let Ok(config) = http::get_json_typed("/api/pdf/config").await {
+            if let Some(base) = config.get("publicBaseUrl").and_then(Value::as_str) {
+                if desktop_local::get_meta(&mut conn, "session_token").ok().flatten() == session_token
+                    && desktop_local::get_meta(&mut conn, "session_profile").ok().flatten() == session_profile {
+                    let _ = desktop_local::set_meta(&mut conn, "pdf_public_base", &serde_json::json!({"server": http::api_base(), "base": base}).to_string());
+                }
+            }
+        }
         let mut synced = false;
         let settings = api::fetch_clinic_settings().await.ok();
         if let Ok(me) = api::fetch_me().await {
@@ -298,7 +308,6 @@ fn populate_local_cache(profile: &Me) {
                     "timezone": clinic.timezone,
                     "llm_url_template": clinic.llm_url_template,
                     "retention_days": clinic.retention_days.unwrap_or(30),
-                    "rx_block_size": clinic.rx_block_size.unwrap_or(50),
                     "created_at": "1970-01-01T00:00:00Z",
                     "updated_at": "1970-01-01T00:00:00Z",
                 });
@@ -367,25 +376,7 @@ fn populate_local_cache(profile: &Me) {
                 }
             }
         }
-        if let Ok(prescriptions) = api::fetch_prescriptions("", "", "").await {
-            if desktop_local::get_meta(&mut conn, "session_token").ok().flatten() != session_token
-                || desktop_local::get_meta(&mut conn, "session_profile").ok().flatten() != session_profile {
-                return;
-            }
-            for prescription in prescriptions {
-                if desktop_local::get_meta(&mut conn, "session_token").ok().flatten() != session_token
-                    || desktop_local::get_meta(&mut conn, "session_profile").ok().flatten() != session_profile {
-                    return;
-                }
-                if let Ok(detail) = http::get_json_typed(&format!("/api/prescriptions/{}", prescription.id)).await {
-                    if desktop_local::get_meta(&mut conn, "session_token").ok().flatten() != session_token
-                        || desktop_local::get_meta(&mut conn, "session_profile").ok().flatten() != session_profile {
-                        return;
-                    }
-                    let _ = desktop_local::observe_server_draft(&mut conn, &detail);
-                }
-            }
-        }
+        let _ = sync_prescription_cache(&mut conn).await;
         let mut asset_rows: Vec<api::AssetRow> = Vec::new();
         if let Ok(library) = api::fetch_assets().await {
             asset_rows.extend(library.assets);
@@ -437,21 +428,6 @@ fn populate_local_cache(profile: &Me) {
             }
         }
         let _ = desktop_local::set_meta(&mut conn, "image_quota", "1");
-        if let Ok(status) = api::fetch_rx_block_status().await {
-            if let Some(block_id) = status.block_id.as_deref() {
-                let value = serde_json::json!({
-                    "id": block_id,
-                    "clinic_id": clinic_id,
-                    "device_id": status.device_id,
-                    "start_number": status.start_number,
-                    "end_number": status.end_number,
-                    "consumed": status.consumed,
-                    "status": if status.exhausted { "exhausted" } else { "active" },
-                    "created_by": actor_id,
-                });
-                let _ = desktop_local::cache_rx_block_status(&mut conn, &value);
-            }
-        }
         if synced {
             let _ = desktop_local::set_meta(
                 &mut conn,
@@ -470,14 +446,6 @@ fn payload_text(payload: &serde_json::Value, key: &str) -> String {
         .and_then(serde_json::Value::as_str)
         .unwrap_or_default()
         .to_owned()
-}
-
-#[cfg(feature = "desktop")]
-fn payload_number(payload: &serde_json::Value, key: &str) -> i64 {
-    payload
-        .get(key)
-        .and_then(serde_json::Value::as_i64)
-        .unwrap_or_default()
 }
 
 #[cfg(feature = "desktop")]
@@ -548,11 +516,6 @@ async fn replay_outbox_row(operation: &str, payload: &serde_json::Value) -> Resu
 async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<Value, http::RequestError> {
     let id = payload_text(payload, "prescriptionId");
     let path = format!("/api/prescriptions/{id}");
-    if matches!(operation, "sign_prescription" | "supersede_prescription")
-        && payload.get("issuedSnapshot").filter(|value| !value.is_null()).is_none()
-    {
-        return Err(http::RequestError::Response("La emisión pendiente no tiene una instantánea histórica fiable. Conserva el ejemplar impreso y resuelve esta operación sin reconstruirla con datos actuales.".to_owned()));
-    }
     let fields = || serde_json::json!({
         "diagnosis": payload_text(payload, "diagnosis"),
         "validity": payload_text(payload, "validity"),
@@ -601,33 +564,8 @@ async fn replay_prescription_outbox(operation: &str, payload: &Value) -> Result<
             &format!("{path}/items/reorder"),
             serde_json::json!({"itemIds":payload.get("itemIds"),"expectedRevision":payload.get("expectedRevision"),"operationId":payload.get("operationId")})
         ).await?,
-        "sign_prescription" => http::post_json_typed(&format!("{path}/sign"), serde_json::json!({
-            "acknowledgeWarnings": true,
-            "expectedRevision": payload.get("expectedRevision"),
-            "rxNumber": payload_number(payload, "rxNumber"),
-            "rxBlockId": payload_text(payload, "rxBlockId"),
-            "issuedSnapshot": payload.get("issuedSnapshot"),
-            "signedAt": payload.get("signedAt")
-        })).await?,
-        "void_prescription" => http::post_json_typed(&format!("{path}/void"), serde_json::json!({
-            "voidReason": payload_text(payload, "voidReason")
-        })).await?,
-        "supersede_prescription" => http::post_json_typed(&format!("{path}/supersede"), serde_json::json!({
-            "clientId": payload_text(payload, "clientId"),
-            "newPrescriptionId": payload_text(payload, "newPrescriptionId"),
-            "acknowledgeWarnings": true,
-            "rxNumber": payload_number(payload, "rxNumber"),
-            "rxBlockId": payload_text(payload, "rxBlockId"),
-            "issuedSnapshot": payload.get("issuedSnapshot"),
-            "signedAt": payload.get("signedAt")
-        })).await?,
         _ => return Err(http::RequestError::Response(format!("Operación desconocida: {operation}"))),
     };
-    if matches!(operation, "sign_prescription" | "supersede_prescription") {
-        let mut conn = desktop_local::open_local_db().map_err(http::RequestError::Response)?;
-        desktop_local::apply_issued_snapshot_reconciliation(&mut conn, payload, &value)
-            .map_err(http::RequestError::Response)?;
-    }
     serde_json::from_value::<api::Prescription>(value.clone())
         .map_err(|_| http::RequestError::Response("No se pudo leer la receta.".to_owned()))?;
     Ok(value)
@@ -662,7 +600,6 @@ async fn drain_outbox() {
         Ok(conn) => conn,
         Err(_) => return,
     };
-    let _ = reconcile_recovery_numbers().await;
     let rows = desktop_local::pending_outbox_rows(&mut conn).unwrap_or_default();
     let mut blocked_prescriptions = std::collections::HashSet::new();
     for row in rows {
@@ -769,43 +706,57 @@ fn sync_cursor() -> i64 {
 }
 
 #[cfg(feature = "desktop")]
-async fn refresh_sync_cache(cursor: i64) {
-    let mut conn = match desktop_local::open_local_db() {
-        Ok(conn) => conn,
-        Err(_) => return,
+async fn sync_prescription_cache(conn: &mut diesel::sqlite::SqliteConnection) -> Result<(), String> {
+    let session = desktop_local::get_meta(conn, "session_token")?.ok_or("Sesión no disponible.")?;
+    let same_session = |conn: &mut _| {
+        desktop_local::get_meta(conn, "session_token").ok().flatten().as_deref() == Some(session.as_str())
     };
-    let _ = desktop_local::set_meta(&mut conn, "sync_cursor", &cursor.to_string());
-    if let Ok(status) = api::fetch_rx_block_status().await {
-        if let Some(block_id) = status.block_id.as_deref() {
-            let clinic_id = desktop_local::rx_block_clinic_id(&mut conn, block_id)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            let value = serde_json::json!({
-                "id": block_id,
-                "clinic_id": clinic_id,
-                "device_id": status.device_id,
-                "start_number": status.start_number,
-                "end_number": status.end_number,
-                "consumed": status.consumed,
-                "status": if status.exhausted { "exhausted" } else { "active" },
-                "created_by": "",
-            });
-            let _ = desktop_local::cache_rx_block_status(&mut conn, &value);
+    let rows = api::fetch_prescriptions("", "", "").await.map_err(|error| error.to_string())?;
+    let mut assets: std::collections::HashSet<_> =
+        desktop_local::cached_asset_ids(conn)?.into_iter().collect();
+    for row in rows {
+        let detail = match http::get_json_typed(&format!("/api/prescriptions/{}", row.id)).await {
+            Ok(detail) => detail,
+            Err(http::RequestError::Network(error)) => return Err(error),
+            Err(_) => continue,
+        };
+        if !same_session(conn) { return Err("La sesión cambió durante la sincronización.".to_owned()); }
+        desktop_local::observe_server_draft(conn, &detail)?;
+        if let Some(pinned) = detail.pointer("/issuedSnapshot/assets").and_then(Value::as_array) {
+            for pin in pinned {
+                let (Some(id), Some(sha)) = (pin["id"].as_str(), pin["sha256"].as_str()) else { continue; };
+                if assets.contains(id) { continue; }
+                if let Ok(asset) = http::get_json_typed(&format!("/api/assets/{id}/url")).await {
+                    if let Some(url) = asset.get("url").and_then(Value::as_str) {
+                        if let Ok(bytes) = http::get_bytes(url).await {
+                            if !same_session(conn) { return Err("La sesión cambió durante la sincronización.".to_owned()); }
+                            if desktop_local::cache_image(conn, id, &bytes, sha).is_ok() {
+                                assets.insert(id.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
-    let _ = desktop_local::set_meta(
-        &mut conn,
-        "last_synced_at",
-        &chrono::Utc::now().to_rfc3339(),
-    );
+    if !same_session(conn) { return Err("La sesión cambió durante la sincronización.".to_owned()); }
+    desktop_local::evict_expired(conn).map(|_| ())
+}
+
+#[cfg(feature = "desktop")]
+async fn refresh_sync_cache(cursor: i64) {
+    let Ok(mut conn) = desktop_local::open_local_db() else { return; };
+    if sync_prescription_cache(&mut conn).await.is_ok() {
+        let _ = desktop_local::set_meta(&mut conn, "sync_cursor", &cursor.to_string());
+        let _ = desktop_local::set_meta(&mut conn, "last_synced_at", &chrono::Utc::now().to_rfc3339());
+    }
 }
 
 #[cfg(feature = "desktop")]
 async fn poll_sync_state() {
     let cursor = sync_cursor();
     if let Ok(state) = api::fetch_sync_state(cursor).await {
-        refresh_sync_cache(state.cursor).await;
+        if state.cursor != cursor { refresh_sync_cache(state.cursor).await; }
     }
 }
 
@@ -823,15 +774,17 @@ async fn run_sse_once() -> Result<(), String> {
             return Ok(());
         };
         buffer.push_str(&String::from_utf8_lossy(&chunk));
+        let mut cursor = None;
         while let Some(position) = buffer.find('\n') {
             let line = buffer[..position].trim_end().to_owned();
             buffer.drain(..=position);
             if let Some(data) = line.strip_prefix("data: ") {
                 if let Ok(event) = serde_json::from_str::<api::SyncEvent>(data) {
-                    refresh_sync_cache(event.cursor).await;
+                    cursor = Some(event.cursor);
                 }
             }
         }
+        if let Some(cursor) = cursor { refresh_sync_cache(cursor).await; }
     }
 }
 
@@ -842,45 +795,16 @@ fn start_sync_loop() {
     }
     spawn(async move {
         loop {
-            match run_sse_once().await {
-                Ok(()) => {}
-                Err(_) => {
-                    poll_sync_state().await;
-                    tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                }
-            }
+            drain_outbox().await;
+            poll_sync_state().await;
+            let _ = run_sse_once().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
 }
 
 #[cfg(not(feature = "desktop"))]
 fn populate_local_cache(_profile: &Me) {}
-
-#[cfg(feature = "desktop")]
-fn sign_prescription_offline(
-    prescription: &api::Prescription,
-    profile: &Me,
-) -> Result<api::Prescription, String> {
-    let mut conn = desktop_local::open_local_db()?;
-    let doctor_id = profile
-        .doctor
-        .as_ref()
-        .map(|doctor| doctor.id.clone())
-        .ok_or_else(|| "El perfil no tiene ficha de médico.".to_owned())?;
-    let actor_id = profile.profile.id.clone();
-    let device_id = crate::device::device_id();
-    desktop_local::offline_sign(
-        &mut conn,
-        &prescription.id,
-        &device_id,
-        &doctor_id,
-        &actor_id,
-    )?;
-    let mut found = desktop_local::get_prescription(&mut conn, &prescription.id)?
-        .ok_or("Receta no encontrada en la caché local.")?;
-    found["items"] = serde_json::json!(desktop_local::local_prescription_items(&mut conn, &prescription.id)?);
-    serde_json::from_value(found).map_err(|_| "No se pudo leer la receta firmada.".to_owned())
-}
 
 #[cfg(feature = "desktop")]
 fn update_prescription_offline(
@@ -975,37 +899,101 @@ fn upsert_prescription_item_offline(
     Ok(())
 }
 
-async fn sign_prescription_dispatch(
-    id: &str,
-    acknowledge_warnings: bool,
-    fallback: Option<(api::Prescription, Me)>,
-) -> Result<api::Prescription, String> {
-    if http::is_server_reachable().await {
-        let revision = fallback.as_ref().map(|(prescription, _)| prescription.revision)
-            .ok_or_else(|| "Vuelve a abrir la receta antes de firmar.".to_owned())?;
-        #[cfg(feature = "desktop")]
-        {
-            let mut conn = desktop_local::open_local_db()?;
-            if desktop_local::draft_conflict_state(&mut conn, id)?.is_some_and(|state| {
-                matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "legacy_review" | "resolving" | "recovery"))
-            }) {
-                return Err("Resuelve el conflicto y revisa el borrador antes de firmar.".to_owned());
-            }
-            reconcile_recovery_numbers().await?;
-        }
-        return api::sign_prescription(id, acknowledge_warnings, revision).await;
+#[cfg(feature = "desktop")]
+fn draft_issue_blocked(id: &str) -> Result<bool, String> {
+    let mut conn = desktop_local::open_local_db()?;
+    desktop_local::has_unacknowledged_draft_changes(&mut conn, id)
+}
+
+#[cfg(not(feature = "desktop"))]
+fn draft_issue_blocked(_id: &str) -> Result<bool, String> { Ok(false) }
+
+fn issue_result_message(error: &http::RequestError) -> String {
+    match error {
+        http::RequestError::Network(_) =>
+            "No se pudo confirmar la emisión. Vuelve a consultar el estado de la receta.".to_owned(),
+        _ => error.to_string(),
     }
-    #[cfg(feature = "desktop")]
-    {
-        let Some((prescription, profile)) = fallback else {
-            return Err("Sin conexión.".to_owned());
+}
+
+#[component]
+fn IssueActions(
+    id: String,
+    revision: Option<i64>,
+    online: bool,
+    #[props(default)] busy: bool,
+    #[props(default)] replacement: bool,
+    on_issued: EventHandler<api::Prescription>,
+    on_message: EventHandler<String>,
+) -> Element {
+    let mut signing = use_signal(|| false);
+    let mut needs_ack = use_signal(|| false);
+    let mut unconfirmed = use_signal(|| None::<(i64, bool)>);
+    let mut replacement_key = use_signal(|| None::<String>);
+    use_effect(use_reactive((&id,), move |_| {
+        needs_ack.set(false);
+        unconfirmed.set(None);
+        replacement_key.set(None);
+    }));
+    let blocked = draft_issue_blocked(&id).unwrap_or(true);
+    let disabled = !online || blocked || busy || signing() || revision.is_none();
+    let mut dispatch = move |acknowledge: bool| {
+        if disabled || signing() { return; }
+        let Ok(false) = draft_issue_blocked(&id) else {
+            on_message.call("Sincroniza el borrador y resuelve los conflictos antes de emitir.".to_owned());
+            return;
         };
-        return sign_prescription_offline(&prescription, &profile);
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        let _ = fallback;
-        Err("Sin conexión.".to_owned())
+        let Some(request) = unconfirmed().or(revision.map(|revision| (revision, acknowledge))) else { return; };
+        signing.set(true);
+        on_message.call(String::new());
+        let id = id.clone();
+        let key = if replacement {
+            let key = replacement_key().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            replacement_key.set(Some(key.clone()));
+            Some(key)
+        } else { None };
+        spawn(async move {
+            let result = match key {
+                Some(key) => api::supersede_prescription(&id, &key, request.1, Some(request.0)).await,
+                None => api::sign_prescription(&id, request.1, Some(request.0)).await,
+            };
+            match result {
+                Ok(issued) => {
+                    needs_ack.set(false);
+                    unconfirmed.set(None);
+                    on_issued.call(issued);
+                }
+                Err(error) => {
+                    unconfirmed.set(matches!(error, http::RequestError::Network(_)).then_some(request));
+                    needs_ack.set(error.message().contains("variables desconocidas"));
+                    on_message.call(issue_result_message(&error));
+                }
+            }
+            signing.set(false);
+        });
+    };
+    let mut acknowledge = dispatch.clone();
+    rsx! {
+        Button {
+            variant: if replacement { ButtonVariant::Secondary } else { ButtonVariant::Primary },
+            disabled,
+            loading: signing(),
+            onclick: move |_| dispatch(false),
+            if signing() { "Firmando..." } else if unconfirmed().is_some() { "Confirmar emisión" } else if replacement { "Reemplazar (corrección)" } else { "Firmar y emitir" }
+        }
+        if needs_ack() {
+            Button {
+                variant: ButtonVariant::Secondary,
+                disabled,
+                onclick: move |_| acknowledge(true),
+                "Firmar reconociendo las advertencias"
+            }
+        }
+        if !online {
+            HintText { text: "Conéctate para emitir esta receta.".to_owned() }
+        } else if blocked {
+            HintText { text: "Sincroniza el borrador y resuelve los conflictos antes de emitir.".to_owned() }
+        }
     }
 }
 #[cfg(feature = "desktop")]
@@ -1394,89 +1382,6 @@ async fn publish_template_dispatch(
     }
 }
 
-#[cfg(feature = "desktop")]
-fn void_prescription_offline(
-    prescription: &api::Prescription,
-    profile: &Me,
-    reason: &str,
-) -> Result<api::Prescription, String> {
-    let mut conn = desktop_local::open_local_db()?;
-    desktop_local::offline_void(&mut conn, &prescription.id, reason, &profile.profile.id)?;
-    let mut voided = prescription.clone();
-    voided.status = "voided".to_owned();
-    voided.voided_at = Some(chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
-    voided.void_reason = Some(reason.trim().to_owned());
-    Ok(voided)
-}
-
-async fn void_prescription_dispatch(
-    id: &str,
-    reason: &str,
-    fallback: Option<(api::Prescription, Me)>,
-) -> Result<api::Prescription, String> {
-    if http::is_server_reachable().await {
-        return api::void_prescription(id, reason).await;
-    }
-    #[cfg(feature = "desktop")]
-    {
-        let Some((prescription, profile)) = fallback else {
-            return Err("Sin conexión.".to_owned());
-        };
-        return void_prescription_offline(&prescription, &profile, reason);
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        let _ = fallback;
-        Err("Sin conexión.".to_owned())
-    }
-}
-
-#[cfg(feature = "desktop")]
-fn supersede_prescription_offline(
-    prescription: &api::Prescription,
-    profile: &Me,
-) -> Result<api::Prescription, String> {
-    let mut conn = desktop_local::open_local_db()?;
-    let doctor_id = profile
-        .doctor
-        .as_ref()
-        .map(|doctor| doctor.id.clone())
-        .ok_or_else(|| "El perfil no tiene ficha de médico.".to_owned())?;
-    let actor_id = profile.profile.id.clone();
-    let device_id = crate::device::device_id();
-    let result = desktop_local::offline_supersede(
-        &mut conn,
-        &prescription.id,
-        &device_id,
-        &doctor_id,
-        &actor_id,
-    )?;
-    let mut found = desktop_local::get_prescription(&mut conn, &result.id)?
-        .ok_or("Receta no encontrada en la caché local.")?;
-    found["items"] = serde_json::json!(desktop_local::local_prescription_items(&mut conn, &result.id)?);
-    serde_json::from_value(found).map_err(|_| "No se pudo leer la corrección firmada.".to_owned())
-}
-
-async fn supersede_prescription_dispatch(
-    id: &str,
-    fallback: Option<(api::Prescription, Me)>,
-) -> Result<api::Prescription, String> {
-    if http::is_server_reachable().await {
-        return api::supersede_prescription(id).await;
-    }
-    #[cfg(feature = "desktop")]
-    {
-        let Some((prescription, profile)) = fallback else {
-            return Err("Sin conexión.".to_owned());
-        };
-        return supersede_prescription_offline(&prescription, &profile);
-    }
-    #[cfg(not(feature = "desktop"))]
-    {
-        let _ = fallback;
-        Err("Sin conexión.".to_owned())
-    }
-}
 #[component]
 fn App() -> Element {
     let mut user = use_signal(|| None::<SessionUser>);
@@ -1529,16 +1434,33 @@ fn App() -> Element {
         });
     });
 
-    #[cfg(not(feature = "desktop"))]
-    let stylesheet = rsx! { document::Link { rel: "stylesheet", href: MAIN_CSS } };
     #[cfg(feature = "desktop")]
-    let stylesheet = rsx! { document::Style { "{MAIN_CSS}" } };
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if user.peek().is_some() {
+                let status = probe_sync_status().await;
+                if *sync.peek() != status { sync.set(status); }
+            }
+        }
+    });
 
-    rsx! {
+    #[cfg(not(feature = "desktop"))]
+    let head = rsx! {
+        link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
+        link { rel: "icon", r#type: "image/svg+xml", href: FAVICON_SVG }
+        link { rel: "stylesheet", href: MAIN_CSS }
+    };
+    #[cfg(feature = "desktop")]
+    let head = rsx! {
         document::Title { "intermed.ec" }
         document::Link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
         document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON_SVG }
-        {stylesheet}
+        document::Style { "{MAIN_CSS}" }
+    };
+
+    rsx! {
+        {head}
         Router::<Route> {}
     }
 }
@@ -2681,7 +2603,6 @@ fn Dashboard() -> Element {
             if show_sync {
                 SectionCard { title: "Sincronización".to_owned(), description: None,
                     div { class: "ui-stack",
-                        Badge { tone: BadgeTone::Cream, "Provisional" }
                         span { "{status.label()}" }
                             Link {
                                 class: "ui-sync-link",
@@ -6206,6 +6127,7 @@ fn TemplatePreview(id: String) -> Element {
             }
             div { class: "ui-preview-canvas",
                 forms::A4Preview {
+                    sample: true,
                     doc_json: effective_doc,
                     values: forms::sample_values(),
                     margin_mm: effective_margin,
@@ -6408,17 +6330,18 @@ fn Prescriptions(status: Option<String>) -> Element {
         .into_iter()
         .filter(|row| search.is_empty() || row.patient_name.to_lowercase().contains(&search))
         .collect::<Vec<_>>();
+    #[cfg(not(feature = "desktop"))]
     let retention_days = profile
         .clinic
         .as_ref()
         .and_then(|clinic| clinic.retention_days)
         .unwrap_or(30);
-    #[cfg(feature = "desktop")]
-    let desktop_offline = !sync().online;
     #[cfg(not(feature = "desktop"))]
     let desktop_offline = false;
     let selected_view = status();
+    #[cfg(not(feature = "desktop"))]
     let local_view = selected_view == "pending_sync" || selected_view == "failed";
+    #[cfg(not(feature = "desktop"))]
     let is_expired = |row: &api::Prescription| -> bool {
         if local_view || !desktop_offline {
             return false;
@@ -6539,7 +6462,7 @@ fn Prescriptions(status: Option<String>) -> Element {
                             badge: Some(rsx! {
                                 PrescriptionStatusBadge { status: row.status.clone() }
                                 if selected_view == "pending_sync" {
-                                    Badge { tone: BadgeTone::Cream, "Provisional · PENDIENTE DE SINCRONIZACIÓN" }
+                                    Badge { tone: BadgeTone::Cream, "PENDIENTE DE SINCRONIZACIÓN" }
                                 }
                             }),
                             ButtonLink {
@@ -6550,6 +6473,11 @@ fn Prescriptions(status: Option<String>) -> Element {
                                 "Abrir"
                             }
                             if matches!(row.status.as_str(), "signed" | "superseded" | "voided") {
+                                {
+                                    #[cfg(feature = "desktop")]
+                                    rsx! { desktop_pdf::DesktopPdfActions { id: row.id.clone() } }
+                                    #[cfg(not(feature = "desktop"))]
+                                    rsx! {
                                 if is_expired(&row) {
                                     a {
                                         class: "ui-button ui-button--secondary",
@@ -6580,6 +6508,8 @@ fn Prescriptions(status: Option<String>) -> Element {
                                         rel: Some("noopener noreferrer".to_owned()),
                                         extra_class: String::new(),
                                         "Imprimir"
+                                    }
+                                }
                                     }
                                 }
                             }
@@ -7207,7 +7137,7 @@ fn offline_preview_variables(
     patient: Option<&Value>,
     clinic: Option<&Value>,
     profile: &Me,
-    issued_at: &str,
+    created_at: &str,
     medications: &[forms::MedicationBlock],
 ) -> Vec<api::PreviewVariable> {
     use chrono::Datelike;
@@ -7220,22 +7150,12 @@ fn offline_preview_variables(
             .to_owned()
     };
     let ecuador = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
-    let issued = chrono::DateTime::parse_from_rfc3339(issued_at)
-        .ok()
-        .map(|moment| moment.with_timezone(&ecuador));
-    let date = issued
-        .as_ref()
-        .map(|moment| moment.format("%d-%m-%Y").to_string())
-        .unwrap_or_else(|| issued_at.to_owned());
-    let time = issued
-        .as_ref()
-        .map(|moment| moment.format("%H:%M").to_string())
-        .unwrap_or_else(|| issued_at.to_owned());
     let birth = patient
         .and_then(|row| row.get("birthDate"))
         .and_then(Value::as_str)
         .and_then(|value| chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d").ok());
-    let on = chrono::NaiveDate::parse_from_str(&date, "%d-%m-%Y").ok();
+    let on = chrono::DateTime::parse_from_rfc3339(created_at)
+        .ok().map(|moment| moment.with_timezone(&ecuador).date_naive());
     let ages = birth
         .zip(on)
         .filter(|(birth, on)| birth <= on)
@@ -7271,11 +7191,6 @@ fn offline_preview_variables(
                 .join(" · ")
         })
         .unwrap_or_default();
-    let number = prescription
-        .get("rxNumber")
-        .and_then(Value::as_i64)
-        .map(|number| format!("{number:06}"))
-        .unwrap_or_else(|| "PENDIENTE".to_owned());
     let recetario = field(Some(prescription), "recetarioType");
     let validity = prescription
         .get("validityDays")
@@ -7345,9 +7260,9 @@ fn offline_preview_variables(
         ),
         ("clinic.address", field(clinic, "address")),
         ("clinic.phone", field(clinic, "phone")),
-        ("prescription.number", number),
-        ("prescription.date", date),
-        ("prescription.time", time),
+        ("prescription.number", String::new()),
+        ("prescription.date", String::new()),
+        ("prescription.time", String::new()),
         (
             "prescription.recetario_type",
             if recetario.trim().is_empty() {
@@ -7388,142 +7303,47 @@ fn offline_preview_variables(
 
 #[cfg(feature = "desktop")]
 fn build_local_preview(
-    mut conn: &mut diesel::sqlite::SqliteConnection,
-    load_id: &str,
-    current_profile: &Me,
+    conn: &mut diesel::sqlite::SqliteConnection,
+    id: &str,
+    profile: &Me,
 ) -> Result<Option<api::PrescriptionPreview>, String> {
-    let Some(found) = desktop_local::get_prescription(&mut conn, load_id)? else {
-        return Ok(None);
-    };
-    if found.get("status").and_then(Value::as_str) != Some("draft") {
+    let Some(found) = desktop_local::get_prescription(conn, id)? else { return Ok(None); };
+    if found["status"].as_str() != Some("draft") {
         return desktop_local::issued_snapshot_preview(conn, &found).map(Some);
     }
-                            let status = found
-                                .get("status")
-                                .and_then(Value::as_str)
-                                .unwrap_or("draft")
-                                .to_owned();
-                            let rx_number = found
-                                .get("rxNumber")
-                                .and_then(Value::as_i64)
-                                .map(|value| value as i32);
-                            let version_id = found
-                                .get("templateVersionId")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
-                            let version =
-                                desktop_local::get_template_version(&mut conn, &version_id)
-                                    .ok()
-                                    .flatten();
-                            let doc_json = version
-                                .as_ref()
-                                .and_then(|version| version.get("docJson"))
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                                .unwrap_or_else(forms::default_document_json);
-                            let margin_mm = forms::template_theme_margin(
-                                version
-                                    .as_ref()
-                                    .and_then(|version| version.get("theme"))
-                                    .and_then(Value::as_str),
-                            );
-                            let patient_id = found
-                                .get("patientId")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_owned();
-                            let patient = desktop_local::list_patients(&mut conn)
-                                .ok()
-                                .unwrap_or_default()
-                                .into_iter()
-                                .find(|patient| {
-                                    patient.get("id").and_then(Value::as_str)
-                                        == Some(patient_id.as_str())
-                                });
-                            let clinic =
-                                found
-                                    .get("clinicId")
-                                    .and_then(Value::as_str)
-                                    .and_then(|id| {
-                                        desktop_local::get_clinic(&mut conn, id).ok().flatten()
-                                    });
-                            let issued_at = found
-                                .get("signedAt")
-                                .and_then(Value::as_str)
-                                .or_else(|| found.get("createdAt").and_then(Value::as_str))
-                                .unwrap_or_default()
-                                .to_owned();
-                            let medications: Vec<forms::MedicationBlock> =
-                                desktop_local::local_prescription_items(&mut conn, &load_id)
-                                    .ok()
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .map(|item| forms::MedicationBlock {
-                                        name: item
-                                            .get("medName")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        dose: item
-                                            .get("dose")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        route: item
-                                            .get("route")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        frequency: item
-                                            .get("frequency")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        duration: item
-                                            .get("duration")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        quantity: item
-                                            .get("quantity")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                        quantity_number: item
-                                            .get("quantityNumber")
-                                            .and_then(Value::as_i64)
-                                            .map(|value| value as i32),
-                                        notes: item
-                                            .get("notes")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                    })
-                                    .collect();
-                            let variables = offline_preview_variables(
-                                &found,
-                                patient.as_ref(),
-                                clinic.as_ref(),
-                                &current_profile,
-                                &issued_at,
-                                &medications,
-                            );
-                            let local_preview = api::PrescriptionPreview {
-                                id: load_id.to_owned(),
-                                status,
-                                rx_number,
-                                verification_code: None,
-                                issued_at,
-                                provisional: true,
-                                doc_json,
-                                margin_mm,
-                                variables,
-                                medications,
-                                qr_data_url: None,
-                                image_sources: Vec::new(),
-                            };
-    Ok(Some(local_preview))
+    let unavailable = "El borrador no está completo en la caché. Conéctate para actualizarlo.";
+    let version_id = found["templateVersionId"].as_str().ok_or(unavailable)?;
+    let version = desktop_local::get_template_version(conn, version_id)?.ok_or(unavailable)?;
+    let doc_json = version["docJson"].as_str().ok_or(unavailable)?.to_owned();
+    let margin_mm = forms::template_theme_margin(version["theme"].as_str());
+    let patient_id = found["patientId"].as_str().ok_or(unavailable)?;
+    let patient = desktop_local::list_patients(conn)?.into_iter()
+        .find(|patient| patient["id"].as_str() == Some(patient_id)).ok_or(unavailable)?;
+    let clinic = match found["clinicId"].as_str() {
+        Some(id) => desktop_local::get_clinic(conn, id)?,
+        None => None,
+    };
+    let medications: Vec<_> = desktop_local::local_prescription_items(conn, id)?.into_iter().map(|item| {
+        let text = |key: &str| item[key].as_str().unwrap_or_default().to_owned();
+        forms::MedicationBlock {
+            name: text("medName"), dose: text("dose"), route: text("route"),
+            frequency: text("frequency"), duration: text("duration"), quantity: text("quantity"),
+            quantity_number: item["quantityNumber"].as_i64().map(|value| value as i32),
+            notes: text("notes"),
+        }
+    }).collect();
+    let variables = offline_preview_variables(&found, Some(&patient), clinic.as_ref(), profile,
+        found["createdAt"].as_str().unwrap_or_default(), &medications);
+    Ok(Some(api::PrescriptionPreview {
+        id: id.to_owned(),
+        status: "draft".to_owned(),
+        rx_number: None,
+        verification_code: None,
+        issued_at: String::new(),
+        doc_json, margin_mm, variables, medications,
+        qr_data_url: None,
+        image_sources: Vec::new(),
+    }))
 }
 
 #[component]
@@ -7531,17 +7351,16 @@ fn PrescriptionPreview(id: String) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
-    let mut sync = use_context::<Signal<SyncStatus>>();
+    let sync = use_context::<Signal<SyncStatus>>();
     let navigator = use_navigator();
     let mut preview = use_signal(|| None::<api::PrescriptionPreview>);
     let mut prescription = use_signal(|| None::<api::Prescription>);
     let mut message = use_signal(String::new);
-    let mut signing = use_signal(|| false);
-    let mut needs_ack = use_signal(|| false);
-    let mut hint_text = use_signal(String::new);
+    #[cfg(feature = "desktop")]
+    let mut local = use_signal(|| false);
     let prescription_id = id.clone();
 
-    use_effect(move || {
+    use_effect(use_reactive((&prescription_id,), move |(load_id,)| {
         if !checked() {
             return;
         }
@@ -7555,49 +7374,68 @@ fn PrescriptionPreview(id: String) -> Element {
         if !current_profile.can_read_prescriptions() {
             return;
         }
-        let load_id = prescription_id.clone();
+        let _ = sync();
         spawn(async move {
-            match api::fetch_prescription(&load_id).await {
-                Ok(found) => prescription.set(Some(found)),
-                Err(_error) => {
-                #[cfg(feature = "desktop")]
-                if let Ok(mut conn) = open_cache_for_network_error(&_error).await {
-                    if let Ok(Some(found)) = desktop_local::get_prescription(&mut conn, &load_id) {
-                        if let Ok(parsed) = serde_json::from_value(found) {
-                            prescription.set(Some(parsed));
+            let detail = api::fetch_prescription(&load_id).await;
+            match detail {
+                Ok(found) => {
+                    #[cfg(feature = "desktop")]
+                    if found.status == "draft" && draft_issue_blocked(&load_id).unwrap_or(true) {
+                        let result = desktop_local::open_local_db()
+                            .and_then(|mut conn| build_local_preview(&mut conn, &load_id, &current_profile));
+                        match result {
+                            Ok(Some(draft)) => { local.set(true); preview.set(Some(draft)); message.set(String::new()); }
+                            Ok(None) => { preview.set(None); message.set("Borrador no disponible en la caché.".to_owned()); }
+                            Err(error) => { preview.set(None); message.set(error); }
                         }
+                        prescription.set(Some(found));
+                        return;
                     }
+                    prescription.set(Some(found));
                 }
-                }
-            }
-            match api::fetch_prescription_preview(&load_id).await {
-                Ok(found) => preview.set(Some(found)),
                 Err(error) => {
                     #[cfg(feature = "desktop")]
                     if let Ok(mut conn) = open_cache_for_network_error(&error).await {
                         match build_local_preview(&mut conn, &load_id, &current_profile) {
-                            Ok(Some(local_preview)) => {
-                                preview.set(Some(local_preview));
+                            Ok(Some(found)) => {
+                                local.set(true);
+                                preview.set(Some(found));
+                                prescription.set(None);
                                 message.set(String::new());
-                            }
-                            Err(local_error) => {
-                                message.set(local_error);
                                 return;
                             }
                             Ok(None) => {}
+                            Err(error) => { preview.set(None); message.set(error); return; }
                         }
                     }
-                    if preview().is_none() {
-                        message.set(if error.message().is_empty() {
-                            "No se pudo cargar la vista previa.".to_owned()
-                        } else {
-                            error.to_string()
-                        });
+                    preview.set(None);
+                    message.set(error.to_string());
+                    return;
+                }
+            }
+            match api::fetch_prescription_preview(&load_id).await {
+                Ok(found) => {
+                    #[cfg(feature = "desktop")]
+                    local.set(false);
+                    preview.set(Some(found));
+                    message.set(String::new());
+                }
+                Err(error) => {
+                    #[cfg(feature = "desktop")]
+                    if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                        if let Ok(Some(found)) = build_local_preview(&mut conn, &load_id, &current_profile) {
+                            local.set(true);
+                            preview.set(Some(found));
+                            message.set(String::new());
+                            return;
+                        }
                     }
+                    preview.set(None);
+                    message.set(error.to_string());
                 }
             }
         });
-    });
+    }));
 
     if !checked() || user().is_none() {
         return rsx! {
@@ -7649,11 +7487,17 @@ fn PrescriptionPreview(id: String) -> Element {
         };
     };
     let is_draft = current.status == "draft";
-    let can_sign = is_draft && profile.can_sign_prescriptions();
-    let profile_for_ack = profile.clone();
+    let can_sign = is_draft && profile.can_sign_prescriptions() && prescription().is_none_or(|found| {
+        found.doctor_id.as_ref().is_none_or(|owner| profile.doctor.as_ref().is_some_and(|doctor| &doctor.id == owner))
+    });
+    let online = sync().online;
+    #[cfg(feature = "desktop")]
+    let draft_copy = is_draft && (!online || local());
+    #[cfg(not(feature = "desktop"))]
+    let draft_copy = false;
     let subtitle = {
         let status_label = match current.status.as_str() {
-            "draft" | "signed" | "superseded" | "voided" | "pending_sync" => {
+            "draft" | "signed" | "superseded" | "voided" => {
                 prescription_status_label(&current.status).to_owned()
             }
             _ => "Desconocida".to_owned(),
@@ -7662,7 +7506,7 @@ fn PrescriptionPreview(id: String) -> Element {
         if let Some(number) = current.rx_number {
             parts.push(format!("No. {number}"));
         }
-        parts.push(current.issued_at.clone());
+        if !current.issued_at.is_empty() { parts.push(current.issued_at.clone()); }
         parts.join(" · ")
     };
     let patient_name = current
@@ -7676,26 +7520,24 @@ fn PrescriptionPreview(id: String) -> Element {
         .iter()
         .map(|variable| (variable.key.clone(), variable.value.clone()))
         .collect();
-    let image_sources: Vec<(String, String)> = current
-        .image_sources
-        .iter()
-        .map(|source| (source.asset_id.clone(), source.data_url.clone()))
-        .collect();
+    let image_sources = if draft_copy { Vec::new() } else {
+        current.image_sources.iter().map(|source| (source.asset_id.clone(), source.data_url.clone())).collect()
+    };
     let meta = forms::DocumentMeta {
         verification_code: current.verification_code.clone(),
         rx_number: current.rx_number,
-        issued_at: Some(current.issued_at.clone()),
-        provisional: current.provisional,
+        issued_at: (!current.issued_at.is_empty()).then(|| current.issued_at.clone()),
+        draft_copy,
         qr_data_url: current.qr_data_url.clone(),
     };
+    #[cfg(not(feature = "desktop"))]
     let pdf_url = format!("/api/prescriptions/{}/pdf", current.id);
-    let preview_id = current.id.clone();
-    let pdf_doc = current.doc_json.clone();
-    let pdf_values = values.clone();
-    let pdf_meds = current.medications.clone();
-    let pdf_rx = current.rx_number;
-    let pdf_issued = current.issued_at.clone();
-    let pdf_margin = current.margin_mm;
+    #[cfg(feature = "desktop")]
+    let draft_pdf = draft_copy.then(|| pdf::PdfInput {
+        doc_json: current.doc_json.clone(), values: values.clone(), medications: current.medications.clone(),
+        assets: Vec::new(), margin_mm: current.margin_mm, rx_number: None, issued_at: None,
+        mode: pdf::RenderMode::Draft, title: "Borrador-receta".to_owned(),
+    });
 
     rsx! {
         PageShell { id: "prescriptions-page".to_owned(),
@@ -7712,75 +7554,36 @@ fn PrescriptionPreview(id: String) -> Element {
             }
             ActionRow {
                 if can_sign {
-                    Button {
-                        variant: ButtonVariant::Primary,
-                        disabled: signing(),
-                        loading: signing(),
-                        onclick: {
-                            let preview_id = preview_id.clone();
-                            move |_| {
-                                if signing() {
-                                    return;
+                    IssueActions {
+                        id: current.id.clone(),
+                        revision: prescription().and_then(|found| found.revision),
+                        online,
+                        on_message: move |text| message.set(text),
+                        on_issued: move |issued: api::Prescription| {
+                            let id = issued.id.clone();
+                            prescription.set(Some(issued));
+                            preview.set(None);
+                            spawn(async move {
+                                match api::fetch_prescription_preview(&id).await {
+                                    Ok(found) => preview.set(Some(found)),
+                                    Err(error) => message.set(error.to_string()),
                                 }
-                                signing.set(true);
-                                        needs_ack.set(false);
-                                        let preview_id = preview_id.clone();
-                                        let offline = prescription()
-                                            .map(|found| (found, profile.clone()));
-                                        spawn(async move {
-                                            match sign_prescription_dispatch(
-                                                &preview_id, false, offline,
-                                            )
-                                            .await
-                                            {
-                                                Ok(signed) => {
-                                                    signing.set(false);
-                                                    sync.set(probe_sync_status().await);
-                                                    prescription.set(Some(signed));
-                                                }
-                                                Err(error) => {
-                                                    signing.set(false);
-                                                    if error.contains("variables desconocidas") {
-                                                        needs_ack.set(true);
-                                                    }
-                                                    message.set(error);
-                                                }
-                                            }
-                                        });
-                                    }
-                                },
-                                if signing() { "Firmando..." } else { "Firmar y emitir" }
-                            }
-                            if needs_ack() {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    onclick: {
-                                        let preview_id = preview_id.clone();
-                                        move |_| {
-                                            let preview_id = preview_id.clone();
-                                            let offline = prescription().map(|found| {
-                                                (found, profile_for_ack.clone())
-                                            });
-                                            spawn(async move {
-                                                match sign_prescription_dispatch(
-                                                    &preview_id, true, offline,
-                                                )
-                                                .await
-                                                {
-                                                    Ok(signed) => {
-                                                        needs_ack.set(false);
-                                                        sync.set(probe_sync_status().await);
-                                                        prescription.set(Some(signed));
-                                                    }
-                                                    Err(error) => message.set(error),
-                                                }
-                                            });
-                                        }
-                                    },
-                                    "Firmar reconociendo las advertencias"
-                                }
-                            }
-                    } else if !is_draft {
+                            });
+                        },
+                    }
+                }
+                {
+                    #[cfg(feature = "desktop")]
+                    if !is_draft || draft_copy {
+                        rsx! { desktop_pdf::DesktopPdfActions { id: current.id.clone(), draft: draft_pdf } }
+                    } else { rsx! {} }
+                    #[cfg(not(feature = "desktop"))]
+                    rsx! {}
+                }
+                if !is_draft {
+                    {
+                        #[cfg(not(feature = "desktop"))]
+                        rsx! {
                         LinkAction {
                             href: pdf_url.clone(),
                             variant: ButtonVariant::Primary,
@@ -7795,68 +7598,6 @@ fn PrescriptionPreview(id: String) -> Element {
                             rel: Some("noopener noreferrer".to_owned()),
                             "Imprimir"
                         }
-                        if cfg!(feature = "desktop") || current.provisional {
-                            Button {
-                                variant: ButtonVariant::Secondary,
-                                onclick: move |_| {
-                                    let inputs_doc = pdf_doc.clone();
-                                    let inputs_values = pdf_values.clone();
-                                    let inputs_meds = pdf_meds.clone();
-                                    let inputs_number = pdf_rx;
-                                    let inputs_issued = pdf_issued.clone();
-                                    let inputs_margin = pdf_margin;
-                                    let inputs_title = format!("Receta-{preview_id}.pdf");
-                                    #[cfg(feature = "desktop")]
-                                    let local_pdf_id = preview_id.clone();
-                                    spawn(async move {
-                                        #[cfg(any(feature = "server", feature = "desktop"))]
-                                        {
-                                            let cached_assets: Vec<(String, Vec<u8>)> = Vec::new();
-                                            let input = pdf::PdfInput {
-                                                doc_json: inputs_doc,
-                                                values: inputs_values,
-                                                medications: inputs_meds,
-                                                assets: cached_assets,
-                                                margin_mm: inputs_margin,
-                                                rx_number: inputs_number,
-                                                issued_at: Some(inputs_issued),
-                                                mode: pdf::RenderMode::Provisional,
-                                                title: inputs_title,
-                                            };
-                                            #[cfg(feature = "desktop")]
-                                            let rendered = desktop_local::open_local_db().and_then(|mut conn| {
-                                                desktop_local::render_prescription_pdf(&mut conn, &local_pdf_id, &input)
-                                            });
-                                            #[cfg(not(feature = "desktop"))]
-                                            let rendered = pdf::render(&input);
-                                            match rendered {
-                                                Ok(bytes) => {
-                                                    #[cfg(feature = "desktop")]
-                                                    {
-                                                        let path = desktop_local::app_data_dir()
-                                                            .join(&input.title);
-                                                        match std::fs::write(&path, &bytes) {
-                                                            Ok(()) => hint_text.set(format!(
-                                                                "PDF guardado en {}.",
-                                                                path.display()
-                                                            )),
-                                                            Err(error) => message.set(format!(
-                                                                "No se pudo guardar el PDF provisional: {error}"
-                                                            )),
-                                                        }
-                                                    }
-                                                    #[cfg(not(feature = "desktop"))]
-                                                    hint_text.set(format!(
-                                                        "PDF provisional generado ({} bytes) con marca PENDIENTE DE SINCRONIZACIÓN.",
-                                                        bytes.len()
-                                                    ));
-                                                }
-                                                Err(error) => message.set(error),
-                                            }
-                                        }
-                                    });
-                                },
-                                "PDF local"
                             }
                         }
                         {
@@ -7888,13 +7629,10 @@ fn PrescriptionPreview(id: String) -> Element {
                         }
                     }
                 }
-            if current.provisional {
+            if draft_copy {
                 Notice { tone: NoticeTone::Warning,
-                    p { "Documento provisional: se muestra sin QR escaneable hasta sincronizar." }
+                    p { "BORRADOR — NO EMITIDO" }
                 }
-            }
-            if !hint_text().is_empty() {
-                HintText { text: hint_text() }
             }
             if !message().is_empty() {
                 ErrorText { text: message() }
@@ -7919,12 +7657,12 @@ fn PrescriptionDetail(id: String) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
-    let mut sync = use_context::<Signal<SyncStatus>>();
+    let sync = use_context::<Signal<SyncStatus>>();
+    #[cfg(feature = "desktop")]
+    let mut sync = sync;
     let navigator = use_navigator();
     let mut prescription = use_signal(|| None::<api::Prescription>);
     let mut items = use_signal(Vec::<api::PrescriptionItemForm>::new);
-    let mut block = use_signal(|| None::<api::RxBlockStatus>);
-    let mut allocating = use_signal(|| false);
     let mut message = use_signal(String::new);
     let mut draft_diagnosis = use_signal(String::new);
     let mut draft_legacy_validity = use_signal(String::new);
@@ -7934,8 +7672,6 @@ fn PrescriptionDetail(id: String) -> Element {
     let mut draft_instructions = use_signal(String::new);
     let mut initialized = use_signal(|| false);
     let mut saving = use_signal(|| false);
-    let mut signing = use_signal(|| false);
-    let mut needs_ack = use_signal(|| false);
     let mut void_reason = use_signal(String::new);
     let mut show_void = use_signal(|| false);
     let mut voiding = use_signal(|| false);
@@ -8081,9 +7817,6 @@ fn PrescriptionDetail(id: String) -> Element {
                     }
                 }
             }
-            if let Ok(status) = api::fetch_rx_block_status().await {
-                block.set(Some(status));
-            }
             initialized.set(true);
         });
     });
@@ -8138,11 +7871,7 @@ fn PrescriptionDetail(id: String) -> Element {
         };
     };
     let is_draft = current.status == "draft";
-    let profile_for_ack = profile.clone();
-    let profile_for_allocate = profile.clone();
-    let profile_for_supersede = profile.clone();
-    let profile_for_void = profile.clone();
-    let _ = sync();
+    let online = sync().online;
     #[cfg(feature = "desktop")]
     let unresolved_conflict = desktop_local::open_local_db()
         .and_then(|mut conn| desktop_local::draft_conflict_state(&mut conn, &current.id))
@@ -8169,9 +7898,7 @@ fn PrescriptionDetail(id: String) -> Element {
                 .as_ref()
                 .is_some_and(|doctor| &doctor.id == owner)
         });
-    let block_state = block();
     let is_nursing = profile.role.as_deref() == Some("nursing");
-    let block_exhausted = block_state.as_ref().is_some_and(|status| status.exhausted);
     let subtitle = {
         let mut parts = vec![prescription_status_label(&current.status).to_owned()];
         if let Some(number) = current.rx_number {
@@ -8209,50 +7936,6 @@ fn PrescriptionDetail(id: String) -> Element {
                 id: current.id.clone(),
                 actor_id: profile.profile.id.clone(),
                 on_resolved: move |_| reload_prescription(prescription, items, message, prescription_id()),
-            }
-            RxBlockIndicator {
-                status: block_state.clone(),
-                allocating: allocating(),
-                on_allocate: move |_| {
-                    if allocating() {
-                        return;
-                    }
-                    allocating.set(true);
-                    let profile_clone = profile_for_allocate.clone();
-                    let _ = &profile_clone;
-                    spawn(async move {
-                        match api::allocate_rx_block().await {
-                            Ok(info) => {
-                                let _ = &info;
-                                #[cfg(feature = "desktop")]
-                                {
-                                    if let Ok(mut conn) = desktop_local::open_local_db() {
-                                        let value = serde_json::json!({
-                                            "id": info.id,
-                                            "clinic_id": profile_clone.clinic.as_ref().map(|clinic| clinic.id.clone()).unwrap_or_default(),
-                                            "device_id": info.device_id,
-                                            "start_number": info.start_number,
-                                            "end_number": info.end_number,
-                                            "consumed": info.consumed,
-                                            "status": info.status,
-                                            "allocated_at": info.allocated_at,
-                                            "created_at": info.allocated_at,
-                                            "updated_at": info.allocated_at,
-                                            "created_by": profile_clone.profile.id,
-                                        });
-                                        let _ = desktop_local::cache_rx_block(&mut conn, &value);
-                                        let _ = desktop_local::set_meta(&mut conn, "active_rx_block", &info.id);
-                                    }
-                                }
-                                if let Ok(status) = api::fetch_rx_block_status().await {
-                                    block.set(Some(status));
-                                }
-                            }
-                            Err(error) => message.set(error),
-                        }
-                        allocating.set(false);
-                    });
-                }
             }
             if !message().is_empty() {
                 ErrorText { text: message() }
@@ -8330,41 +8013,10 @@ fn PrescriptionDetail(id: String) -> Element {
                 }
                 ActionRow {
                     if can_sign {
-                        Button {
-                            variant: ButtonVariant::Primary,
-                            disabled: signing(),
-                            loading: signing(),
-                            onclick: {
-                                let profile = profile.clone();
-                                move |_| {
-                                    if signing() {
-                                        return;
-                                    }
-                                    signing.set(true);
-                                    needs_ack.set(false);
-                                    let id = prescription_id();
-                                    let offline = prescription().map(|found| {
-                                        (found, actor().unwrap_or(profile.clone()))
-                                    });
-                                    spawn(async move {
-                                        match sign_prescription_dispatch(&id, false, offline).await {
-                                            Ok(signed) => {
-                                                signing.set(false);
-                                                sync.set(probe_sync_status().await);
-                                                prescription.set(Some(signed));
-                                            }
-                                            Err(error) => {
-                                                signing.set(false);
-                                                if error.contains("variables desconocidas") {
-                                                    needs_ack.set(true);
-                                                }
-                                                message.set(error);
-                                            }
-                                        }
-                                    });
-                                }
-                            },
-                            if signing() { "Firmando..." } else { "Firmar receta" }
+                        IssueActions {
+                            id: current.id.clone(), revision: current.revision, online, busy: saving(),
+                            on_message: move |text| message.set(text),
+                            on_issued: move |issued| prescription.set(Some(issued)),
                         }
                     }
                     Button {
@@ -8449,34 +8101,6 @@ fn PrescriptionDetail(id: String) -> Element {
                             }
                         },
                         if saving() { "Guardando..." } else { "Guardar borrador" }
-                    }
-                    if can_sign && needs_ack() {
-                        Button {
-                            variant: ButtonVariant::Secondary,
-                            onclick: {
-                                let profile = profile_for_ack.clone();
-                                move |_| {
-                                    let id = prescription_id();
-                                    let offline =
-                                        prescription().map(|found| (found, actor().unwrap_or(profile.clone())));
-                                    spawn(async move {
-                                        match sign_prescription_dispatch(&id, true, offline).await {
-                                            Ok(signed) => {
-                                                needs_ack.set(false);
-                                                prescription.set(Some(signed));
-                                            }
-                                            Err(error) => message.set(error),
-                                        }
-                                    });
-                                }
-                            },
-                            "Firmar reconociendo las advertencias"
-                        }
-                    }
-                }
-                if can_sign && block_exhausted {
-                    HintText {
-                        text: "Sin números disponibles: reserva un bloque para firmar.".to_owned()
                     }
                 }
             } else {
@@ -8956,26 +8580,16 @@ fn PrescriptionDetail(id: String) -> Element {
             }
             if can_transition {
                 ActionRow {
-                    Button {
-                        variant: ButtonVariant::Secondary,
-                        onclick: move |_| {
-                            let id = prescription_id();
-                            let profile = profile_for_supersede.clone();
-                            spawn(async move {
-                                match supersede_prescription_dispatch(&id, prescription().map(|found| (found, profile.clone()))).await {
-                                    Ok(corrected) => {
-                                        navigator.push(Route::PrescriptionDetail {
-                                            id: corrected.id,
-                                        });
-                                    }
-                                    Err(error) => message.set(error),
-                                }
-                            });
+                    IssueActions {
+                        id: current.id.clone(), revision: current.revision, online, busy: voiding(), replacement: true,
+                        on_message: move |text| message.set(text),
+                        on_issued: move |corrected: api::Prescription| {
+                            navigator.push(Route::PrescriptionDetail { id: corrected.id });
                         },
-                        "Reemplazar (corrección)"
                     }
                     Button {
                         variant: ButtonVariant::Danger,
+                        disabled: !online || voiding(),
                         onclick: move |_| show_void.set(true),
                         "Anular"
                     }
@@ -8985,9 +8599,10 @@ fn PrescriptionDetail(id: String) -> Element {
                         message: "La receta quedará anulada.".to_owned(),
                         confirm_label: "Confirmar anulación".to_owned(),
                         cancel_label: "Cancelar".to_owned(),
-                        busy: void_reason().trim().is_empty() || voiding(),
+                        busy: !online || void_reason().trim().is_empty() || voiding(),
                         busy_label: "Confirmar anulación".to_owned(),
                         on_confirm: move |_| {
+                            if !online || voiding() { return; }
                             if void_reason().trim().is_empty() {
                                 message.set("Escribe el motivo de anulación.".to_owned());
                                 return;
@@ -8996,9 +8611,8 @@ fn PrescriptionDetail(id: String) -> Element {
                             message.set(String::new());
                             let id = prescription_id();
                             let reason = void_reason();
-                            let profile = profile_for_void.clone();
                             spawn(async move {
-                                match void_prescription_dispatch(&id, &reason, prescription().map(|found| (found, profile.clone()))).await {
+                                match api::void_prescription(&id, &reason).await {
                                     Ok(voided) => {
                                         voiding.set(false);
                                         show_void.set(false);
@@ -9127,14 +8741,12 @@ fn DraftConflictPanel(id: String, actor_id: String, on_resolved: EventHandler<()
         let current = state.get("current").cloned().unwrap_or(Value::Null);
         let local = if clean { state.pointer("/recovery/local") } else { state.get("local") }.cloned().unwrap_or(Value::Null);
         let recovery_history = state.get("recoveryHistory").and_then(Value::as_array).cloned().unwrap_or_default();
-        let consumed_number = state.pointer("/recovery/consumedRxNumber").filter(|value| !value.is_null()).map(Value::to_string).unwrap_or_default();
         return rsx! {
             section { class: "ui-stack", "aria-label": "Conflicto de borrador",
                 Notice { tone: NoticeTone::Warning,
                     h2 { if clean { "Copia local de recuperación" } else { "Revisa las dos versiones" } }
                     if authoritative {
                         p { "La receta del servidor ya fue emitida y es la única autorizada. Tu copia local es solo para recuperación, sin QR activo." }
-                        p { "El número provisional consumido no se reutiliza. Las operaciones y la firma anteriores no se enviarán." }
                     } else if identity_mismatch {
                         p { "Esta carga antigua tiene otra identidad en el servidor. Compara ambas copias y copia los cambios a un nuevo borrador; no se reemplazará ninguna." }
                     } else if clean {
@@ -9145,9 +8757,6 @@ fn DraftConflictPanel(id: String, actor_id: String, on_resolved: EventHandler<()
                 }
                 ConflictDraftValues { title: "Versión local guardada".to_owned(), draft: local }
                 ConflictDraftValues { title: (if clean { "Versión del servidor al revisar" } else { "Versión actual del servidor" }).to_owned(), draft: current.clone() }
-                if !consumed_number.is_empty() {
-                    p { "Número provisional consumido: {consumed_number}. No es un número de emisión autorizado." }
-                }
                 for recovery in recovery_history {
                     ConflictDraftValues { title: "Copia anterior de recuperación (no emitida)".to_owned(), draft: recovery.get("local").cloned().unwrap_or(Value::Null) }
                 }
@@ -9292,20 +8901,4 @@ async fn delete_prescription_item_dispatch(id: &str, item_id: &str, revision: Op
             Err(error.to_string())
         }
     }
-}
-
-#[cfg(feature = "desktop")]
-async fn reconcile_recovery_numbers() -> Result<(), String> {
-    let burns = {
-        let mut conn = desktop_local::open_local_db()?;
-        desktop_local::pending_recovery_number_burns(&mut conn)?
-    };
-    for burn in burns {
-        let block_id = payload_text(&burn, "rxBlockId");
-        let number = payload_number(&burn, "rxNumber") as i32;
-        http::post_json(&format!("/api/rx/blocks/{block_id}/burn"), serde_json::json!({"throughNumber": number})).await?;
-        let mut conn = desktop_local::open_local_db()?;
-        desktop_local::acknowledge_recovery_number_burn(&mut conn, &payload_text(&burn, "prescriptionId"), &block_id, number)?;
-    }
-    Ok(())
 }

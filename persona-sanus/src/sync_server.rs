@@ -13,7 +13,6 @@ use tokio_stream::wrappers::ReceiverStream;
 use crate::api_server::require_actor;
 use crate::auth_server::{self, AppState, AuthError};
 use crate::db;
-use crate::service;
 
 #[derive(Debug, Deserialize)]
 pub struct SyncQuery {
@@ -37,7 +36,6 @@ pub async fn sync_state(
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
     let clinic_id = actor.clinic_id()?.to_owned();
-    let rx_status = service::rx_block_status(&state.pool, &actor).await?;
     let since = query.since.unwrap_or(0);
     let (events, cursor) = auth_server::with_conn(&state.pool, move |connection| {
         let events = db::list_sync_events(connection, &clinic_id, since)?;
@@ -50,17 +48,6 @@ pub async fn sync_state(
         "cursor": cursor,
         "version": cursor,
         "events": events.iter().map(sync_event_json).collect::<Vec<_>>(),
-        "rxBlock": {
-            "active": rx_status.active,
-            "blockId": rx_status.block_id,
-            "startNumber": rx_status.start_number,
-            "endNumber": rx_status.end_number,
-            "consumed": rx_status.consumed,
-            "remaining": rx_status.remaining,
-            "limit": rx_status.limit,
-            "exhausted": rx_status.exhausted,
-            "deviceId": rx_status.device_id,
-        },
     }))
     .into_response())
 }

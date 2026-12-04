@@ -113,12 +113,6 @@ pub struct RevokeDeviceRequest {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct BurnRxBlockRequest {
-    through_number: i32,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub struct TemplateCreateRequest {
     name: String,
     #[serde(default, alias = "owner_type")]
@@ -269,17 +263,11 @@ pub struct PrescriptionDeleteItemRequest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrescriptionSignRequest {
     expected_revision: i64,
     #[serde(default, alias = "acknowledge_warnings")]
     acknowledge_warnings: bool,
-    #[serde(default, alias = "rx_number")]
-    rx_number: Option<i32>,
-    #[serde(default, alias = "rx_block_id")]
-    rx_block_id: Option<String>,
-    #[serde(default)]
-    issued_snapshot: Option<crate::api::IssuedSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -290,10 +278,11 @@ pub struct PrescriptionVoidRequest {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PrescriptionSupersedeRequest {
-    #[serde(default, alias = "client_id")]
-    client_id: Option<String>,
+    #[serde(alias = "client_id")]
+    client_id: String,
+    expected_revision: i64,
     #[serde(default)]
     diagnosis: Option<String>,
     #[serde(default)]
@@ -302,14 +291,6 @@ pub struct PrescriptionSupersedeRequest {
     instructions: Option<String>,
     #[serde(default, alias = "acknowledge_warnings")]
     acknowledge_warnings: bool,
-    #[serde(default, alias = "rx_number")]
-    rx_number: Option<i32>,
-    #[serde(default, alias = "rx_block_id")]
-    rx_block_id: Option<String>,
-    #[serde(default, alias = "new_prescription_id")]
-    new_prescription_id: Option<String>,
-    #[serde(default)]
-    issued_snapshot: Option<crate::api::IssuedSnapshot>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -335,7 +316,6 @@ fn clinic_json(actor: &ActorContext) -> Value {
             "name": clinic.name,
             "timezone": clinic.timezone,
             "llmUrlTemplate": clinic.llm_url_template,
-            "rxBlockSize": clinic.rx_block_size,
             "retentionDays": clinic.retention_days,
         }),
         None => Value::Null,
@@ -387,7 +367,6 @@ fn prescription_json(prescription: &db::Prescription, patient_name: &str) -> Val
         "status": prescription.status,
         "revision": prescription.revision,
         "rxNumber": prescription.rx_number,
-        "rxBlockId": prescription.rx_block_id,
         "diagnosis": prescription.diagnosis,
         "validity": prescription.validity,
         "recetarioType": prescription.recetario_type,
@@ -449,33 +428,6 @@ pub(crate) fn prescription_detail_json(detail: &service::PrescriptionDetail) -> 
         );
     }
     value
-}
-
-fn rx_block_json(block: &db::RxBlock) -> Value {
-    json!({
-        "id": block.id,
-        "deviceId": block.device_id,
-        "startNumber": block.start_number,
-        "endNumber": block.end_number,
-        "consumed": block.consumed,
-        "remaining": (block.end_number - block.start_number + 1 - block.consumed).max(0),
-        "status": block.status,
-        "allocatedAt": block.allocated_at,
-    })
-}
-
-fn rx_status_json(status: &service::RxBlockStatus) -> Value {
-    json!({
-        "active": status.active,
-        "blockId": status.block_id,
-        "startNumber": status.start_number,
-        "endNumber": status.end_number,
-        "consumed": status.consumed,
-        "remaining": status.remaining,
-        "limit": status.limit,
-        "exhausted": status.exhausted,
-        "deviceId": status.device_id,
-    })
 }
 
 fn device_json(device: &db::Device, profile_name: &str) -> Value {
@@ -955,17 +907,6 @@ pub async fn resolve_prescription_draft(
     Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
-pub async fn burn_rx_block_numbers(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Path(id): Path<String>,
-    Json(request): Json<BurnRxBlockRequest>,
-) -> Result<Response, AuthError> {
-    let actor = require_actor(&state, &headers).await?;
-    let block = service::burn_rx_block_numbers(&state.pool, &actor, id, request.through_number).await?;
-    Ok(Json(rx_block_json(&block)).into_response())
-}
-
 pub async fn sign_prescription(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -980,9 +921,6 @@ pub async fn sign_prescription(
         PrescriptionSignInput {
             expected_revision: request.expected_revision,
             acknowledge_warnings: request.acknowledge_warnings,
-            rx_number: request.rx_number,
-            rx_block_id: request.rx_block_id,
-            issued_snapshot: request.issued_snapshot,
         },
     )
     .await?;
@@ -1013,36 +951,15 @@ pub async fn supersede_prescription(
         id,
         PrescriptionSupersedeInput {
             client_id: request.client_id,
+            expected_revision: request.expected_revision,
             diagnosis: request.diagnosis,
             validity: request.validity,
             instructions: request.instructions,
             acknowledge_warnings: request.acknowledge_warnings,
-            rx_number: request.rx_number,
-            rx_block_id: request.rx_block_id,
-            new_prescription_id: request.new_prescription_id,
-            issued_snapshot: request.issued_snapshot,
         },
     )
     .await?;
     Ok(Json(prescription_detail_json(&detail)).into_response())
-}
-
-pub async fn allocate_rx_block(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, AuthError> {
-    let actor = require_actor(&state, &headers).await?;
-    let block = service::allocate_rx_block(&state.pool, &actor).await?;
-    Ok(Json(rx_block_json(&block)).into_response())
-}
-
-pub async fn rx_block_status(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Result<Response, AuthError> {
-    let actor = require_actor(&state, &headers).await?;
-    let status = service::rx_block_status(&state.pool, &actor).await?;
-    Ok(Json(rx_status_json(&status)).into_response())
 }
 
 pub async fn list_patients(
@@ -1482,9 +1399,6 @@ pub fn router(state: AppState) -> Router {
             "/api/prescriptions/{id}/supersede",
             post(supersede_prescription),
         )
-        .route("/api/rx/blocks", post(allocate_rx_block))
-        .route("/api/rx/blocks/{id}/burn", post(burn_rx_block_numbers))
-        .route("/api/rx/block-status", get(rx_block_status))
         .merge(asset_router)
         .with_state(state)
 }

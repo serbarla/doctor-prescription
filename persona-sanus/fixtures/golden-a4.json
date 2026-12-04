@@ -10,7 +10,7 @@
         "accent": "#e8b04b"
       }
     },
-    "body": "Paciente: {{patient.name}}",
+    "body": "Paciente: {{patient.name}}\nDiagnóstico: {{prescription.diagnosis}}\nContacto: {{doctor.contact}}",
     "footer": "Firma del médico\n{{doctor.name}}",
     "images": [],
     "medications": [
@@ -66,7 +66,7 @@
     "rx_number": 1,
     "verification_code": "17B7-C512-6286-493F",
     "issued_at": "12-11-2026 19:15",
-    "provisional": false
+    "draft_copy": false
   },
   "expected_pages": 1
 }

@@ -3,7 +3,7 @@
 | Field | Value |
 |---|---|
 | Source | `context/PRD.md` §9, §11 (M3/M4), §12; `context/architecture.md` §13–§14, §18 |
-| Spec | `specs/13-M-ops-and-release.md` |
+| Specs | `specs/13-M-ops-and-release.md`; [68-BP](../specs/done/68-BP-online-first-prescriptions.md) for prescription cutover and acceptance |
 
 ## 1. Deploy
 
@@ -69,6 +69,24 @@ The server serves the installer digest from `UPDATE_MANIFEST_SHA256` (hex SHA-25
 
 Current caveat (tracked in `specs/divergences/13-M-signed-installers.md`): installers are not yet signed/notarized, so the staged-apply/rollback proof against a real installer is still open. Until that closes, publish only at `UPDATE_MANIFEST_ROLLOUT=0` (kill switch) or 100 to a controlled host over HTTPS.
 
+## Desktop PDF actions
+
+Use FileVault on macOS or BitLocker on Windows before storing clinical data on a desktop. The app's local database is not application-encrypted. On a shared device, protect saved files and remove printed pages promptly.
+
+From a signed prescription in the list or A4 preview, choose **Guardar como PDF**, **Abrir PDF**, or **Imprimir**. Save uses the system destination chooser; cancelling does not select a file. Choose a new filename: the app refuses to overwrite an existing file, even if the system chooser offers to replace it. The managed viewer holds the document in memory until it is closed. Printing opens the native print dialog; choose A4 paper. A submitted job is not proof that physical pages printed. The app does not create a temporary PDF for these actions; files explicitly saved by the user remain under the user's control. This is not a claim of secure erasure.
+
+Issue prescriptions online only. If an issue response is lost, reconnect and check the authoritative record or retry the same request. Offline desktop drafts can be edited and synced; draft preview/print shows `BORRADOR — NO EMITIDO`, text-only QR and image labels, and no issued number or verification code. Reconnecting uploads the draft; the doctor must still issue it online.
+
+Authorized synced issued records remain available to view offline within the cache window. Reconnect for expired records or missing issued-document inputs. A server authorization refusal is not an invitation to use a stale cache: contact the clinic administrator. If printing fails, check the configured printer and retry. Native PDF and print verification on supported desktops is tracked in 50-AX and 68-BP.
+
+### 68-BP development cutover
+
+Use matching server and desktop builds with synthetic data. Start the server with `DATABASE_URL` pointing to a new writable SQLite path, and the desktop with `PERSONA_LOCAL_DATA_DIR` pointing to a separate empty directory. Use isolated volumes if testing Compose. Authenticate online and populate the cache before disconnecting. No pre-cutover prescription migration or pending signature replay is required; do not delete or repurpose an existing database, cache, or volume unless it was explicitly selected as disposable.
+
+For a clean development start, stop the old disposable stack. Point the next matching server and desktop launches at unused paths instead of deleting the old stores. Do not reuse a pre-cutover SQLite file, its WAL or SHM sidecars, or the old desktop outbox. Do not use these steps for a normal upgrade or to resolve an unsynced draft.
+
+For the sequential synthetic `rx`, `sync`, and `verify` probes in §3 of 68-BP, set `AUTH_RATE_LIMIT_PER_MINUTE=120` on the disposable server. This prevents fixture setup and MFA from exhausting the shared localhost sign-in budget. The public verification limiter remains enabled and is checked by the `verify` probe. Do not use the probe setting on normal deployments.
+
 ## 7. Incidents
 
 - **App down:** `docker compose ps`; `docker compose logs persona-sanus`. Recreate: `docker compose up -d --build`.
@@ -79,14 +97,14 @@ Current caveat (tracked in `specs/divergences/13-M-signed-installers.md`): insta
 
 ## 8. PRD §12 acceptance evidence
 
-| Criterion | Evidence (2026-11-20, all commands run against the release server binary built by `python3 .blocks/persona-smoke.py --dir persona-sanus --port 8091`, exit 0) |
+Use [68-BP §3](../specs/done/68-BP-online-first-prescriptions.md) for current online-first prescription checks. The evidence below is historical and does not verify the new workflow.
+
+| Criterion in the pre-cutover build | Historical evidence (2026-11-20, release server built by `python3 .blocks/persona-smoke.py --dir persona-sanus --port 8091`, exit 0) |
 |---|---|
-| Doctor creates patient, template, form, signs, prints A4 PDF with logo and active QR | `persona-probe --flow rx` (sign, `rx_number_in_block`), `--flow templates` (publish/immutable), `pdf-probe` (`signed_pdf`, `a4_media_box`, `qr_payload`) — all `ok: true` |
-| Offline desktop flow, sync reconcile, final PDF with active QR | `reconnect-probe --port 8125` (`ok: true`, oldest-first drain, reconciled a/b, final `pdf_qr/a4`) + `persona-probe --flow sync` (reconcile idempotency); two earlier runs flaked on `drain` alone under extreme daemon load and were retried |
-| Block exhaustion blocks signing with warning and remaining count | `persona-probe --flow rx` (`duplicate_allocation_refused`); `desktop_local.rs` `BlockExhausted` remaining count + `main.rs` warning |
-| Unique monotonic numbers, burned tails recorded | `persona-probe --flow sync` (`burned_tail_recorded`, `reused_number_rejected`); `sqlite-schema-check --query "select … from rx_blocks"` |
+| Online issued A4 PDF with logo and verification QR | `persona-probe --flow rx`, `--flow templates`, and `pdf-probe` reported `ok: true` with the previous numbering contract |
+| Former offline issuance, numbering and reconnect workflow | Historical evidence in specs 07-G, 10-J and 11-K. Replaced by 68-BP; do not use those cases as new acceptance gates |
 | 30-day local cache eviction, on-demand regeneration | `sqlite-schema-check` (`retention_days = 30`); `desktop_local.rs` eviction cutoff + regeneration on miss |
-| QR verification without PHI; provisional PDF has no scannable QR | `persona-probe --flow verify` (`no_phi`); `pdf-probe` (`qr_payload`); `pdf.rs` provisional branch (no QR bitmap) |
+| Issued QR verification without PHI | Pre-cutover `persona-probe --flow verify` (`no_phi`), `pdf-probe` (`qr_payload`); the offline draft placeholder is a separate 68-BP check |
 | LLM link carries drug name only | `main.rs` `llm_explain_url` (trimmed medication name only, into `clinics.llm_url_template`) |
 | Print title `{Patient}-receta-{dd-mm-aaaa}-{Doctor}.pdf` | `pdf-probe` (`rfc5987_filename`) |
 | Secretary cannot edit signed; nursing cannot sign; all audited | `persona-probe --flow roles` + `--flow security` (`member_forbidden`, `audit_listed`, `audit_admin_only`); `service.rs` Doctor-only sign + signed-edit guard |

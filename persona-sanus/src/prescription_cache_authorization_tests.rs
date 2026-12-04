@@ -49,7 +49,7 @@ fn creation_inputs(conn: &mut SqliteConnection) {
 }
 
 #[test]
-fn roles_identity_and_items_fail_closed() {
+fn online_first_prescriptions_roles_identity_and_items_fail_closed() {
     let mut conn = database();
     identity(&mut conn, "nurse", "nursing", None, "clinic");
     cache(&mut conn, "a-draft", Some("a"), "draft");
@@ -58,7 +58,6 @@ fn roles_identity_and_items_fail_closed() {
     local::cache_prescription_item(&mut conn, &json!({"id":"item", "prescription_id":"a-draft", "position":1, "med_name":"medicine", "created_at":"2026", "updated_at":"2026"})).unwrap();
     assert_eq!(local::list_prescriptions(&mut conn, "").unwrap().len(), 3);
     assert_eq!(local::local_prescription_items(&mut conn, "a-draft").unwrap().len(), 1);
-    assert!(local::offline_void(&mut conn, "b-signed", "reason", "nurse").is_err());
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
     assert!(local::list_prescriptions(&mut conn, "").unwrap().is_empty());
     assert!(local::local_prescription_items(&mut conn, "a-draft").is_err());
@@ -89,7 +88,6 @@ fn unsynced_work_and_outbox_survive_identity_changes() {
     identity(&mut conn, "b", "doctor", Some("doctor-b"), "clinic");
     assert!(local::get_prescription(&mut conn, &created.id).unwrap().is_none());
     assert!(local::update_local_prescription(&mut conn, &created.id, "bad", "", "", None, "", "", "b").is_err());
-    assert!(local::offline_sign(&mut conn, &created.id, "device", "doctor-b", "b").is_err());
     assert_eq!(local::outbox_rows(&mut conn).unwrap(), before);
     identity(&mut conn, "a", "doctor", Some("doctor-a"), "clinic");
     assert_eq!(local::get_prescription(&mut conn, &created.id).unwrap().unwrap()["diagnosis"], "private");
@@ -99,7 +97,7 @@ fn unsynced_work_and_outbox_survive_identity_changes() {
 }
 
 #[test]
-fn secretary_and_administrator_read_only() {
+fn online_first_prescriptions_secretary_and_administrator_read_only() {
     let mut conn = database();
     identity(&mut conn, "secretary", "secretary", None, "clinic");
     assert!(local::cache_prescription(&mut conn, &prescription("draft", "clinic", None, "draft")).is_err());
@@ -107,7 +105,7 @@ fn secretary_and_administrator_read_only() {
     cache(&mut conn, "voided", Some("a"), "voided");
     cache(&mut conn, "superseded", Some("b"), "superseded");
     assert_eq!(local::list_prescriptions(&mut conn, "").unwrap().len(), 3);
-    assert!(local::offline_void(&mut conn, "signed", "reason", "secretary").is_err());
+    assert!(local::update_local_prescription(&mut conn, "signed", "bad", "", "", None, "", "", "secretary").is_err());
     identity(&mut conn, "admin", "administrator", None, "clinic");
     cache(&mut conn, "draft", Some("b"), "draft");
     cache(&mut conn, "signed", Some("a"), "signed");
@@ -117,18 +115,12 @@ fn secretary_and_administrator_read_only() {
 }
 
 #[test]
-fn draft_signing_and_transitions_require_owner_doctor() {
+fn online_first_prescriptions_nursing_handoff_stays_draft_and_issued_cache_is_read_only() {
     let mut conn = database();
-    local::cache_rx_block(&mut conn, &json!({
-        "id":"block", "clinic_id":"clinic", "device_id":"device",
-        "start_number":10, "end_number":20, "consumed":0, "status":"active",
-        "allocated_at":"2026", "created_at":"2026", "updated_at":"2026"
-    })).unwrap();
     identity(&mut conn, "nurse", "nursing", None, "clinic");
     cache(&mut conn, "handoff", None, "draft");
     let nursing_update = local::update_local_prescription(&mut conn, "handoff", "nursing", "", "", None, "", "", "nurse").unwrap();
-    assert!(local::offline_sign(&mut conn, "handooff", "device", "a", "nurse").is_err());
-    assert_eq!(local::active_block_remaining(&mut conn, "device").unwrap(), 11);
+    assert!(local::has_unacknowledged_draft_changes(&mut conn, "handoff").unwrap());
     let operation = local::outbox_rows(&mut conn).unwrap().into_iter()
         .find(|row| row["id"] == nursing_update).unwrap();
     let mut acknowledged = local::get_prescription(&mut conn, "handoff").unwrap().unwrap();
@@ -138,23 +130,20 @@ fn draft_signing_and_transitions_require_owner_doctor() {
     let mut handoff = prescription("handoff", "clinic", None, "draft");
     handoff["revision"] = json!(1);
     local::cache_prescription(&mut conn, &handoff).unwrap();
-    assert!(local::offline_sign(&mut conn, "handoff", "device", "b", "doctor-a").is_err());
-    assert_eq!(local::active_block_remaining(&mut conn, "device").unwrap(), 11);
-    local::issued_snapshot_tests::seed_render_inputs(&mut conn, "doctor-a", "a");
-    let signed = local::offline_sign(&mut conn, "handoff", "device", "a", "doctor-a").unwrap();
-    assert_eq!(signed.rx_number, 10);
-    let row = local::get_prescription(&mut conn, "handoff").unwrap().unwrap();
-    assert_eq!(row["doctorId"], "a");
-    assert_eq!(row["status"], "signed");
+    let draft = local::get_prescription(&mut conn, "handoff").unwrap().unwrap();
+    assert_eq!(draft["status"], "draft");
+    assert!(draft["doctorId"].is_null() && draft["rxNumber"].is_null() && draft["verification"].is_null());
+    assert!(local::offline_pdf_action_input(&mut conn, "handoff").is_err());
+    assert!(!local::has_unacknowledged_draft_changes(&mut conn, "handoff").unwrap());
+    let issued = local::issued_snapshot_tests::server_issued("handoff", "a", "signed");
+    local::observe_server_draft(&mut conn, &issued).unwrap();
     assert!(local::update_local_prescription(&mut conn, "handoff", "bad", "", "", None, "", "", "doctor-a").is_err());
-    assert!(local::offline_void(&mut conn, "handoff", "reason", "doctor-a").is_ok());
-    assert_eq!(local::get_prescription(&mut conn, "handoff").unwrap().unwrap()["status"], "voided");
-    assert!(local::offline_supersede(&mut conn, "handoff", "device", "a", "doctor-a").is_err());
-    assert_eq!(local::active_block_remaining(&mut conn, "device").unwrap(), 10);
+    assert!(local::upsert_local_prescription_item(&mut conn, "handoff", None, "bad", "", "", "", "", "", None, "", "doctor-a").is_err());
+    assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
 }
 
 #[test]
-fn pending_and_failed_item_operations_protect_prescription_from_refresh_and_eviction() {
+fn online_first_prescriptions_pending_and_failed_item_operations_protect_drafts() {
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
     cache(&mut conn, "draft", Some("a"), "draft");
@@ -257,19 +246,23 @@ fn create_replay_cannot_reassign_local_work_after_identity_or_role_change() {
 }
 
 #[tokio::test]
-async fn server_refusal_cannot_be_mistaken_for_network_failure() {
+async fn online_first_prescriptions_server_refusal_cannot_be_mistaken_for_network_failure() {
     use std::io::{Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 2048];
-        let _ = stream.read(&mut request).unwrap();
         let body = r#"{"message":"No se pudo contactar con el servidor: denied"}"#;
-        write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
+        for (length, message) in [(body.len(), body), (100, "{")] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 2048];
+            let _ = stream.read(&mut request).unwrap();
+            write!(stream, "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{message}").unwrap();
+        }
     });
     let request = reqwest::Client::new().get(format!("http://{address}/"));
     let error = crate::http::send_typed(request).await.unwrap_err();
+    let truncated = crate::http::send_typed(reqwest::Client::new().get(format!("http://{address}/")))
+        .await.unwrap_err();
     server.join().unwrap();
     assert!(matches!(error, crate::http::RequestError::Response(_)));
     let mut conn = database();
@@ -280,43 +273,85 @@ async fn server_refusal_cannot_be_mistaken_for_network_failure() {
     let row = local::outbox_rows(&mut conn).unwrap().into_iter().find(|row| row["id"] == created.outbox_id).unwrap();
     assert_eq!(row["status"], "failed");
     assert!(row["lastError"].as_str().unwrap().contains("denied"));
+    local::issued_snapshot_tests::trusted_origin(&mut conn);
+    let issued = local::issued_snapshot_tests::server_issued("issued", "a", "signed");
+    local::observe_server_draft(&mut conn, &issued).unwrap();
+    assert!(local::offline_pdf_action_input(&mut conn, "issued").is_ok());
     assert!(crate::open_cache_for_network_error(&error).await.is_err());
+    assert!(matches!(&truncated, crate::http::RequestError::Response(message) if message.contains("403")));
+    assert!(crate::open_cache_for_network_error(&truncated).await.is_err());
 }
 
 #[test]
-fn local_pdf_requires_current_authorized_identity() {
+fn online_first_prescriptions_cached_issued_pdf_requires_current_identity_and_verification_origin() {
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
-    local::issued_snapshot_tests::seed_render_inputs(&mut conn, "doctor-a", "a");
-    cache(&mut conn, "issued", Some("a"), "draft");
-    local::cache_rx_block(&mut conn, &json!({
-        "id":"pdf-block", "clinic_id":"clinic", "device_id":"device",
-        "start_number":1, "end_number":2, "consumed":0, "status":"active",
-        "allocated_at":"2026", "created_at":"2026", "updated_at":"2026"
-    })).unwrap();
-    local::offline_sign(&mut conn, "issued", "device", "a", "doctor-a").unwrap();
-    let input = crate::pdf::PdfInput {
-        doc_json: crate::forms::default_document_json(),
-        values: vec![("patient.name".into(), "Example".into())],
-        medications: Vec::new(),
-        assets: Vec::new(),
-        margin_mm: 12,
-        rx_number: Some(1),
-        issued_at: None,
-        mode: crate::pdf::RenderMode::Provisional,
-        title: "local.pdf".into(),
-    };
-    assert!(local::render_prescription_pdf(&mut conn, "issued", &input).unwrap().starts_with(b"%PDF-"));
+    assert!(local::offline_pdf_action_input(&mut conn, "issued").is_err());
+    let mut issued = local::issued_snapshot_tests::server_issued("issued", "a", "signed");
+    let verification = std::mem::take(&mut issued["verification"]);
+    let row = local::observe_server_draft(&mut conn, &issued).unwrap();
+    local::issued_snapshot_tests::trusted_origin(&mut conn);
+    assert!(local::offline_pdf_action_input(&mut conn, "issued").unwrap_err().contains("código"));
+    assert!(local::issued_snapshot_preview(&mut conn, &row).unwrap_err().contains("código"));
+    issued["verification"] = verification;
+    let row = local::observe_server_draft(&mut conn, &issued).unwrap();
+    local::set_meta(&mut conn, "pdf_public_base", &json!({"server":"https://wrong-api.invalid","base":"https://example.test"}).to_string()).unwrap();
+    assert!(local::offline_pdf_action_input(&mut conn, "issued").unwrap_err().contains("configuración"));
+    assert!(local::issued_snapshot_preview(&mut conn, &row).unwrap_err().contains("configuración"));
+    local::issued_snapshot_tests::trusted_origin(&mut conn);
+    let (input, _) = local::offline_pdf_action_input(&mut conn, "issued").unwrap();
+    assert!(crate::pdf::render(&input).unwrap().starts_with(b"%PDF-"));
     identity(&mut conn, "doctor-b", "doctor", Some("b"), "clinic");
-    assert!(local::render_prescription_pdf(&mut conn, "issued", &input).is_err());
+    assert!(local::offline_pdf_action_input(&mut conn, "issued").is_err());
+    assert!(local::issued_snapshot_preview(&mut conn, &row).is_err());
     local::set_meta(&mut conn, "session_profile", "null").unwrap();
-    assert!(local::render_prescription_pdf(&mut conn, "issued", &input).is_err());
+    assert!(local::offline_pdf_action_input(&mut conn, "issued").is_err());
 }
 
 #[test]
-fn local_preview_obeys_identity_changes() {
+fn online_first_prescriptions_missing_or_corrupt_pinned_image_fails_without_document() {
+    use sha2::{Digest, Sha256};
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
+    local::issued_snapshot_tests::trusted_origin(&mut conn);
+    let mut issued = local::issued_snapshot_tests::server_issued("issued", "a", "signed");
+    let mut snapshot: crate::api::IssuedSnapshot = serde_json::from_value(issued["issuedSnapshot"].clone()).unwrap();
+    let mut template: crate::forms::TemplateDocument = serde_json::from_str(&snapshot.doc_json).unwrap();
+    template.letterhead.logo_asset_id = Some("fixture-image".into());
+    snapshot.doc_json = serde_json::to_string(&template).unwrap();
+    snapshot.doc_sha256 = format!("{:x}", Sha256::digest(snapshot.doc_json.as_bytes()));
+    let bytes = b"not an image";
+    let digest = format!("{:x}", Sha256::digest(bytes));
+    snapshot.assets = vec![crate::api::IssuedSnapshotAsset { id: "fixture-image".into(), sha256: digest.clone() }];
+    issued["issuedSnapshot"] = json!(snapshot);
+    let row = local::observe_server_draft(&mut conn, &issued).unwrap();
+    assert_eq!(local::cached_pinned_asset_ids(&mut conn).unwrap(), ["fixture-image"]);
+    let missing = local::offline_pdf_action_input(&mut conn, "issued").unwrap_err();
+    assert!(missing.contains("imagen"));
+    assert!(local::issued_snapshot_preview(&mut conn, &row).unwrap_err().contains("imagen"));
+    let path = std::env::temp_dir().join(format!("pdf-fidelity-{}", uuid::Uuid::now_v7()));
+    std::fs::write(&path, bytes).unwrap();
+    diesel::sql_query("INSERT INTO asset_cache (asset_id, sha256, bytes, local_path, fetched_at) VALUES (?, ?, ?, ?, ?)")
+        .bind::<diesel::sql_types::Text, _>("fixture-image")
+        .bind::<diesel::sql_types::Text, _>(&digest)
+        .bind::<diesel::sql_types::Integer, _>(bytes.len() as i32)
+        .bind::<diesel::sql_types::Text, _>(path.to_string_lossy().as_ref())
+        .bind::<diesel::sql_types::Text, _>("2026")
+        .execute(&mut conn).unwrap();
+    let corrupt = local::offline_pdf_action_input(&mut conn, "issued").and_then(|(input, _)| crate::pdf::render(&input)).unwrap_err();
+    assert!(corrupt.contains("imagen"));
+    assert!(local::issued_snapshot_preview(&mut conn, &row).unwrap_err().contains("imagen"));
+    std::fs::write(&path, b"changed").unwrap();
+    let mismatch = local::offline_pdf_action_input(&mut conn, "issued").unwrap_err();
+    assert!(mismatch.contains("no coincide"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn online_first_prescriptions_draft_preview_obeys_identity_changes() {
+    let mut conn = database();
+    identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
+    creation_inputs(&mut conn);
     cache(&mut conn, "draft", Some("a"), "draft");
     let profile = crate::api::Me {
         profile: crate::api::ProfileSummary {
@@ -330,7 +365,9 @@ fn local_preview_obeys_identity_changes() {
     };
     let preview = crate::build_local_preview(&mut conn, "draft", &profile).unwrap().unwrap();
     assert_eq!(preview.id, "draft");
-    assert!(preview.provisional);
+    assert!(preview.rx_number.is_none() && preview.verification_code.is_none());
+    assert!(preview.issued_at.is_empty());
+    assert!(preview.variables.iter().any(|variable| variable.key == "patient.name" && variable.value == "Synthetic patient"));
     assert!(preview.variables.iter().any(|variable| variable.value.contains("diagnosis-draft")));
     identity(&mut conn, "doctor-b", "doctor", Some("b"), "clinic");
     assert!(crate::build_local_preview(&mut conn, "draft", &profile).unwrap().is_none());

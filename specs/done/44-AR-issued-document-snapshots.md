@@ -1,5 +1,7 @@
 # Spec 44-AR — Issued-document snapshots
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes offline snapshot creation at signing and reconciliation; server-issued document snapshots stay immutable.
+
 - Source: `context/PRD.md` §4 flows 1, 2, 5 and FR-013, FR-023–024, FR-030–034, FR-040–043, FR-085; `context/database-design.md` §§6–7; `persona-sanus/src/service.rs` (`prescription_document`, `sign_prescription`), `persona-sanus/src/pdf_server.rs`, `persona-sanus/src/main.rs` (`sign_prescription_offline`, `offline_preview_variables`), `persona-sanus/src/desktop_local.rs` (`offline_sign`).
 - Depends on: 43-AQ.
 - Project root: `/Users/sergiobarba/projects/doctor-prescriptions`. All paths and commands below are relative to it.

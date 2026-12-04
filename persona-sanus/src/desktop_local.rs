@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS clinics (
   timezone TEXT NOT NULL DEFAULT 'America/Guayaquil',
   llm_url_template TEXT,
   retention_days INTEGER NOT NULL DEFAULT 30,
-  rx_block_size INTEGER NOT NULL DEFAULT 50,
   server_retention_until TEXT,
   data_grace_ends_at TEXT,
   created_at TEXT NOT NULL,
@@ -111,19 +110,6 @@ CREATE TABLE IF NOT EXISTS assets (
   updated_at TEXT NOT NULL,
   created_by TEXT
 );
-CREATE TABLE IF NOT EXISTS rx_blocks (
-  id TEXT PRIMARY KEY,
-  clinic_id TEXT NOT NULL,
-  device_id TEXT NOT NULL,
-  start_number INTEGER NOT NULL,
-  end_number INTEGER NOT NULL,
-  consumed INTEGER NOT NULL DEFAULT 0,
-  status TEXT NOT NULL DEFAULT 'active',
-  allocated_at TEXT NOT NULL,
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  created_by TEXT
-);
 CREATE TABLE IF NOT EXISTS prescriptions (
   id TEXT PRIMARY KEY,
   patient_id TEXT NOT NULL,
@@ -133,7 +119,6 @@ CREATE TABLE IF NOT EXISTS prescriptions (
   status TEXT NOT NULL DEFAULT 'draft',
   revision INTEGER,
   rx_number INTEGER,
-  rx_block_id TEXT,
   diagnosis TEXT,
   validity TEXT,
   recetario_type TEXT NOT NULL DEFAULT 'ambulatorio',
@@ -168,24 +153,13 @@ CREATE TABLE IF NOT EXISTS prescription_items (
   updated_at TEXT NOT NULL,
   created_by TEXT
 );
-CREATE TABLE IF NOT EXISTS verification_codes (
-  id TEXT PRIMARY KEY,
-  prescription_id TEXT NOT NULL,
-  code TEXT NOT NULL,
-  code_hash TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'valid',
-  created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  created_by TEXT
-);
 CREATE TABLE IF NOT EXISTS outbox (
   id TEXT PRIMARY KEY,
   operation TEXT NOT NULL CHECK (operation IN (
     'create_patient','update_patient','create_template',
     'publish_template_version','create_prescription',
     'update_prescription','upsert_prescription_item','delete_prescription_item',
-    'reorder_prescription_items','sign_prescription',
-    'void_prescription','supersede_prescription')),
+    'reorder_prescription_items')),
   entity_type TEXT NOT NULL,
   entity_id TEXT NOT NULL,
   payload_json TEXT NOT NULL,
@@ -325,7 +299,7 @@ fn migrate_outbox(conn: &mut SqliteConnection) -> Result<(), String> {
     exec(conn, "ALTER TABLE outbox RENAME TO outbox_old")?;
     exec(
         conn,
-        "CREATE TABLE outbox (id TEXT PRIMARY KEY, operation TEXT NOT NULL CHECK (operation IN ('create_patient','update_patient','create_template','publish_template_version','create_prescription','update_prescription','upsert_prescription_item','delete_prescription_item','reorder_prescription_items','sign_prescription','void_prescription','supersede_prescription')), entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','failed','synced')), attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+        "CREATE TABLE outbox (id TEXT PRIMARY KEY, operation TEXT NOT NULL CHECK (operation IN ('create_patient','update_patient','create_template','publish_template_version','create_prescription','update_prescription','upsert_prescription_item','delete_prescription_item','reorder_prescription_items')), entity_type TEXT NOT NULL, entity_id TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','failed','synced')), attempts INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, last_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
     )?;
     exec(
         conn,
@@ -336,24 +310,6 @@ fn migrate_outbox(conn: &mut SqliteConnection) -> Result<(), String> {
         conn,
         "CREATE INDEX IF NOT EXISTS idx_outbox_pending ON outbox (status, created_at)",
     )
-    })
-}
-
-fn migrate_issued_snapshot(conn: &mut SqliteConnection) -> Result<(), String> {
-    immediate(conn, |conn| {
-        for column in ["issued_snapshot_json", "verification_json"] {
-            let present = diesel::sql_query(format!(
-                "SELECT COUNT(*) AS value FROM pragma_table_info('prescriptions') WHERE name = '{column}'"
-            ))
-            .load::<IntRow>(conn)
-            .map_err(|error| error.to_string())?
-            .iter()
-            .any(|row| row.value > 0);
-            if !present {
-                exec(conn, &format!("ALTER TABLE prescriptions ADD COLUMN {column} TEXT"))?;
-            }
-        }
-        Ok(())
     })
 }
 
@@ -386,9 +342,9 @@ pub fn open_local_db() -> Result<SqliteConnection, String> {
     if outbox_needs_migration(&mut conn)? {
         migrate_outbox(&mut conn)?;
     }
-    migrate_issued_snapshot(&mut conn)?;
     migrate_draft_conflicts(&mut conn)?;
     exec(&mut conn, "PRAGMA user_version=3")?;
+    evict_expired(&mut conn)?;
     Ok(conn)
 }
 
@@ -578,7 +534,6 @@ pub fn cache_clinic(conn: &mut SqliteConnection, clinic: &Value) -> Result<(), S
             "timezone",
             "llm_url_template",
             "retention_days",
-            "rx_block_size",
             "server_retention_until",
             "data_grace_ends_at",
             "created_at",
@@ -689,6 +644,8 @@ fn cache_prescription_unchecked(conn: &mut SqliteConnection, prescription: &Valu
         if snapshot.prescription_id != id
             || snapshot.clinic_id != prescription.get("clinic_id").and_then(Value::as_str).unwrap_or_default()
             || snapshot.patient_id != prescription.get("patient_id").and_then(Value::as_str).unwrap_or_default()
+            || prescription.get("rx_number").and_then(Value::as_i64) != Some(i64::from(snapshot.rx_number))
+            || prescription.get("signed_at").and_then(Value::as_str) != Some(snapshot.issued_at.as_str())
         {
             return Err("La instantánea no corresponde a la receta.".to_owned());
         }
@@ -697,7 +654,7 @@ fn cache_prescription_unchecked(conn: &mut SqliteConnection, prescription: &Valu
         let original: crate::api::IssuedSnapshot = serde_json::from_str(&existing)
             .map_err(|_| "La instantánea de emisión es inválida.".to_owned())?;
         if parsed.as_ref() != Some(&original) {
-            return Err("La instantánea emitida no coincide; conserva la receta pendiente para resolver el conflicto.".to_owned());
+            return Err("La instantánea emitida no coincide con el documento guardado.".to_owned());
         }
     }
     prescription["issued_snapshot_json"] = incoming.unwrap_or(Value::Null);
@@ -714,7 +671,6 @@ fn cache_prescription_unchecked(conn: &mut SqliteConnection, prescription: &Valu
             "status",
             "revision",
             "rx_number",
-            "rx_block_id",
             "diagnosis",
             "validity",
             "recetario_type",
@@ -766,32 +722,6 @@ pub fn cache_asset_meta(conn: &mut SqliteConnection, asset: &Value) -> Result<()
     )
 }
 
-pub fn cache_rx_block(conn: &mut SqliteConnection, block: &Value) -> Result<(), String> {
-    let mut block = block.clone();
-    let id = block.get("id").and_then(Value::as_str).ok_or("Bloque inválido.")?;
-    let consumed = diesel::sql_query("SELECT consumed AS value FROM rx_blocks WHERE id = ?")
-        .bind::<Text,_>(id).load::<IntRow>(conn).map_err(|error| error.to_string())?
-        .into_iter().next().map(|row| row.value).unwrap_or(0);
-    block["consumed"] = json!(consumed.max(block.get("consumed").and_then(Value::as_i64).unwrap_or(0)));
-    upsert_json(
-        conn,
-        "rx_blocks",
-        &[
-            "id",
-            "clinic_id",
-            "device_id",
-            "start_number",
-            "end_number",
-            "consumed",
-            "status",
-            "allocated_at",
-            "created_at",
-            "updated_at",
-            "created_by",
-        ],
-        &block,
-    )
-}
 pub fn cache_prescription_item(conn: &mut SqliteConnection, item: &Value) -> Result<(), String> {
     let prescription_id = item.get("prescription_id").and_then(Value::as_str).ok_or("Medicamento inválido.")?;
     if has_pending_outbox(conn, prescription_id)? {
@@ -824,45 +754,18 @@ fn cache_prescription_item_unchecked(conn: &mut SqliteConnection, item: &Value) 
     )
 }
 
-pub fn cache_rx_block_status(conn: &mut SqliteConnection, block: &Value) -> Result<(), String> {
-    let mut value = block.clone();
-    let id = value.get("id").and_then(Value::as_str).unwrap_or_default();
-    let existing = json_rows(
-        conn,
-        &format!(
-            "SELECT json_object('allocatedAt', allocated_at, 'createdAt', created_at) AS row_json FROM rx_blocks WHERE id = '{}'",
-            id.replace('\'', "''")
-        ),
-    )?;
-    let at = now();
-    if let Some(row) = existing.into_iter().next() {
-        value["allocated_at"] = row.get("allocatedAt").cloned().unwrap_or(Value::Null);
-        value["created_at"] = row.get("createdAt").cloned().unwrap_or(Value::Null);
-    } else {
-        value["allocated_at"] = json!(at);
-        value["created_at"] = json!(at);
-    }
-    if value.get("updated_at").is_none() || value.get("updated_at") == Some(&Value::Null) {
-        value["updated_at"] = json!(at);
-    }
-    cache_rx_block(conn, &value)
-}
-pub fn rx_block_clinic_id(conn: &mut SqliteConnection, id: &str) -> Result<Option<String>, String> {
-    let rows = json_rows(
-        conn,
-        &format!(
-            "SELECT json_object('clinicId', clinic_id) AS row_json FROM rx_blocks WHERE id = '{}'",
-            id.replace('\'', "''")
-        ),
-    )?;
-    Ok(rows.into_iter().next().and_then(|row| {
-        row.get("clinicId")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-    }))
+pub fn has_pending_outbox(conn: &mut SqliteConnection, entity_id: &str) -> Result<bool, String> {
+    Ok(pending_outbox_for(conn, entity_id)? || draft_state_protected(conn, entity_id)?)
 }
 
-pub fn has_pending_outbox(conn: &mut SqliteConnection, entity_id: &str) -> Result<bool, String> {
+pub(crate) fn has_unacknowledged_draft_changes(conn: &mut SqliteConnection, id: &str) -> Result<bool, String> {
+    let state = load_draft_state(conn, id)?;
+    Ok(pending_outbox_for(conn, id)?
+        || state.get("state").and_then(Value::as_str).is_some_and(|state| state != "clean")
+        || state.get("pendingChoice").is_some_and(|value| !value.is_null()))
+}
+
+fn pending_outbox_for(conn: &mut SqliteConnection, entity_id: &str) -> Result<bool, String> {
     let rows = diesel::sql_query(
         "SELECT COUNT(*) AS value FROM outbox WHERE status IN ('pending', 'failed') AND \
          (entity_id = ? OR json_extract(payload_json, '$.prescriptionId') = ?)"
@@ -871,7 +774,7 @@ pub fn has_pending_outbox(conn: &mut SqliteConnection, entity_id: &str) -> Resul
     .bind::<Text, _>(entity_id)
     .load::<IntRow>(conn)
     .map_err(|error| error.to_string())?;
-    Ok(rows.iter().any(|row| row.value > 0) || draft_state_protected(conn, entity_id)?)
+    Ok(rows.iter().any(|row| row.value > 0))
 }
 
 pub fn list_patients(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
@@ -998,17 +901,14 @@ fn permitted(identity: &Value, row: &Value, action: &str) -> bool {
     read && match action {
         "read" => true,
         "edit" => status == "draft" && matches!(role, "doctor" | "nursing"),
-        "sign" => status == "draft" && role == "doctor",
-        "transition" => status == "signed" && role == "doctor",
         _ => false,
     }
 }
 
-fn authorize_action(conn: &mut SqliteConnection, row: &Value, action: &str, actor_id: &str, doctor_id: Option<&str>) -> Result<(), String> {
+fn authorize_edit(conn: &mut SqliteConnection, row: &Value, actor_id: &str) -> Result<(), String> {
     let identity = local_identity(conn)?.ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
     if identity.pointer("/profile/id").and_then(Value::as_str) != Some(actor_id)
-        || doctor_id.is_some_and(|id| identity.pointer("/doctor/id").and_then(Value::as_str) != Some(id))
-        || !permitted(&identity, row, action)
+        || !permitted(&identity, row, "edit")
     {
         return Err("Receta no encontrada en la caché local.".to_owned());
     }
@@ -1036,7 +936,7 @@ pub fn list_prescriptions(conn: &mut SqliteConnection, status: &str) -> Result<V
             "SELECT json_object('id', id, 'patientId', patient_id, 'patientName', \
              COALESCE((SELECT full_name FROM patients WHERE patients.id = prescriptions.patient_id), 'Paciente'), \
              'doctorId', doctor_id, 'clinicId', clinic_id, 'templateVersionId', template_version_id, \
-             'status', status, 'revision', revision, 'rxNumber', rx_number, 'rxBlockId', rx_block_id, \
+             'status', status, 'revision', revision, 'rxNumber', rx_number, \
              'diagnosis', diagnosis, 'validity', validity, 'recetarioType', recetario_type, 'validityDays', validity_days, 'warningSigns', warning_signs, 'instructions', instructions, \
              'signedAt', signed_at, 'issuedSnapshot', json(issued_snapshot_json), 'verification', json(verification_json), 'syncedAt', synced_at, 'voidedAt', voided_at, 'voidReason', void_reason, \
              'clientId', client_id, 'supersedesId', supersedes_id, 'createdAt', created_at, \
@@ -1066,19 +966,12 @@ pub fn get_prescription(conn: &mut SqliteConnection, id: &str) -> Result<Option<
     Ok(Some(row))
 }
 
-pub fn render_prescription_pdf(conn: &mut SqliteConnection, id: &str, input: &crate::pdf::PdfInput) -> Result<Vec<u8>, String> {
-    let found = get_prescription(conn, id)?
-        .ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
-    if found.get("status").and_then(Value::as_str) == Some("draft") {
-        return Err("Firma la receta antes de generar el PDF.".to_owned());
-    }
-    let frozen = issued_snapshot_pdf_input(conn, &found, &input.title)?;
-    crate::pdf::render(&frozen)
-}
-
-const HISTORY_UNAVAILABLE: &str = "El documento original no está disponible: esta receta se emitió antes del registro de instantáneas. Consulta el ejemplar impreso o solicita una nueva receta; los datos y la verificación siguen disponibles.";
+const HISTORY_UNAVAILABLE: &str = "El documento emitido no está disponible en la caché. Conéctate para descargarlo.";
 
 fn issued_snapshot_from_row(found: &Value) -> Result<crate::api::IssuedSnapshot, String> {
+    if !matches!(found.get("status").and_then(Value::as_str), Some("signed" | "voided" | "superseded")) {
+        return Err(HISTORY_UNAVAILABLE.to_owned());
+    }
     let snapshot = found.get("issuedSnapshot").filter(|value| !value.is_null())
         .ok_or_else(|| HISTORY_UNAVAILABLE.to_owned())?;
     let snapshot: crate::api::IssuedSnapshot = serde_json::from_value(snapshot.clone())
@@ -1094,8 +987,8 @@ fn issued_snapshot_assets(conn: &mut SqliteConnection, snapshot: &crate::api::Is
             .bind::<Text, _>(&asset.id).bind::<Text, _>(&asset.sha256)
             .load::<TextRow>(conn).map_err(|error| error.to_string())?
             .into_iter().next().map(|row| row.value)
-            .ok_or("Falta una imagen fijada. Conéctate para descargarla antes de emitir o reimprimir.")?;
-        let bytes = std::fs::read(path).map_err(|_| "Falta una imagen fijada. Conéctate para descargarla antes de emitir o reimprimir.")?;
+            .ok_or("Falta una imagen fijada. Conéctate para descargarla.")?;
+        let bytes = std::fs::read(path).map_err(|_| "Falta una imagen fijada. Conéctate para descargarla.")?;
         if hex::encode(Sha256::digest(&bytes)) != asset.sha256 {
             return Err("La imagen fijada no coincide con la emisión. Descárgala de nuevo.".to_owned());
         }
@@ -1104,17 +997,33 @@ fn issued_snapshot_assets(conn: &mut SqliteConnection, snapshot: &crate::api::Is
     Ok(assets)
 }
 
-fn issued_snapshot_pdf_input(conn: &mut SqliteConnection, found: &Value, title: &str) -> Result<crate::pdf::PdfInput, String> {
-    let snapshot = issued_snapshot_from_row(found)?;
-    let code = found.pointer("/verification/code").and_then(Value::as_str);
-    let mode = match code {
-        Some(code) => crate::pdf::RenderMode::Final {
-            code: code.to_owned(),
-            verify_url: format!("{}/verify/{code}", crate::http::api_base()),
-        },
-        None => crate::pdf::RenderMode::Provisional,
-    };
-    Ok(crate::pdf::PdfInput {
+fn issued_verification<'a>(conn: &mut SqliteConnection, found: &'a Value) -> Result<(&'a str, String), String> {
+    let code = found.pointer("/verification/code").and_then(Value::as_str).filter(|value| !value.trim().is_empty())
+        .ok_or("Falta el código de verificación. Conéctate para actualizar la receta.")?;
+    if code.len() != 19 || !code.bytes().enumerate().all(|(index, byte)| {
+        if matches!(index, 4 | 9 | 14) { byte == b'-' } else { byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte) }
+    }) {
+        return Err("El código de verificación es inválido. Conéctate para actualizar la receta.".to_owned());
+    }
+    let config = get_meta(conn, "pdf_public_base")?.and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .ok_or("Falta la configuración de verificación. Conéctate para actualizarla.")?;
+    let base = config.get("base").and_then(Value::as_str)
+        .filter(|_| config.get("server").and_then(Value::as_str) == Some(crate::http::api_base().as_str()))
+        .ok_or("Falta la configuración de verificación. Conéctate para actualizarla.")?;
+    let parsed = reqwest::Url::parse(base).map_err(|_| "La configuración de verificación es inválida.")?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() || parsed.query().is_some() || parsed.fragment().is_some() || !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("La configuración de verificación es inválida.".to_owned());
+    }
+    Ok((code, format!("{}/verify/{code}", base.trim_end_matches('/'))))
+}
+
+pub(crate) fn offline_pdf_action_input(conn: &mut SqliteConnection, id: &str) -> Result<(crate::pdf::PdfInput, String), String> {
+    let row = get_prescription(conn, id)?.ok_or(HISTORY_UNAVAILABLE)?;
+    let snapshot = issued_snapshot_from_row(&row)?;
+    let (code, verify_url) = issued_verification(conn, &row)?;
+    let value = |key: &str| snapshot.variables.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str()).unwrap_or("");
+    let filename = crate::pdf::filename(value("patient.name"), value("prescription.date"), value("doctor.name"));
+    Ok((crate::pdf::PdfInput {
         assets: issued_snapshot_assets(conn, &snapshot)?,
         margin_mm: crate::forms::template_theme_margin(snapshot.theme.as_deref()),
         doc_json: snapshot.doc_json,
@@ -1122,77 +1031,41 @@ fn issued_snapshot_pdf_input(conn: &mut SqliteConnection, found: &Value, title: 
         medications: snapshot.medications,
         rx_number: Some(snapshot.rx_number),
         issued_at: Some(snapshot.issued_at),
-        mode,
-        title: title.to_owned(),
-    })
+        mode: crate::pdf::RenderMode::Final { code: code.to_owned(), verify_url },
+        title: filename.trim_end_matches(".pdf").to_owned(),
+    }, filename))
 }
 
 pub(crate) fn issued_snapshot_preview(conn: &mut SqliteConnection, found: &Value) -> Result<crate::api::PrescriptionPreview, String> {
     use base64::Engine;
-    let snapshot = issued_snapshot_from_row(found)?;
-    let input = issued_snapshot_pdf_input(conn, found, "Receta")?;
+    let found = get_prescription(conn, found.get("id").and_then(Value::as_str).ok_or(HISTORY_UNAVAILABLE)?)?
+        .ok_or(HISTORY_UNAVAILABLE)?;
+    let snapshot = issued_snapshot_from_row(&found)?;
+    let (code, verify_url) = issued_verification(conn, &found)?;
+    let assets = issued_snapshot_assets(conn, &snapshot)?;
+    for (_, bytes) in &assets {
+        if printpdf::RawImage::decode_from_bytes(bytes, &mut Vec::new()).is_err() {
+            return Err("No se puede leer una imagen fijada. Descárgala de nuevo.".to_owned());
+        }
+    }
     let data_url = |kind: &str, bytes: &[u8]| format!("data:{kind};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
-    let (verification_code, qr_data_url) = match &input.mode {
-        crate::pdf::RenderMode::Final { code, verify_url } => (Some(code.clone()), crate::pdf::qr_png(verify_url).map(|png| data_url("image/png", &png))),
-        crate::pdf::RenderMode::Provisional => (None, None),
-    };
-    let image_sources = input.assets.iter().map(|(id, bytes)| crate::api::PreviewImageSource {
+    let qr = crate::pdf::qr_png(&verify_url).ok_or("No se pudo generar el código de verificación. Intente nuevamente.")?;
+    let image_sources = assets.iter().map(|(id, bytes)| crate::api::PreviewImageSource {
         asset_id: id.clone(),
         data_url: data_url(if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) { "image/jpeg" } else { "image/png" }, bytes),
     }).collect();
     Ok(crate::api::PrescriptionPreview {
         id: snapshot.prescription_id,
         status: found.get("status").and_then(Value::as_str).unwrap_or("signed").to_owned(),
-        rx_number: input.rx_number,
-        provisional: verification_code.is_none(),
-        verification_code,
+        rx_number: Some(snapshot.rx_number),
+        verification_code: Some(code.to_owned()),
         issued_at: snapshot.issued_at,
-        doc_json: input.doc_json,
-        margin_mm: input.margin_mm,
-        variables: input.values.into_iter().map(|(key, value)| crate::api::PreviewVariable { key, value }).collect(),
-        medications: input.medications,
-        qr_data_url,
+        doc_json: snapshot.doc_json,
+        margin_mm: crate::forms::template_theme_margin(snapshot.theme.as_deref()),
+        variables: snapshot.variables.into_iter().map(|(key, value)| crate::api::PreviewVariable { key, value }).collect(),
+        medications: snapshot.medications,
+        qr_data_url: Some(data_url("image/png", &qr)),
         image_sources,
-    })
-}
-
-pub(crate) fn apply_issued_snapshot_reconciliation(conn: &mut SqliteConnection, payload: &Value, response: &Value) -> Result<(), String> {
-    immediate(conn, |conn| {
-        serde_json::from_value::<crate::api::Prescription>(response.clone())
-            .map_err(|_| "La respuesta de emisión está incompleta.".to_owned())?;
-        let snapshot: crate::api::IssuedSnapshot = serde_json::from_value(
-            payload.get("issuedSnapshot").cloned().ok_or(HISTORY_UNAVAILABLE)?
-        ).map_err(|_| HISTORY_UNAVAILABLE.to_owned())?;
-        snapshot.validate_structure()?;
-        let found = get_prescription(conn, &snapshot.prescription_id)?.ok_or("Receta no encontrada en la caché local.")?;
-        if issued_snapshot_from_row(&found)? != snapshot
-            || response.get("issuedSnapshot") != payload.get("issuedSnapshot")
-            || response.get("id").and_then(Value::as_str) != Some(snapshot.prescription_id.as_str())
-            || response.get("rxNumber").and_then(Value::as_i64) != Some(i64::from(snapshot.rx_number))
-            || response.get("rxBlockId").and_then(Value::as_str) != Some(snapshot.rx_block_id.as_str())
-            || response.get("signedAt").and_then(Value::as_str) != Some(snapshot.issued_at.as_str())
-            || response.get("clinicId").and_then(Value::as_str) != Some(snapshot.clinic_id.as_str())
-            || response.get("patientId").and_then(Value::as_str) != Some(snapshot.patient_id.as_str())
-            || response.get("doctorId").and_then(Value::as_str) != Some(snapshot.doctor_id.as_str())
-            || response.get("clientId").and_then(Value::as_str) != Some(snapshot.client_id.as_str())
-            || response.get("templateVersionId").and_then(Value::as_str) != Some(snapshot.template_version_id.as_str())
-            || !matches!(response.get("status").and_then(Value::as_str), Some("signed" | "voided" | "superseded"))
-        {
-            return Err("La respuesta no coincide con la emisión pendiente. Conserva la receta para resolver el conflicto.".to_owned());
-        }
-        let verification = response.get("verification").filter(|value| value.get("code").and_then(Value::as_str).is_some_and(|code| !code.is_empty()))
-            .ok_or("La respuesta de emisión no contiene un código de verificación.")?;
-        if let Some(original) = found.pointer("/verification/code").and_then(Value::as_str) {
-            if verification.get("code").and_then(Value::as_str) != Some(original) {
-                return Err("El código de verificación no coincide con la emisión reconciliada.".to_owned());
-            }
-        }
-        diesel::sql_query("UPDATE prescriptions SET verification_json = ?, synced_at = ? WHERE id = ?")
-            .bind::<Text, _>(verification.to_string())
-            .bind::<Text, _>(now())
-            .bind::<Text, _>(&snapshot.prescription_id)
-            .execute(conn).map_err(|error| error.to_string())?;
-        Ok(())
     })
 }
 
@@ -1703,7 +1576,7 @@ pub fn enqueue_outbox(
     let prescription_id = payload_json.get("prescriptionId").and_then(Value::as_str)
         .or_else(|| (entity_type == "prescription").then_some(entity_id));
     let mut payload_json = payload_json.clone();
-    if let Some(prescription_id) = prescription_id.filter(|_| is_draft_operation(operation) || operation == "sign_prescription") {
+    if let Some(prescription_id) = prescription_id.filter(|_| is_draft_operation(operation)) {
         let mut state = load_draft_state(conn, prescription_id)?;
         payload_json["expectedRevision"] = state.get("baseRevision").cloned().unwrap_or(Value::Null);
         payload_json["operationId"] = json!(id);
@@ -1850,7 +1723,7 @@ pub fn evict_local_cache_row(
     let Some(created_raw) = rows.into_iter().next().and_then(|row| row.value) else {
         return Ok(false);
     };
-    let retention = retention_days(conn)?;
+    let retention = retention_days(conn, (table == "prescriptions").then_some(row_id))?;
     let created = created_raw
         .parse::<DateTime<Utc>>()
         .map_err(|error| error.to_string())?;
@@ -1894,123 +1767,32 @@ pub fn evict_local_cache_row(
     Ok(true)
 }
 
-fn retention_days(conn: &mut SqliteConnection) -> Result<i64, String> {
-    let rows = diesel::sql_query("SELECT retention_days AS value FROM clinics LIMIT 1")
+fn retention_days(conn: &mut SqliteConnection, prescription_id: Option<&str>) -> Result<i64, String> {
+    let rows = diesel::sql_query(
+        "SELECT retention_days AS value FROM clinics
+         WHERE ?1 IS NULL OR id = (SELECT clinic_id FROM prescriptions WHERE id = ?1)
+         LIMIT 1",
+    )
+        .bind::<Nullable<Text>, _>(prescription_id)
         .load::<IntRow>(conn)
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().next().map(|row| row.value).unwrap_or(30))
 }
 
 pub fn evict_expired(conn: &mut SqliteConnection) -> Result<i64, String> {
-    let rows = diesel::sql_query("SELECT id AS value FROM prescriptions")
+    let rows = diesel::sql_query(
+        "SELECT p.id AS value FROM prescriptions p LEFT JOIN clinics c ON c.id = p.clinic_id
+         WHERE p.synced_at IS NOT NULL AND julianday(p.created_at) < julianday('now') - COALESCE(c.retention_days, 30)",
+    )
         .load::<TextRow>(conn)
         .map_err(|error| error.to_string())?;
     let mut evicted = 0;
     for row in rows {
-        if evict_local_cache_row(conn, "prescriptions", &row.value)? {
+        if immediate(conn, |conn| evict_local_cache_row(conn, "prescriptions", &row.value))? {
             evicted += 1;
         }
     }
     Ok(evicted)
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct ConsumedNumber {
-    pub block_id: String,
-    pub number: i64,
-    pub remaining: i64,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BlockExhausted {
-    pub remaining: i64,
-}
-
-pub fn consume_local_rx_number(
-    conn: &mut SqliteConnection,
-    device_id: &str,
-) -> Result<ConsumedNumber, BlockExhausted> {
-    let blocks = json_rows(
-        conn,
-        &format!(
-            "SELECT json_object('id', id, 'startNumber', start_number, 'endNumber', end_number, \
-             'consumed', consumed) AS row_json FROM rx_blocks WHERE device_id = '{}' AND status = 'active' AND consumed <= end_number - start_number ORDER BY allocated_at DESC LIMIT 1",
-            device_id.replace('\'', "''")
-        ),
-    )
-    .map_err(|_| BlockExhausted { remaining: 0 })?;
-    let Some(block) = blocks.into_iter().next() else {
-        return Err(BlockExhausted { remaining: 0 });
-    };
-    let start = block
-        .get("startNumber")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let end = block.get("endNumber").and_then(Value::as_i64).unwrap_or(0);
-    let consumed = block.get("consumed").and_then(Value::as_i64).unwrap_or(0);
-    let capacity = end - start + 1;
-    let remaining = (capacity - consumed).max(0);
-    if remaining <= 0 {
-        let _ = exec(
-            conn,
-            &format!(
-                "UPDATE rx_blocks SET status = 'exhausted', updated_at = '{}' WHERE id = '{}'",
-                now(),
-                block.get("id").and_then(Value::as_str).unwrap_or_default()
-            ),
-        );
-        return Err(BlockExhausted { remaining: 0 });
-    }
-    let number = start + consumed;
-    let new_consumed = consumed + 1;
-    let status = if new_consumed >= capacity {
-        "exhausted"
-    } else {
-        "active"
-    };
-    let at = now();
-    diesel::sql_query(
-        "UPDATE rx_blocks SET consumed = :consumed, status = :status, updated_at = :updated_at WHERE id = :id",
-    )
-    .bind::<Integer, _>(&(new_consumed as i32))
-    .bind::<Text, _>(status)
-    .bind::<Text, _>(at.as_str())
-    .bind::<Text, _>(block.get("id").and_then(Value::as_str).unwrap_or_default())
-    .execute(conn)
-    .map_err(|_| BlockExhausted { remaining: (capacity - new_consumed).max(0) })?;
-    Ok(ConsumedNumber {
-        block_id: block
-            .get("id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        number,
-        remaining: (capacity - new_consumed).max(0),
-    })
-}
-
-pub fn active_block_remaining(conn: &mut SqliteConnection, device_id: &str) -> Result<i64, String> {
-    let rows = json_rows(
-        conn,
-        &format!(
-            "SELECT json_object('startNumber', start_number, 'endNumber', end_number, 'consumed', consumed, 'status', status) AS row_json \
-             FROM rx_blocks WHERE device_id = '{}' ORDER BY allocated_at DESC LIMIT 1",
-            device_id.replace('\'', "''")
-        ),
-    )?;
-    let Some(block) = rows.into_iter().next() else {
-        return Ok(0);
-    };
-    if block.get("status").and_then(Value::as_str) != Some("active") {
-        return Ok(0);
-    }
-    let start = block
-        .get("startNumber")
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    let end = block.get("endNumber").and_then(Value::as_i64).unwrap_or(0);
-    let consumed = block.get("consumed").and_then(Value::as_i64).unwrap_or(0);
-    Ok((end - start + 1 - consumed).max(0))
 }
 
 pub fn asset_referenced(conn: &mut SqliteConnection, asset_id: &str) -> Result<bool, String> {
@@ -2107,194 +1889,6 @@ pub fn doc_asset_ids(doc_json: &str) -> Vec<String> {
     ids.sort();
     ids.dedup();
     ids
-}
-
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct OfflineSignResult {
-    pub rx_number: i64,
-    pub rx_block_id: String,
-    pub outbox_id: String,
-    pub remaining: i64,
-}
-
-fn capture_issued_snapshot(
-    conn: &mut SqliteConnection,
-    prescription: &Value,
-    source_id: &str,
-    device_id: &str,
-    doctor_id: &str,
-    actor_id: &str,
-    at: &str,
-) -> Result<crate::api::IssuedSnapshot, String> {
-    let required = |key: &str| prescription.get(key).and_then(Value::as_str)
-        .filter(|value| !value.is_empty()).map(str::to_owned)
-        .ok_or_else(|| "Faltan datos de la receta. Conéctate antes de emitir.".to_owned());
-    let id = required("id")?;
-    let clinic_id = required("clinicId")?;
-    let patient_id = required("patientId")?;
-    let version_id = required("templateVersionId")?;
-    let identity = local_identity(conn)?.ok_or("Sesión local no disponible.")?;
-    let profile: crate::api::Me = serde_json::from_value(identity)
-        .map_err(|_| "El perfil médico local está incompleto. Conéctate antes de emitir.")?;
-    if profile.profile.id != actor_id
-        || profile.profile.display_name.trim().is_empty()
-        || profile.doctor.as_ref().map(|doctor| doctor.id.as_str()) != Some(doctor_id)
-        || profile.clinic.as_ref().map(|clinic| clinic.id.as_str()) != Some(clinic_id.as_str())
-    {
-        return Err("El perfil médico local no corresponde a la emisión.".to_owned());
-    }
-    let patient = list_patients(conn)?.into_iter()
-        .find(|patient| patient.get("id").and_then(Value::as_str) == Some(patient_id.as_str()))
-        .filter(|patient| patient.get("clinicId").and_then(Value::as_str) == Some(clinic_id.as_str()))
-        .ok_or("Faltan los datos del paciente. Conéctate antes de emitir.")?;
-    if patient.get("fullName").and_then(Value::as_str).is_none_or(|name| name.trim().is_empty()) {
-        return Err("Falta el nombre del paciente.".to_owned());
-    }
-    let clinic = get_clinic(conn, &clinic_id)?
-        .ok_or("Faltan los datos de la clínica. Conéctate antes de emitir.")?;
-    let version = get_template_version(conn, &version_id)?
-        .ok_or("Falta la plantilla fijada. Conéctate antes de emitir.")?;
-    if version.get("status").and_then(Value::as_str) != Some("published") {
-        return Err("La plantilla debe estar publicada antes de emitir.".to_owned());
-    }
-    let doc_json = version.get("docJson").and_then(Value::as_str)
-        .ok_or("La plantilla local no contiene un documento válido.")?.to_owned();
-    crate::forms::parse_document(&doc_json)?;
-    let theme = version.get("theme").and_then(Value::as_str).map(str::to_owned);
-    let mut assets = Vec::new();
-    let asset_ids = doc_asset_ids(&doc_json);
-    for asset_id in &asset_ids {
-        let rows = diesel::sql_query(
-            "SELECT sha256 AS value FROM assets WHERE id = ? AND clinic_id = ? AND status = 'ready' AND deleted_at IS NULL AND EXISTS (SELECT 1 FROM template_version_assets WHERE template_version_id = ? AND asset_id = assets.id)"
-        ).bind::<Text, _>(asset_id).bind::<Text, _>(&clinic_id).bind::<Text, _>(&version_id)
-            .load::<OptRow>(conn).map_err(|error| error.to_string())?;
-        let sha256 = rows.into_iter().next().and_then(|row| row.value)
-            .filter(|hash| hash.len() == 64).ok_or("Faltan imágenes fijadas de la plantilla. Conéctate antes de emitir.")?;
-        assets.push(crate::api::IssuedSnapshotAsset { id: asset_id.clone(), sha256 });
-    }
-    let medications = local_prescription_items(conn, source_id)?.into_iter().map(|item| {
-        let field = |key: &str| item.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
-        crate::forms::MedicationBlock {
-            name: field("medName"), dose: field("dose"), route: field("route"),
-            frequency: field("frequency"), duration: field("duration"), quantity: field("quantity"),
-            quantity_number: item.get("quantityNumber").and_then(Value::as_i64).map(|number| number as i32),
-            notes: field("notes"),
-        }
-    }).collect::<Vec<_>>();
-    let mut issued = prescription.clone();
-    issued["doctorId"] = doctor_id.into();
-    let variables = crate::offline_preview_variables(&issued, Some(&patient), Some(&clinic), &profile, at, &medications)
-        .into_iter().map(|variable| (variable.key, variable.value)).collect();
-    let snapshot = crate::api::IssuedSnapshot {
-        version: 1,
-        prescription_id: id,
-        client_id: required("clientId")?,
-        clinic_id, patient_id, doctor_id: doctor_id.to_owned(), actor_id: actor_id.to_owned(),
-        device_id: device_id.to_owned(), template_version_id: version_id, rx_block_id: String::new(),
-        rx_number: 0, issued_at: at.to_owned(),
-        doc_sha256: hex::encode(Sha256::digest(doc_json.as_bytes())),
-        theme_sha256: hex::encode(Sha256::digest(theme.as_deref().unwrap_or("").as_bytes())),
-        doc_json, theme, assets, variables, medications,
-        patient_birth_date: patient.get("birthDate").and_then(Value::as_str).map(str::to_owned),
-    };
-    for (_, bytes) in issued_snapshot_assets(conn, &snapshot)? {
-        printpdf::RawImage::decode_from_bytes(&bytes, &mut Vec::new())
-            .map_err(|_| "Una imagen fijada no es válida.")?;
-    }
-    let block = diesel::sql_query("SELECT COUNT(*) AS value FROM (SELECT clinic_id FROM rx_blocks WHERE device_id = ? AND status = 'active' AND consumed <= end_number - start_number ORDER BY allocated_at DESC LIMIT 1) WHERE clinic_id = ?")
-        .bind::<Text, _>(device_id).bind::<Text, _>(&snapshot.clinic_id)
-        .load::<IntRow>(conn).map_err(|error| error.to_string())?;
-    if !block.iter().any(|row| row.value > 0) {
-        return Err("No hay un bloque de números disponible para esta clínica y dispositivo.".to_owned());
-    }
-    Ok(snapshot)
-}
-
-fn bind_issued_snapshot_number(snapshot: &mut crate::api::IssuedSnapshot, consumed: &ConsumedNumber) -> Result<(), String> {
-    snapshot.rx_number = i32::try_from(consumed.number).map_err(|_| "Número de receta fuera de rango.")?;
-    snapshot.rx_block_id = consumed.block_id.clone();
-    let number = snapshot.variables.iter_mut().find(|(key, _)| key == "prescription.number")
-        .ok_or("Falta el número en las variables de emisión.")?;
-    number.1 = format!("{:06}", snapshot.rx_number);
-    snapshot.validate_structure()
-}
-
-pub fn offline_sign(
-    conn: &mut SqliteConnection,
-    prescription_id: &str,
-    device_id: &str,
-    doctor_id: &str,
-    actor_id: &str,
-) -> Result<OfflineSignResult, String> {
-    immediate(conn, |conn| {
-        let prescription = get_prescription(conn, prescription_id)?
-            .ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
-        authorize_action(conn, &prescription, "sign", actor_id, Some(doctor_id))?;
-        ensure_draft_editable(conn, prescription_id)?;
-        ensure_draft_base(conn, prescription_id)?;
-        if prescription.get("status").and_then(Value::as_str) != Some("draft") {
-            return Err("Solo un borrador puede firmarse.".to_owned());
-        }
-        let at = now();
-        let mut snapshot = capture_issued_snapshot(conn, &prescription, prescription_id, device_id, doctor_id, actor_id, &at)?;
-        let consumed = consume_local_rx_number(conn, device_id).map_err(|exhausted| {
-            format!(
-                "Bloque de números agotado. Quedan {} números.",
-                exhausted.remaining
-            )
-        })?;
-        bind_issued_snapshot_number(&mut snapshot, &consumed)?;
-        let client_id = prescription
-            .get("clientId")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        diesel::sql_query(
-            "UPDATE prescriptions SET status = 'signed', doctor_id = :doctor_id, rx_number = :rx_number, rx_block_id = :rx_block_id, signed_at = :signed_at, synced_at = NULL, updated_at = :updated_at, issued_snapshot_json = :snapshot WHERE id = :id",
-        )
-        .bind::<Text, _>(doctor_id)
-        .bind::<Integer, _>(&(consumed.number as i32))
-        .bind::<Text, _>(consumed.block_id.as_str())
-        .bind::<Text, _>(at.as_str())
-        .bind::<Text, _>(at.as_str())
-        .bind::<Text, _>(serde_json::to_string(&snapshot).map_err(|error| error.to_string())?)
-        .bind::<Text, _>(prescription_id)
-        .execute(conn)
-        .map_err(|error| error.to_string())?;
-        let mut state = load_draft_state(conn, prescription_id)?;
-        if state.get("signBlocked") == Some(&json!(true)) {
-            for row in related_outbox(conn, prescription_id)? {
-                if row.get("operation").and_then(Value::as_str) == Some("sign_prescription") {
-                    mark_outbox_synced(conn, row["id"].as_str().ok_or("Operación inválida.")?)?;
-                }
-            }
-            state["signBlocked"] = json!(false);
-            save_draft_state(conn, prescription_id, &state)?;
-        }
-        let outbox_id = enqueue_outbox(
-            conn,
-            "sign_prescription",
-            "prescription",
-            prescription_id,
-            &json!({
-                "prescriptionId": prescription_id,
-                "rxNumber": consumed.number,
-                "rxBlockId": consumed.block_id,
-                "clientId": client_id,
-                "doctorId": doctor_id,
-                "createdBy": actor_id,
-                "signedAt": at,
-                "issuedSnapshot": snapshot,
-            }),
-        )?;
-        Ok(OfflineSignResult {
-            rx_number: consumed.number,
-            rx_block_id: consumed.block_id.clone(),
-            outbox_id,
-            remaining: consumed.remaining,
-        })
-    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2399,7 +1993,7 @@ fn create_local_prescription_inner(
 ) -> Result<LocalCreatePrescription, String> {
     let identity = local_identity(conn)?.ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
     let row = json!({"clinicId": clinic_id, "doctorId": doctor_id, "status": "draft"});
-    authorize_action(conn, &row, "edit", actor_id, None)?;
+    authorize_edit(conn, &row, actor_id)?;
     let role = identity.get("role").and_then(Value::as_str);
     let current_doctor = identity.pointer("/doctor/id").and_then(Value::as_str);
     if (role == Some("doctor") && (current_doctor.is_none() || doctor_id != current_doctor))
@@ -2451,8 +2045,8 @@ fn create_local_prescription_inner(
     let warning_signs = clean_local_text(warning_signs, 2000);
     let instructions = clean_local_text(instructions, 8000);
     diesel::sql_query(
-        "INSERT INTO prescriptions (id, patient_id, doctor_id, clinic_id, template_version_id, diagnosis, validity, recetario_type, validity_days, warning_signs, instructions, status, rx_number, rx_block_id, signed_at, synced_at, client_id, created_at, updated_at, created_by) \
-         VALUES (:id, :patient_id, :doctor_id, :clinic_id, :template_version_id, :diagnosis, :validity, :recetario_type, :validity_days, :warning_signs, :instructions, 'draft', NULL, NULL, NULL, NULL, :client_id, :created_at, :updated_at, :created_by)",
+        "INSERT INTO prescriptions (id, patient_id, doctor_id, clinic_id, template_version_id, diagnosis, validity, recetario_type, validity_days, warning_signs, instructions, client_id, created_at, updated_at, created_by) \
+         VALUES (:id, :patient_id, :doctor_id, :clinic_id, :template_version_id, :diagnosis, :validity, :recetario_type, :validity_days, :warning_signs, :instructions, :client_id, :created_at, :updated_at, :created_by)",
     )
     .bind::<Text, _>(id.as_str())
     .bind::<Text, _>(patient_id)
@@ -2546,7 +2140,7 @@ fn update_local_prescription_inner(
     ensure_draft_base(conn, prescription_id)?;
     let prescription = get_prescription(conn, prescription_id)?
         .ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
-    authorize_action(conn, &prescription, "edit", actor_id, None)?;
+    authorize_edit(conn, &prescription, actor_id)?;
     if prescription.get("status").and_then(Value::as_str) != Some("draft") {
         return Err("La receta no se puede editar.".to_owned());
     }
@@ -2625,7 +2219,7 @@ fn upsert_local_prescription_item_inner(
     ensure_draft_base(conn, prescription_id)?;
     let prescription = get_prescription(conn, prescription_id)?
         .ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
-    authorize_action(conn, &prescription, "edit", actor_id, None)?;
+    authorize_edit(conn, &prescription, actor_id)?;
     if prescription.get("status").and_then(Value::as_str) != Some("draft") {
         return Err("La receta no se puede editar.".to_owned());
     }
@@ -2754,7 +2348,8 @@ fn read_local_items(conn: &mut SqliteConnection, prescription_id: &str) -> Resul
 }
 
 pub fn cached_pinned_asset_ids(conn: &mut SqliteConnection) -> Result<Vec<String>, String> {
-    let rows = diesel::sql_query("SELECT asset_id AS value FROM template_version_assets")
+    let rows = diesel::sql_query("SELECT asset_id AS value FROM template_version_assets UNION \
+        SELECT json_extract(json_each.value, '$.id') AS value FROM prescriptions, json_each(issued_snapshot_json, '$.assets')")
         .load::<TextRow>(conn)
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().map(|row| row.value).collect())
@@ -2924,105 +2519,6 @@ pub fn update_local_patient(
     )
 }
 
-pub fn offline_void(
-    conn: &mut SqliteConnection,
-    prescription_id: &str,
-    reason: &str,
-    actor_id: &str,
-) -> Result<String, String> {
-    let reason = reason.trim().to_owned();
-    if reason.is_empty() {
-        return Err("Escribe el motivo de anulación.".to_owned());
-    }
-    let prescription = get_prescription(conn, prescription_id)?
-        .ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
-    authorize_action(conn, &prescription, "transition", actor_id, None)?;
-    if prescription.get("status").and_then(Value::as_str) != Some("signed") {
-        return Err("Solo una receta firmada puede anularse.".to_owned());
-    }
-    let at = now();
-    diesel::sql_query(
-        "UPDATE prescriptions SET status = 'voided', voided_at = :voided_at, void_reason = :void_reason, synced_at = NULL, updated_at = :updated_at WHERE id = :id",
-    )
-    .bind::<Text, _>(at.as_str())
-    .bind::<Text, _>(reason.as_str())
-    .bind::<Text, _>(at.as_str())
-    .bind::<Text, _>(prescription_id)
-    .execute(conn)
-    .map_err(|error| error.to_string())?;
-    enqueue_outbox(
-        conn,
-        "void_prescription",
-        "prescription",
-        prescription_id,
-        &json!({
-            "prescriptionId": prescription_id,
-            "voidReason": reason,
-            "createdBy": actor_id,
-        }),
-    )
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct OfflineSupersedeResult {
-    pub id: String,
-    pub rx_number: i64,
-    pub rx_block_id: String,
-    pub outbox_id: String,
-}
-
-pub fn offline_supersede(
-    conn: &mut SqliteConnection,
-    prescription_id: &str,
-    device_id: &str,
-    doctor_id: &str,
-    actor_id: &str,
-) -> Result<OfflineSupersedeResult, String> {
-    immediate(conn, |conn| {
-        let original = get_prescription(conn, prescription_id)?
-            .ok_or_else(|| "Receta no encontrada en la caché local.".to_owned())?;
-        authorize_action(conn, &original, "transition", actor_id, Some(doctor_id))?;
-        let at = now();
-        let id = Uuid::now_v7().to_string();
-        let mut replacement = original.clone();
-        replacement["id"] = id.clone().into();
-        replacement["clientId"] = id.clone().into();
-        let mut snapshot = capture_issued_snapshot(conn, &replacement, prescription_id, device_id, doctor_id, actor_id, &at)?;
-        let consumed = consume_local_rx_number(conn, device_id)
-            .map_err(|_| "Bloque de números agotado.".to_owned())?;
-        bind_issued_snapshot_number(&mut snapshot, &consumed)?;
-        cache_prescription(conn, &json!({
-            "id": id, "patient_id": original["patientId"], "doctor_id": doctor_id,
-            "clinic_id": original["clinicId"], "template_version_id": original["templateVersionId"],
-            "status": "signed", "rx_number": consumed.number, "rx_block_id": consumed.block_id,
-            "diagnosis": original["diagnosis"], "validity": original["validity"],
-            "recetario_type": original["recetarioType"], "validity_days": original["validityDays"],
-            "warning_signs": original["warningSigns"], "instructions": original["instructions"],
-            "signed_at": at, "issued_snapshot": snapshot, "client_id": id, "supersedes_id": prescription_id,
-            "created_at": at, "updated_at": at, "created_by": actor_id
-        }))?;
-        for item in local_prescription_items(conn, prescription_id)? {
-            cache_prescription_item(conn, &json!({
-                "id": Uuid::now_v7().to_string(), "prescription_id": id,
-                "position": item["position"], "med_name": item["medName"], "dose": item["dose"],
-                "route": item["route"], "frequency": item["frequency"], "duration": item["duration"],
-                "quantity": item["quantity"], "quantity_number": item["quantityNumber"], "notes": item["notes"],
-                "created_at": at, "updated_at": at, "created_by": actor_id
-            }))?;
-        }
-        diesel::sql_query("UPDATE prescriptions SET status = 'superseded', synced_at = NULL, updated_at = ? WHERE id = ?")
-            .bind::<Text, _>(&at).bind::<Text, _>(prescription_id)
-            .execute(conn).map_err(|error| error.to_string())?;
-        let outbox_id = enqueue_outbox(conn, "supersede_prescription", "prescription", &id, &json!({
-            "prescriptionId": prescription_id, "newPrescriptionId": id, "rxNumber": consumed.number,
-            "rxBlockId": consumed.block_id, "clientId": id, "doctorId": doctor_id,
-            "createdBy": actor_id, "signedAt": at, "issuedSnapshot": snapshot
-        }))?;
-        Ok(OfflineSupersedeResult { id, rx_number: consumed.number, rx_block_id: consumed.block_id, outbox_id })
-    })
-}
-
-
 #[cfg(test)]
 pub(crate) mod issued_snapshot_tests {
     use super::*;
@@ -3039,7 +2535,7 @@ pub(crate) mod issued_snapshot_tests {
         }).to_string()).unwrap();
         cache_clinic(conn, &json!({
             "id": "clinic", "name": "Fixture Clinic", "address": "Fixture Address", "phone": "Fixture Phone",
-            "timezone": "America/Guayaquil", "retention_days": 30, "rx_block_size": 50,
+            "timezone": "America/Guayaquil", "retention_days": 30,
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
         })).unwrap();
         cache_patient(conn, &json!({
@@ -3060,266 +2556,112 @@ pub(crate) mod issued_snapshot_tests {
         })).unwrap();
     }
 
-    fn fixture() -> (PathBuf, SqliteConnection) {
+    pub(crate) fn server_issued(id: &str, doctor: &str, status: &str) -> Value {
+        let doc_json = crate::forms::default_document_json();
+        let theme = "{\"marginMm\":14}";
+        let issued_at = "2026-01-01T15:00:00Z";
+        let variables = crate::forms::TEMPLATE_VARIABLES.map(|key| {
+            let value = match key {
+                "patient.name" => "Fixture Patient",
+                "doctor.name" => "Fixture Doctor",
+                "clinic.name" => "Fixture Clinic",
+                "prescription.number" => "000100",
+                "prescription.date" => "01-01-2026",
+                "prescription.time" => "10:00",
+                "prescription.diagnosis" => "Frozen clinical content",
+                _ => "—",
+            };
+            (key, value)
+        });
+        let snapshot = json!({
+            "version": 1, "prescriptionId": id, "clientId": id, "clinicId": "clinic",
+            "patientId": "patient", "patientBirthDate": null, "doctorId": doctor, "actorId": "actor",
+            "deviceId": "server-device", "templateVersionId": "template", "rxNumber": 100,
+            "issuedAt": issued_at, "docSha256": hex::encode(Sha256::digest(doc_json.as_bytes())),
+            "docJson": doc_json, "theme": theme, "themeSha256": hex::encode(Sha256::digest(theme)),
+            "assets": [], "variables": variables, "medications": [{"name":"Fixture medicine",
+                "dose":"Fixture dose","route":"","frequency":"","duration":"","quantity":"","notes":""}]
+        });
+        json!({
+            "id": id, "patientId": "patient", "doctorId": doctor, "clinicId": "clinic",
+            "templateVersionId": "template", "status": status, "revision": 1, "clientId": id,
+            "diagnosis": "Frozen clinical content", "rxNumber": 100, "signedAt": issued_at,
+            "createdAt": now(), "updatedAt": issued_at, "createdBy": "actor", "items": [],
+            "verification": {"code": "AAAA-BBBB-CCCC-DDDD", "status": if status == "signed" { "valid" } else { status }},
+            "issuedSnapshot": snapshot
+        })
+    }
+
+    pub(crate) fn trusted_origin(conn: &mut SqliteConnection) {
+        set_meta(conn, "pdf_public_base", &json!({"server": crate::http::api_base(), "base": "https://example.test"}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn online_first_prescriptions_cached_issued_document_survives_restart_and_expires() {
         let path = std::env::temp_dir().join(format!("issued-snapshot-{}.sqlite", Uuid::now_v7()));
         let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
         initialize_test_db(&mut conn);
         seed_render_inputs(&mut conn, "actor", "doctor");
-        cache_rx_block(&mut conn, &json!({
-            "id": "block", "clinic_id": "clinic", "device_id": "device", "start_number": 100, "end_number": 109,
-            "consumed": 0, "status": "active", "allocated_at": "2026-01-01T00:00:00Z",
-            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
-        })).unwrap();
-        cache_prescription(&mut conn, &json!({
-            "id": "issued", "patient_id": "patient", "doctor_id": "doctor", "clinic_id": "clinic",
-            "template_version_id": "template", "status": "draft", "client_id": "issued", "revision": 0,
-            "diagnosis": "Fixture diagnosis", "recetario_type": "ambulatorio", "validity_days": 3,
-            "warning_signs": "Fixture warning", "instructions": "Fixture instructions",
-            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z", "created_by": "actor"
-        })).unwrap();
-        for (position, name) in [(2, "Fixture B"), (1, "Fixture A")] {
-            cache_prescription_item(&mut conn, &json!({
-                "id": format!("item-{position}"), "prescription_id": "issued", "position": position,
-                "med_name": name, "dose": "Fixture dose", "route": "Fixture route", "frequency": "Fixture frequency",
-                "duration": "Fixture duration", "quantity": "Fixture quantity", "quantity_number": position,
-                "notes": "Fixture notes", "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
-            })).unwrap();
-        }
-        (path, conn)
-    }
-
-    fn preview(conn: &mut SqliteConnection) -> crate::api::PrescriptionPreview {
-        let profile = serde_json::from_str::<crate::api::Me>(&get_meta(conn, "session_profile").unwrap().unwrap()).unwrap();
-        crate::build_local_preview(conn, "issued", &profile).unwrap().unwrap()
-    }
-
-    #[test]
-    fn issued_snapshot_restart_cache_mutation_transport_and_final_replay() {
-        let (path, mut conn) = fixture();
-        let before = Utc::now().timestamp();
-        let sign = offline_sign(&mut conn, "issued", "device", "doctor", "actor").unwrap();
-        let row = get_prescription(&mut conn, "issued").unwrap().unwrap();
-        let snapshot = issued_snapshot_from_row(&row).unwrap();
-        assert!(DateTime::parse_from_rfc3339(&snapshot.issued_at).unwrap().timestamp() >= before);
-        assert_eq!(row["signedAt"], snapshot.issued_at);
-        assert_eq!(snapshot.medications[0].name, "Fixture A");
-        assert_eq!(snapshot.medications[1].quantity_number, Some(2));
-        let provisional = preview(&mut conn);
-        assert!(provisional.provisional);
-        assert!(provisional.qr_data_url.is_none());
-        let original_outbox = outbox_rows(&mut conn).unwrap();
-        let payload: Value = serde_json::from_str(original_outbox[0]["payloadJson"].as_str().unwrap()).unwrap();
-        assert_eq!(payload["issuedSnapshot"], row["issuedSnapshot"]);
-        assert!(offline_sign(&mut conn, "issued", "device", "doctor", "actor").is_err());
-        assert_eq!(active_block_remaining(&mut conn, "device").unwrap(), 9);
+        trusted_origin(&mut conn);
+        let mut server = server_issued("issued", "doctor", "signed");
+        let mut snapshot: crate::api::IssuedSnapshot = serde_json::from_value(server["issuedSnapshot"].clone()).unwrap();
+        let mut document = crate::forms::parse_document(&snapshot.doc_json).unwrap();
+        document.letterhead.logo_asset_id = Some("pinned-logo".into());
+        snapshot.doc_json = serde_json::to_string(&document).unwrap();
+        snapshot.doc_sha256 = hex::encode(Sha256::digest(snapshot.doc_json.as_bytes()));
+        let image = crate::pdf::qr_png("synthetic logo").unwrap();
+        let image_hash = hex::encode(Sha256::digest(&image));
+        snapshot.assets.push(crate::api::IssuedSnapshotAsset { id: "pinned-logo".into(), sha256: image_hash.clone() });
+        server["issuedSnapshot"] = json!(snapshot);
+        let image_path = path.with_extension("png");
+        std::fs::write(&image_path, &image).unwrap();
+        diesel::sql_query("INSERT INTO asset_cache VALUES ('pinned-logo', ?, ?, ?, ?)")
+            .bind::<Text, _>(&image_hash)
+            .bind::<Integer, _>(image.len() as i32)
+            .bind::<Text, _>(image_path.to_string_lossy().as_ref())
+            .bind::<Text, _>(now())
+            .execute(&mut conn).unwrap();
+        let row = observe_server_draft(&mut conn, &server).unwrap();
+        let expected = issued_snapshot_preview(&mut conn, &row).unwrap();
+        assert_eq!(expected.rx_number, Some(100));
+        assert_eq!(expected.issued_at, "2026-01-01T15:00:00Z");
+        assert_eq!(expected.medications[0].name, "Fixture medicine");
+        assert!(expected.variables.iter().any(|variable| variable.value == "Frozen clinical content"));
+        assert!(expected.qr_data_url.is_some());
+        assert_eq!(expected.image_sources[0].asset_id, "pinned-logo");
         drop(conn);
         let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
-        exec(&mut conn, "UPDATE patients SET full_name = 'Changed', birth_date = '2010-01-01', national_id = 'changed', sex = 'changed', medical_record_no = 'changed', allergies = 'changed'").unwrap();
-        exec(&mut conn, "UPDATE clinics SET name = 'Changed', address = 'Changed', phone = 'Changed'").unwrap();
+        exec(&mut conn, "UPDATE patients SET full_name = 'Changed'").unwrap();
         exec(&mut conn, "UPDATE template_versions SET doc_json = '{}', theme = '{}'").unwrap();
-        exec(&mut conn, "UPDATE prescriptions SET diagnosis = 'Changed', validity_days = 99, warning_signs = 'Changed', instructions = 'Changed'").unwrap();
-        exec(&mut conn, "DELETE FROM prescription_items").unwrap();
-        let mut profile: Value = serde_json::from_str(&get_meta(&mut conn, "session_profile").unwrap().unwrap()).unwrap();
-        profile["profile"]["displayName"] = "Changed".into();
-        profile["doctor"]["specialty"] = "Changed".into();
-        profile["doctor"]["nationalId"] = "Changed".into();
-        profile["doctor"]["licenseNo"] = "Changed".into();
-        profile["doctor"]["phone"] = "Changed".into();
-        profile["doctor"]["email"] = "Changed".into();
-        set_meta(&mut conn, "session_profile", &profile.to_string()).unwrap();
-        assert_eq!(preview(&mut conn), provisional);
-        assert!(crate::finish_prescription_replay(&mut conn, &sign.outbox_id, 0, Err(crate::http::RequestError::Network("fixture transport unavailable".into()))));
-        assert!(has_pending_outbox(&mut conn, "issued").unwrap());
-        assert_eq!(outbox_rows(&mut conn).unwrap()[0]["payloadJson"], original_outbox[0]["payloadJson"]);
-        assert_eq!(preview(&mut conn), provisional);
-        assert!(cache_prescription(&mut conn, &json!({"id":"issued", "clinic_id":"clinic", "doctor_id":"doctor", "status":"signed"})).is_err());
-        assert!(!evict_local_cache_row(&mut conn, "prescriptions", "issued").unwrap());
-        assert!(!crate::finish_prescription_replay(&mut conn, &sign.outbox_id, 1, Err(crate::http::RequestError::Response("fixture mismatch".into()))));
-        assert!(has_pending_outbox(&mut conn, "issued").unwrap());
-        assert_eq!(outbox_rows(&mut conn).unwrap()[0]["payloadJson"], original_outbox[0]["payloadJson"]);
-        assert_eq!(preview(&mut conn), provisional);
-        let mut response = row.clone();
-        response["verification"] = json!({"code": "fixture-opaque-code", "status": "valid", "createdAt": snapshot.issued_at, "updatedAt": snapshot.issued_at});
-        let mut altered = payload.clone();
-        altered["issuedSnapshot"]["variables"][0][1] = "Altered".into();
-        assert!(apply_issued_snapshot_reconciliation(&mut conn, &altered, &response).is_err());
-        assert_eq!(preview(&mut conn), provisional);
-        apply_issued_snapshot_reconciliation(&mut conn, &payload, &response).unwrap();
-        apply_issued_snapshot_reconciliation(&mut conn, &payload, &response).unwrap();
-        assert!(!crate::finish_prescription_replay(&mut conn, &sign.outbox_id, 1, Ok(())));
-        let final_preview = preview(&mut conn);
-        assert!(!final_preview.provisional);
-        assert!(final_preview.qr_data_url.is_some());
-        assert_eq!(final_preview.doc_json, provisional.doc_json);
-        assert_eq!(final_preview.variables, provisional.variables);
-        assert_eq!(final_preview.medications, provisional.medications);
-        assert_eq!(final_preview.image_sources, provisional.image_sources);
-        assert_eq!(final_preview.margin_mm, provisional.margin_mm);
-        assert_eq!(final_preview.issued_at, provisional.issued_at);
-        let final_row = get_prescription(&mut conn, "issued").unwrap().unwrap();
-        let input = issued_snapshot_pdf_input(&mut conn, &final_row, "fixture.pdf").unwrap();
-        assert_eq!(input.values, snapshot.variables);
-        assert_eq!(input.medications, snapshot.medications);
-        assert!(matches!(input.mode, crate::pdf::RenderMode::Final { .. }));
-        assert!(render_prescription_pdf(&mut conn, "issued", &input).unwrap().starts_with(b"%PDF-"));
-        assert_eq!(issued_snapshot_from_row(&final_row).unwrap(), snapshot);
-        offline_void(&mut conn, "issued", "Fixture void reason", "actor").unwrap();
-        assert_eq!(issued_snapshot_from_row(&get_prescription(&mut conn, "issued").unwrap().unwrap()).unwrap(), snapshot);
-        assert_eq!(preview(&mut conn).variables, provisional.variables);
-        drop(conn);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn issued_snapshot_missing_inputs_and_assets_never_consume_number() {
-        let (path, mut conn) = fixture();
-        for statement in [
-            "DELETE FROM patients",
-            "DELETE FROM clinics",
-            "DELETE FROM template_versions",
-            "UPDATE template_versions SET doc_json = '{}'",
-            "UPDATE template_versions SET status = 'draft'",
-        ] {
-            exec(&mut conn, statement).unwrap();
-            let error = offline_sign(&mut conn, "issued", "device", "doctor", "actor").unwrap_err();
-            assert!(!error.contains("transaction"), "{error}");
-            assert_eq!(active_block_remaining(&mut conn, "device").unwrap(), 10);
-            assert!(outbox_rows(&mut conn).unwrap().is_empty());
-            seed_render_inputs(&mut conn, "actor", "doctor");
+        assert_eq!(issued_snapshot_preview(&mut conn, &row).unwrap(), expected);
+        assert!(update_local_prescription(&mut conn, "issued", "edit", "", "ambulatorio", None, "", "", "actor").is_err());
+        for status in ["superseded", "voided"] {
+            let mut transition = server.clone();
+            transition["status"] = json!(status);
+            transition["verification"]["status"] = json!(status);
+            let row = observe_server_draft(&mut conn, &transition).unwrap();
+            let mut transitioned = expected.clone();
+            transitioned.status = status.to_owned();
+            assert_eq!(issued_snapshot_preview(&mut conn, &row).unwrap(), transitioned);
+            let (input, filename) = offline_pdf_action_input(&mut conn, "issued").unwrap();
+            assert!(matches!(&input.mode, crate::pdf::RenderMode::Final { code, verify_url }
+                if code == "AAAA-BBBB-CCCC-DDDD" && verify_url == "https://example.test/verify/AAAA-BBBB-CCCC-DDDD"));
+            assert!(filename.contains("Fixture Patient-receta-01-01-2026"));
+            assert_eq!(input.assets, vec![("pinned-logo".to_owned(), image.clone())]);
+            assert!(crate::pdf::render(&input).unwrap().starts_with(b"%PDF-"));
         }
-        let mut document = crate::forms::parse_document(&crate::forms::default_document_json()).unwrap();
-        document.letterhead.logo_asset_id = Some("asset".into());
-        diesel::sql_query("UPDATE template_versions SET doc_json = ?")
-            .bind::<Text, _>(serde_json::to_string(&document).unwrap()).execute(&mut conn).unwrap();
-        assert!(offline_sign(&mut conn, "issued", "device", "doctor", "actor").is_err());
-        let bytes = crate::pdf::qr_png("issued-snapshot-asset-fixture").unwrap();
-        let hash = hex::encode(Sha256::digest(&bytes));
-        cache_asset_meta(&mut conn, &json!({
-            "id": "asset", "clinic_id": "clinic", "kind": "logo", "status": "ready", "sha256": hash,
-            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
-        })).unwrap();
-        upsert_pinned_assets(&mut conn, "template", &["asset".into()]).unwrap();
-        assert!(offline_sign(&mut conn, "issued", "device", "doctor", "actor").is_err());
-        assert_eq!(active_block_remaining(&mut conn, "device").unwrap(), 10);
-        let asset_path = path.with_extension("png");
-        std::fs::write(&asset_path, b"corrupt").unwrap();
-        diesel::sql_query("INSERT INTO asset_cache VALUES ('asset', ?, ?, ?, ?)")
-            .bind::<Text, _>(&hash).bind::<Integer, _>(bytes.len() as i32)
-            .bind::<Text, _>(asset_path.to_string_lossy().as_ref()).bind::<Text, _>(now()).execute(&mut conn).unwrap();
-        assert!(offline_sign(&mut conn, "issued", "device", "doctor", "actor").is_err());
-        assert_eq!(active_block_remaining(&mut conn, "device").unwrap(), 10);
-        assert!(outbox_rows(&mut conn).unwrap().is_empty());
-        std::fs::write(&asset_path, &bytes).unwrap();
-        offline_sign(&mut conn, "issued", "device", "doctor", "actor").unwrap();
-        assert_eq!(preview(&mut conn).image_sources.len(), 1);
-        let provisional = preview(&mut conn);
-        let row = get_prescription(&mut conn, "issued").unwrap().unwrap();
-        let pending = outbox_rows(&mut conn).unwrap();
-        let payload: Value = serde_json::from_str(pending[0]["payloadJson"].as_str().unwrap()).unwrap();
-        let mut response = row.clone();
-        response["verification"] = json!({"code":"fixture-asset-code", "status":"valid", "createdAt":row["signedAt"], "updatedAt":row["signedAt"]});
-        apply_issued_snapshot_reconciliation(&mut conn, &payload, &response).unwrap();
-        exec(&mut conn, "UPDATE assets SET sha256 = 'changed', status = 'deleted'").unwrap();
-        let final_preview = preview(&mut conn);
-        assert_eq!(final_preview.image_sources, provisional.image_sources);
-        assert_eq!(final_preview.doc_json, provisional.doc_json);
-        assert_eq!(final_preview.variables, provisional.variables);
-        assert!(!final_preview.provisional);
-        let final_row = get_prescription(&mut conn, "issued").unwrap().unwrap();
-        let input = issued_snapshot_pdf_input(&mut conn, &final_row, "asset-fixture.pdf").unwrap();
-        assert_eq!(input.assets, vec![("asset".to_owned(), bytes.clone())]);
-        assert!(render_prescription_pdf(&mut conn, "issued", &input).unwrap().starts_with(b"%PDF-"));
-        exec(&mut conn, "DELETE FROM template_version_assets").unwrap();
-        assert!(!evict_asset_cache(&mut conn, "asset").unwrap());
-        std::fs::write(&asset_path, b"changed").unwrap();
-        let row = get_prescription(&mut conn, "issued").unwrap().unwrap();
+        let mut changed = server;
+        changed["issuedSnapshot"]["medications"][0]["name"] = json!("Changed medication");
+        assert!(observe_server_draft(&mut conn, &changed).is_err());
+        assert_eq!(evict_expired(&mut conn).unwrap(), 0);
+        exec(&mut conn, "UPDATE prescriptions SET created_at = '2000-01-01T00:00:00Z'").unwrap();
+        assert_eq!(evict_expired(&mut conn).unwrap(), 1);
+        assert!(offline_pdf_action_input(&mut conn, "issued").is_err());
         assert!(issued_snapshot_preview(&mut conn, &row).is_err());
-        drop(conn);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_file(asset_path).unwrap();
-    }
-
-    #[test]
-    fn issued_snapshot_outbox_failure_rolls_back_entire_issue() {
-        let (path, mut conn) = fixture();
-        exec(&mut conn, "CREATE TRIGGER reject_issue BEFORE INSERT ON outbox WHEN NEW.operation = 'sign_prescription' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END").unwrap();
-        assert!(offline_sign(&mut conn, "issued", "device", "doctor", "actor").is_err());
-        let row = get_prescription(&mut conn, "issued").unwrap().unwrap();
-        assert_eq!(row["status"], "draft");
-        assert!(row["signedAt"].is_null());
-        assert!(row["issuedSnapshot"].is_null());
-        assert_eq!(active_block_remaining(&mut conn, "device").unwrap(), 10);
         assert!(outbox_rows(&mut conn).unwrap().is_empty());
         drop(conn);
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[tokio::test]
-    async fn issued_snapshot_migration_preserves_legacy_pending_without_backfill() {
-        use diesel::connection::SimpleConnection;
-        let path = std::env::temp_dir().join(format!("issued-snapshot-legacy-{}.sqlite", Uuid::now_v7()));
-        let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
-        conn.batch_execute(&SCHEMA.replace("  issued_snapshot_json TEXT,\n", "")
-            .replace("  verification_json TEXT,\n", "").replace("  revision INTEGER,\n", "")).unwrap();
-        seed_render_inputs(&mut conn, "actor", "doctor");
-        exec(&mut conn, "INSERT INTO prescriptions (id, patient_id, doctor_id, clinic_id, status, client_id, created_at, updated_at) VALUES ('legacy', 'patient', 'doctor', 'clinic', 'signed', 'legacy', '2026', '2026'), ('draft', 'patient', 'doctor', 'clinic', 'draft', 'draft', '2026', '2026'), ('pending', 'patient', 'doctor', 'clinic', 'signed', 'pending', '2026', '2026')").unwrap();
-        let pending = json!({"prescriptionId": "pending", "rxNumber": 9, "rxBlockId": "old-block", "signedAt": "2026-01-01T00:00:00Z", "createdBy": "actor"});
-        diesel::sql_query("INSERT INTO outbox (id, operation, entity_type, entity_id, payload_json, status, created_at, updated_at) VALUES ('legacy-sign', 'sign_prescription', 'prescription', 'pending', ?, 'pending', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')")
-            .bind::<Text,_>(pending.to_string()).execute(&mut conn).unwrap();
-        let original = outbox_rows(&mut conn).unwrap();
-        migrate_issued_snapshot(&mut conn).unwrap();
-        migrate_draft_conflicts(&mut conn).unwrap();
-        migrate_issued_snapshot(&mut conn).unwrap();
-        migrate_draft_conflicts(&mut conn).unwrap();
-        let scope = local_scope(&mut conn).unwrap().unwrap();
-        for id in ["legacy", "draft", "pending"] {
-            set_meta(&mut conn, &format!("prescription_scope:{id}"), &scope).unwrap();
-        }
-        drop(conn);
-        let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
-        assert_eq!(outbox_rows(&mut conn).unwrap(), original);
-        let state = draft_conflict_state(&mut conn,"pending").unwrap().unwrap();
-        assert_eq!(state["state"],"legacy_review");
-        assert!(state["baseRevision"].is_null());
-        for id in ["legacy", "pending"] {
-            let row = get_prescription(&mut conn, id).unwrap().unwrap();
-            assert!(row["revision"].is_null());
-            let displayed: crate::api::Prescription = serde_json::from_value(row.clone()).unwrap();
-            assert_eq!(displayed.revision,None);
-            if id == "pending" {
-                let state = draft_conflict_state(&mut conn,id).unwrap().unwrap();
-                assert_eq!(state["state"],"legacy_review");
-                assert!(state["baseRevision"].is_null());
-            }
-            assert!(row["issuedSnapshot"].is_null());
-            assert_eq!(issued_snapshot_preview(&mut conn, &row).unwrap_err(), HISTORY_UNAVAILABLE);
-        }
-        assert!(matches!(crate::replay_prescription_outbox("sign_prescription", &pending).await, Err(crate::http::RequestError::Response(_))));
-        assert!(update_local_prescription(&mut conn, "draft", "Editable", "", "ambulatorio", None, "", "", "actor").is_ok());
-        assert_eq!(outbox_rows(&mut conn).unwrap()[0], original[0]);
-        drop(conn);
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    fn issued_snapshot_supersede_preserves_original_and_freezes_replacement() {
-        let (path, mut conn) = fixture();
-        offline_sign(&mut conn, "issued", "device", "doctor", "actor").unwrap();
-        let original = issued_snapshot_from_row(&get_prescription(&mut conn, "issued").unwrap().unwrap()).unwrap();
-        let corrected = offline_supersede(&mut conn, "issued", "device", "doctor", "actor").unwrap();
-        let old = get_prescription(&mut conn, "issued").unwrap().unwrap();
-        assert_eq!(old["status"], "superseded");
-        assert_eq!(issued_snapshot_from_row(&old).unwrap(), original);
-        let replacement = get_prescription(&mut conn, &corrected.id).unwrap().unwrap();
-        let replacement_snapshot = issued_snapshot_from_row(&replacement).unwrap();
-        assert_eq!(replacement_snapshot.rx_number, original.rx_number + 1);
-        assert_eq!(replacement_snapshot.medications, original.medications);
-        assert_eq!(replacement_snapshot.variables.iter().find(|(key, _)| key == "prescription.warning_signs"), original.variables.iter().find(|(key, _)| key == "prescription.warning_signs"));
-        let actual_items = local_prescription_items(&mut conn, &corrected.id).unwrap();
-        assert_eq!(actual_items[1]["quantityNumber"], 2);
-        assert_eq!(issued_snapshot_preview(&mut conn, &replacement).unwrap().medications, original.medications);
-        drop(conn);
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(image_path).unwrap();
     }
 }
 
@@ -3378,7 +2720,7 @@ fn migrate_draft_conflicts(conn: &mut SqliteConnection) -> Result<(), String> {
         if present.iter().all(|row| row.value == 0) {
             exec(conn, "ALTER TABLE prescriptions ADD COLUMN revision INTEGER")?;
         }
-        let rows = diesel::sql_query("SELECT DISTINCT COALESCE(json_extract(payload_json, '$.prescriptionId'), CASE WHEN entity_type = 'prescription' THEN entity_id END) AS value FROM outbox WHERE status IN ('pending','failed') AND operation IN ('create_prescription','update_prescription','upsert_prescription_item','delete_prescription_item','reorder_prescription_items','sign_prescription')")
+        let rows = diesel::sql_query("SELECT DISTINCT COALESCE(json_extract(payload_json, '$.prescriptionId'), CASE WHEN entity_type = 'prescription' THEN entity_id END) AS value FROM outbox WHERE status IN ('pending','failed') AND operation IN ('create_prescription','update_prescription','upsert_prescription_item','delete_prescription_item','reorder_prescription_items')")
             .load::<OptRow>(conn).map_err(|error| error.to_string())?;
         for id in rows.into_iter().filter_map(|row| row.value) {
             if get_meta(conn, &format!("draft_sync:{id}"))?.is_none() {
@@ -3423,7 +2765,7 @@ fn install_server_draft(conn: &mut SqliteConnection, current: &Value) -> Result<
     for (camel, snake) in [
         ("id","id"), ("patientId","patient_id"), ("doctorId","doctor_id"), ("clinicId","clinic_id"),
         ("templateVersionId","template_version_id"), ("status","status"), ("revision","revision"),
-        ("rxNumber","rx_number"), ("rxBlockId","rx_block_id"), ("diagnosis","diagnosis"),
+        ("rxNumber","rx_number"), ("diagnosis","diagnosis"),
         ("validity","validity"), ("recetarioType","recetario_type"), ("validityDays","validity_days"),
         ("warningSigns","warning_signs"), ("instructions","instructions"), ("signedAt","signed_at"),
         ("issuedSnapshot","issued_snapshot"), ("verification","verification"), ("voidedAt","voided_at"),
@@ -3435,11 +2777,6 @@ fn install_server_draft(conn: &mut SqliteConnection, current: &Value) -> Result<
     if row["recetario_type"].is_null() { row["recetario_type"] = json!("ambulatorio"); }
     if row["client_id"].is_null() { row["client_id"] = json!(id); }
     row["synced_at"] = json!(now());
-    let state = load_draft_state(conn, &id)?;
-    if state.get("recovery").is_some_and(|value| !value.is_null()) {
-        diesel::sql_query("UPDATE prescriptions SET issued_snapshot_json = NULL, verification_json = NULL WHERE id = ?")
-            .bind::<Text,_>(&id).execute(conn).map_err(|error| error.to_string())?;
-    }
     cache_prescription_unchecked(conn, &row)?;
     clear_prescription_items_unchecked(conn, &id)?;
     for item in current["items"].as_array().ok_or("Medicamentos inválidos.")? {
@@ -3476,9 +2813,7 @@ fn preserve_recovery(conn: &mut SqliteConnection, id: &str, state: &mut Value, r
     state["recovery"] = json!({
         "authoritative":false,"issued":false,"label":"Copia local de recuperación; no emitida",
         "reason":reason,"local":local,"operations":related_outbox(conn,id)?,
-        "provisionalSnapshot":local.get("issuedSnapshot"),
-        "consumedRxNumber":local.get("rxNumber"),"consumedRxBlockId":local.get("rxBlockId"),
-        "verification":null,"createdAt":now()
+        "createdAt":now()
     });
     Ok(())
 }
@@ -3500,7 +2835,6 @@ fn record_draft_conflict_inner(conn: &mut SqliteConnection, id: &str, current: &
         state["current"] = current.clone();
         state["state"] = json!("legacy_review");
         state["identityMismatch"] = json!(true);
-        state["signBlocked"] = json!(true);
         preserve_recovery(conn,id,&mut state,"La creación anterior tiene otra identidad en el servidor. Conserva esta copia y copia su contenido a un borrador nuevo; no se sobrescribirá ninguna receta.")?;
         state["pendingChoice"] = Value::Null;
         state["inflight"] = Value::Null;
@@ -3522,9 +2856,8 @@ fn record_draft_conflict_inner(conn: &mut SqliteConnection, id: &str, current: &
     state["inflight"] = Value::Null;
     state["state"] = json!("conflict");
     if current.get("status").and_then(Value::as_str) != Some("draft") {
-        preserve_recovery(conn, id, &mut state, "La receta del servidor ya está emitida; los cambios y números locales no se aplicaron.")?;
+        preserve_recovery(conn, id, &mut state, "La receta del servidor ya está emitida; los cambios del borrador local no se aplicaron.")?;
         state["state"] = json!("recovery");
-        state["signBlocked"] = json!(true);
         state["base"] = current.clone();
         state["baseRevision"] = current["revision"].clone();
         save_draft_state(conn, id, &state)?;
@@ -3542,7 +2875,6 @@ pub fn draft_conflict_state(conn: &mut SqliteConnection, id: &str) -> Result<Opt
     let mut state = load_draft_state(conn, id)?;
     if !matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "legacy_review" | "resolving" | "recovery"))
         && !state.get("recovery").is_some_and(|value| !value.is_null())
-        && state.get("signBlocked") != Some(&json!(true))
     {
         return Ok(None);
     }
@@ -3565,9 +2897,7 @@ pub fn observe_server_draft(conn: &mut SqliteConnection, current: &Value) -> Res
     immediate(conn, |conn| {
         let id = authorize_server_draft(conn, current)?;
         let mut state = load_draft_state(conn, &id)?;
-        let operations = related_outbox(conn, &id)?;
-        let active_pending = operations.iter().any(|row| row.get("operation").and_then(Value::as_str) != Some("sign_prescription")
-            || state.get("signBlocked") != Some(&json!(true)));
+        let active_pending = pending_outbox_for(conn, &id)?;
         let unresolved = matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "legacy_review" | "resolving" | "recovery"));
         if active_pending || unresolved {
             let journal_pending = state.get("pendingChoice").is_some_and(|value| !value.is_null())
@@ -3621,16 +2951,8 @@ pub fn prepare_draft_replay(conn: &mut SqliteConnection, row: &Value, current: &
         let operation = row.get("operation").and_then(Value::as_str).ok_or("Operación inválida.")?;
         let mut payload: Value = serde_json::from_str(row.get("payloadJson").and_then(Value::as_str).ok_or("Operación inválida.")?)
             .map_err(|error| error.to_string())?;
-        if !is_draft_operation(operation) && operation != "sign_prescription" {
-            if matches!(operation, "void_prescription" | "supersede_prescription") {
-                let id = replay_prescription_id(row, &payload).ok_or("Receta inválida.")?;
-                get_prescription(conn,&id)?.ok_or("Receta no encontrada en la caché local.")?;
-                let state = load_draft_state(conn,&id)?;
-                if matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "legacy_review" | "resolving" | "recovery")) {
-                    return Ok(None);
-                }
-            }
-            return Ok(Some(row.clone()));
+        if !is_draft_operation(operation) {
+            return Err("La operación no corresponde a un borrador.".to_owned());
         }
         let id = replay_prescription_id(row, &payload).ok_or("Receta inválida.")?;
         let local = get_prescription(conn, &id)?.ok_or("Receta no encontrada en la caché local.")?;
@@ -3658,7 +2980,6 @@ pub fn prepare_draft_replay(conn: &mut SqliteConnection, row: &Value, current: &
             return Ok(None);
         }
         if matches!(state.get("state").and_then(Value::as_str), Some("conflict" | "resolving" | "recovery"))
-            || (operation == "sign_prescription" && state.get("signBlocked") == Some(&json!(true)))
         {
             return Ok(None);
         }
@@ -3685,11 +3006,6 @@ pub fn prepare_draft_replay(conn: &mut SqliteConnection, row: &Value, current: &
             authorize_server_draft(conn, current)?;
             if current.get("id").and_then(Value::as_str) != Some(id.as_str()) { return Err("Receta inválida.".to_owned()); }
             if current.get("status").and_then(Value::as_str) != Some("draft") {
-                if operation == "sign_prescription" && current.get("issuedSnapshot") == payload.get("issuedSnapshot") {
-                    let mut prepared = row.clone();
-                    prepared["payloadJson"] = json!(payload.to_string());
-                    return Ok(Some(prepared));
-                }
                 record_draft_conflict_inner(conn, &id, current)?;
                 return Ok(None);
             }
@@ -3717,6 +3033,9 @@ pub fn prepare_draft_replay(conn: &mut SqliteConnection, row: &Value, current: &
 
 pub fn acknowledge_draft_replay(conn: &mut SqliteConnection, row: &Value, response: &Value) -> Result<(), String> {
     immediate(conn, |conn| {
+        if !row.get("operation").and_then(Value::as_str).is_some_and(is_draft_operation) {
+            return Err("La operación no corresponde a un borrador.".to_owned());
+        }
         let payload: Value = serde_json::from_str(row.get("payloadJson").and_then(Value::as_str).ok_or("Operación inválida.")?)
             .map_err(|error| error.to_string())?;
         let id = replay_prescription_id(row, &payload).ok_or("Receta inválida.")?;
@@ -3726,9 +3045,9 @@ pub fn acknowledge_draft_replay(conn: &mut SqliteConnection, row: &Value, respon
             .bind::<Text,_>(operation_id).load::<TextRow>(conn).map_err(|error| error.to_string())?;
         if statuses.iter().any(|row| row.value == "synced") { return Ok(()); }
         if statuses.is_empty() { return Err("Operación no encontrada.".to_owned()); }
-        if row.get("operation").and_then(Value::as_str) == Some("create_prescription")
-            && (response.get("status").and_then(Value::as_str) != Some("draft")
-                || response.get("revision").and_then(Value::as_i64).is_some_and(|revision| revision > 0))
+        if response.get("status").and_then(Value::as_str) != Some("draft")
+            || (row.get("operation").and_then(Value::as_str) == Some("create_prescription")
+                && response.get("revision").and_then(Value::as_i64).is_some_and(|revision| revision > 0))
         {
             return record_draft_conflict_inner(conn,&id,response);
         }
@@ -3841,12 +3160,11 @@ pub fn commit_draft_resolution(conn: &mut SqliteConnection, id: &str, response: 
         if resolution_draft(response) != pending["request"]["draft"] {
             return Err("La respuesta no coincide con el borrador elegido.".to_owned());
         }
-        preserve_recovery(conn, id, &mut state, "Contenido local conservado tras una elección explícita; cualquier firma anterior no se aplicará.")?;
+        preserve_recovery(conn, id, &mut state, "Contenido local conservado tras una elección explícita.")?;
         retire_draft_operations(conn, id, pending.get("operationIds"))?;
         state["lastAcknowledgedChoice"] = json!({"request":pending["request"],"response":response});
         state["pendingChoice"] = Value::Null;
         state["state"] = json!("clean");
-        state["signBlocked"] = json!(true);
         state["base"] = response.clone();
         state["baseRevision"] = response["revision"].clone();
         state["local"] = response.clone();
@@ -3877,7 +3195,6 @@ pub fn resolve_draft_use_server(conn: &mut SqliteConnection, id: &str, current: 
         state["base"] = current.clone();
         state["baseRevision"] = current["revision"].clone();
         state["local"] = current.clone();
-        state["signBlocked"] = json!(true);
         state["inflight"] = Value::Null;
         save_draft_state(conn, id, &state)?;
         install_server_draft(conn, current)
@@ -3894,7 +3211,7 @@ pub fn delete_local_prescription_item(conn: &mut SqliteConnection, id: &str, ite
         ensure_draft_editable(conn,id)?;
         ensure_draft_base(conn,id)?;
         let local = get_prescription(conn,id)?.ok_or("Receta no encontrada en la caché local.")?;
-        authorize_action(conn,&local,"edit",actor,None)?;
+        authorize_edit(conn,&local,actor)?;
         let deleted = diesel::sql_query("DELETE FROM prescription_items WHERE id = ? AND prescription_id = ?")
             .bind::<Text,_>(item_id).bind::<Text,_>(id).execute(conn).map_err(|error| error.to_string())?;
         if deleted != 1 { return Err("Medicamento no encontrado.".to_owned()); }
@@ -3912,7 +3229,7 @@ pub fn reorder_local_prescription_items(conn: &mut SqliteConnection, id: &str, i
         ensure_draft_editable(conn,id)?;
         ensure_draft_base(conn,id)?;
         let local = get_prescription(conn,id)?.ok_or("Receta no encontrada en la caché local.")?;
-        authorize_action(conn,&local,"edit",actor,None)?;
+        authorize_edit(conn,&local,actor)?;
         let items = read_local_items(conn,id)?;
         let unique: std::collections::HashSet<&str> = item_ids.iter().map(String::as_str).collect();
         if unique.len() != items.len() || unique.len() != item_ids.len()
@@ -3956,42 +3273,6 @@ pub fn copy_draft_recovery(conn: &mut SqliteConnection, id: &str, actor: &str) -
     })
 }
 
-pub fn pending_recovery_number_burns(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
-    let mut burns = Vec::new();
-    for row in list_prescriptions(conn,"")? {
-        let id = row["id"].as_str().ok_or("Receta inválida.")?;
-        let state = load_draft_state(conn,id)?;
-        let mut copies = state.get("recoveryHistory").and_then(Value::as_array).cloned().unwrap_or_default();
-        if let Some(recovery) = state.get("recovery").filter(|value| !value.is_null()) { copies.push(recovery.clone()); }
-        let mut seen = std::collections::HashSet::new();
-        for copy in copies {
-            let Some(block) = copy.get("consumedRxBlockId").and_then(Value::as_str) else { continue; };
-            let Some(number) = copy.get("consumedRxNumber").and_then(Value::as_i64).and_then(|number| i32::try_from(number).ok()) else { continue; };
-            let key = format!("{block}:{number}");
-            if seen.insert(key.clone()) && state.get("numberBurnAcks").and_then(|acks| acks.get(&key)) != Some(&json!(true)) {
-                burns.push(json!({"prescriptionId":id,"rxBlockId":block,"rxNumber":number}));
-            }
-        }
-    }
-    Ok(burns)
-}
-
-pub fn acknowledge_recovery_number_burn(conn: &mut SqliteConnection, id: &str, block_id: &str, number: i32) -> Result<(), String> {
-    immediate(conn, |conn| {
-        get_prescription(conn,id)?.ok_or("Receta no encontrada en la caché local.")?;
-        let pending = pending_recovery_number_burns(conn)?;
-        let mut state = load_draft_state(conn,id)?;
-        let key = format!("{block_id}:{number}");
-        if state.get("numberBurnAcks").and_then(|acks| acks.get(&key)) == Some(&json!(true)) { return Ok(()); }
-        if !pending.iter().any(|burn| burn["prescriptionId"] == id && burn["rxBlockId"] == block_id && burn["rxNumber"] == number) {
-            return Err("El número no corresponde a una recuperación pendiente.".to_owned());
-        }
-        if !state.get("numberBurnAcks").is_some_and(Value::is_object) { state["numberBurnAcks"] = json!({}); }
-        state["numberBurnAcks"][&key] = json!(true);
-        save_draft_state(conn,id,&state)
-    })
-}
-
 #[cfg(test)]
 mod draft_conflict_tests {
     use super::*;
@@ -4001,14 +3282,9 @@ mod draft_conflict_tests {
         let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
         initialize_test_db(&mut conn);
         issued_snapshot_tests::seed_render_inputs(&mut conn,"actor","doctor");
-        cache_rx_block(&mut conn,&json!({
-            "id":"block","clinic_id":"clinic","device_id":"device","start_number":100,"end_number":109,
-            "consumed":0,"status":"active","allocated_at":"2026-01-01T00:00:00Z",
-            "created_at":"2026-01-01T00:00:00Z","updated_at":"2026-01-01T00:00:00Z"
-        })).unwrap();
         let current = json!({
             "id":"draft","patientId":"patient","doctorId":"doctor","clinicId":"clinic","templateVersionId":"template",
-            "status":"draft","revision":0,"rxNumber":null,"rxBlockId":null,"diagnosis":"Base","validity":null,
+            "status":"draft","revision":0,"rxNumber":null,"diagnosis":"Base","validity":null,
             "recetarioType":"ambulatorio","validityDays":3,"warningSigns":null,"instructions":null,
             "signedAt":null,"issuedSnapshot":null,"verification":null,"clientId":"draft",
             "createdAt":"2026-01-01T00:00:00Z","updatedAt":"2026-01-01T00:00:00Z","createdBy":"actor",
@@ -4033,7 +3309,7 @@ mod draft_conflict_tests {
     }
 
     #[test]
-    fn draft_conflict_refresh_cancel_restart_preserves_both_versions_and_operations() {
+    fn online_first_prescriptions_conflict_restart_preserves_both_versions_and_operations() {
         let (path,mut conn,mut server) = fixture();
         edit(&mut conn,"draft","Offline");
         delete_local_prescription_item(&mut conn,"draft","one","actor").unwrap();
@@ -4046,6 +3322,7 @@ mod draft_conflict_tests {
         assert_eq!(local["items"][0]["id"],"two");
         assert_eq!(outbox_rows(&mut conn).unwrap(),before);
         let state = draft_conflict_state(&mut conn,"draft").unwrap().unwrap();
+        assert!(has_unacknowledged_draft_changes(&mut conn,"draft").unwrap());
         assert_eq!(state["base"]["diagnosis"],"Base");
         assert_eq!(state["current"]["diagnosis"],"Online");
         cancel_draft_resolution(&mut conn,"draft").unwrap();
@@ -4062,7 +3339,7 @@ mod draft_conflict_tests {
     }
 
     #[test]
-    fn draft_conflict_ordered_replay_advances_base_without_replacing_later_work() {
+    fn online_first_prescriptions_ordered_replay_advances_base_without_replacing_later_work() {
         let (path,mut conn,mut server) = fixture();
         edit(&mut conn,"draft","First queued");
         reorder_local_prescription_items(&mut conn,"draft",&["two".to_owned(),"one".to_owned()],"actor").unwrap();
@@ -4088,6 +3365,11 @@ mod draft_conflict_tests {
         server["revision"] = json!(3);
         server["diagnosis"] = json!("Last queued");
         acknowledge_draft_replay(&mut conn,&last,&server).unwrap();
+        acknowledge_draft_replay(&mut conn,&last,&server).unwrap();
+        assert!(!has_unacknowledged_draft_changes(&mut conn,"draft").unwrap());
+        let draft = get_prescription(&mut conn,"draft").unwrap().unwrap();
+        assert_eq!(draft["status"],"draft");
+        assert!(draft["rxNumber"].is_null() && draft["verification"].is_null());
         assert_eq!(get_prescription(&mut conn,"draft").unwrap().unwrap()["items"],server["items"]);
         assert!(draft_conflict_state(&mut conn,"draft").unwrap().is_none());
         assert!(pending_outbox_rows(&mut conn).unwrap().is_empty());
@@ -4188,6 +3470,8 @@ mod draft_conflict_tests {
         assert_eq!(get_prescription(&mut conn,"draft").unwrap().unwrap()["diagnosis"],"Server");
         assert!(pending_outbox_rows(&mut conn).unwrap().is_empty());
         assert_eq!(draft_conflict_state(&mut conn,"draft").unwrap().unwrap()["recovery"]["local"]["diagnosis"],"Offline");
+        assert!(!has_unacknowledged_draft_changes(&mut conn,"draft").unwrap());
+        assert!(!evict_local_cache_row(&mut conn,"prescriptions","draft").unwrap());
         remove(path,conn);
     }
 
@@ -4208,25 +3492,30 @@ mod draft_conflict_tests {
     }
 
     #[test]
-    fn draft_conflict_create_retry_preserves_local_identity_and_later_items() {
+    fn online_first_prescriptions_local_creation_and_medications_survive_restart_and_replay() {
         let (path,mut conn,_) = fixture();
         let created = create_local_prescription(&mut conn,"patient","template","clinic",Some("doctor"),"Created","","","actor").unwrap();
         let item = upsert_local_prescription_item(&mut conn,&created.id,None,"Added","","","","","",Some(1),"","actor").unwrap();
+        edit(&mut conn,&created.id,"Changed offline");
+        let expected = get_prescription(&mut conn,&created.id).unwrap().unwrap();
+        drop(conn);
+        let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
+        assert_eq!(get_prescription(&mut conn,&created.id).unwrap().unwrap(), expected);
+        assert!(!evict_local_cache_row(&mut conn,"prescriptions",&created.id).unwrap());
+        assert!(has_unacknowledged_draft_changes(&mut conn,&created.id).unwrap());
         let rows = pending_outbox_rows(&mut conn).unwrap();
         let queued: Value = serde_json::from_str(rows[0]["payloadJson"].as_str().unwrap()).unwrap();
         assert_eq!(queued["prescriptionId"],created.id);
         assert_eq!(queued["clientId"],created.id);
-        let mut legacy_row = rows[0].clone();
-        let mut legacy_payload = queued.clone();
-        legacy_payload.as_object_mut().unwrap().remove("prescriptionId");
-        legacy_row["payloadJson"] = json!(legacy_payload.to_string());
-        let prepared = prepare_draft_replay(&mut conn,&legacy_row,&Value::Null).unwrap().unwrap();
+        assert!(rows.iter().all(|row| row.get("operation").and_then(Value::as_str).is_some_and(is_draft_operation)));
+        let prepared = prepare_draft_replay(&mut conn,&rows[0],&Value::Null).unwrap().unwrap();
         let request: Value = serde_json::from_str(prepared["payloadJson"].as_str().unwrap()).unwrap();
         assert_eq!(request["prescriptionId"],created.id);
         assert_eq!(request["clientId"],created.id);
         let mut response = get_prescription(&mut conn,&created.id).unwrap().unwrap();
         assert_eq!(response["id"],request["prescriptionId"]);
         response["revision"] = json!(0);
+        response["diagnosis"] = json!("Created");
         response["items"] = json!([]);
         assert_eq!(prepare_draft_replay(&mut conn,&rows[0],&response).unwrap().unwrap(),prepared);
         acknowledge_draft_replay(&mut conn,&prepared,&response).unwrap();
@@ -4235,53 +3524,46 @@ mod draft_conflict_tests {
         let payload: Value = serde_json::from_str(next["payloadJson"].as_str().unwrap()).unwrap();
         assert_eq!(payload["expectedRevision"],0);
         assert_eq!(payload["itemId"],item);
+        response["revision"] = json!(1);
+        response["items"] = expected["items"].clone();
+        acknowledge_draft_replay(&mut conn,&next,&response).unwrap();
+        let edit = prepare_draft_replay(&mut conn,&rows[2],&response).unwrap().unwrap();
+        response["revision"] = json!(2);
+        response["diagnosis"] = json!("Changed offline");
+        acknowledge_draft_replay(&mut conn,&edit,&response).unwrap();
+        acknowledge_draft_replay(&mut conn,&edit,&response).unwrap();
+        assert!(!has_unacknowledged_draft_changes(&mut conn,&created.id).unwrap());
+        assert!(pending_outbox_rows(&mut conn).unwrap().is_empty());
+        let draft = get_prescription(&mut conn,&created.id).unwrap().unwrap();
+        assert_eq!(draft["diagnosis"],"Changed offline");
+        assert_eq!(draft["status"],"draft");
+        assert!(draft["rxNumber"].is_null() && draft["signedAt"].is_null() && draft["verification"].is_null());
         remove(path,conn);
     }
 
     #[test]
-    fn draft_conflict_signed_server_recovery_survives_restart_and_copies_unsigned_with_burn_ack() {
-        let (path,mut conn,mut server) = fixture();
+    fn online_first_prescriptions_server_issue_preserves_offline_draft_recovery() {
+        let (path,mut conn,_) = fixture();
         edit(&mut conn,"draft","Unsent local");
-        let sign = offline_sign(&mut conn,"draft","device","doctor","actor").unwrap();
         let local = get_prescription(&mut conn,"draft").unwrap().unwrap();
-        server["status"] = json!("signed");
-        server["revision"] = json!(1);
+        let mut server = issued_snapshot_tests::server_issued("draft","doctor","signed");
         server["diagnosis"] = json!("Authoritative");
-        server["rxNumber"] = json!(999);
-        server["rxBlockId"] = json!("other-block");
-        server["signedAt"] = local["signedAt"].clone();
-        let mut authoritative_snapshot = capture_issued_snapshot(
-            &mut conn,&server,"draft","device","doctor","actor",local["signedAt"].as_str().unwrap()
-        ).unwrap();
-        bind_issued_snapshot_number(&mut authoritative_snapshot,&ConsumedNumber {
-            block_id:"other-block".to_owned(),number:999,remaining:0,
-        }).unwrap();
-        server["issuedSnapshot"] = serde_json::to_value(authoritative_snapshot).unwrap();
-        server["verification"] = json!({"code":"authoritative-code"});
         let pending = outbox_rows(&mut conn).unwrap();
         let authoritative = observe_server_draft(&mut conn,&server).unwrap();
-        assert_eq!(authoritative["rxNumber"],999);
-        assert_eq!(authoritative["verification"]["code"],"authoritative-code");
+        assert_eq!(authoritative["rxNumber"],100);
+        assert_eq!(authoritative["diagnosis"],"Authoritative");
+        assert_eq!(authoritative["verification"]["code"],"AAAA-BBBB-CCCC-DDDD");
         assert_eq!(outbox_rows(&mut conn).unwrap(),pending);
         assert!(begin_draft_resolution(&mut conn,"draft","local").is_err());
         let state = draft_conflict_state(&mut conn,"draft").unwrap().unwrap();
-        assert_eq!(state["recovery"]["provisionalSnapshot"],local["issuedSnapshot"]);
-        assert_eq!(state["recovery"]["consumedRxNumber"],sign.rx_number);
+        assert_eq!(state["recovery"]["local"],local);
         assert_eq!(state["recovery"]["issued"],false);
         drop(conn);
         let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
+        exec(&mut conn, "UPDATE prescriptions SET created_at = '2000-01-01T00:00:00Z' WHERE id = 'draft'").unwrap();
+        assert_eq!(evict_expired(&mut conn).unwrap(), 0);
         assert!(!evict_local_cache_row(&mut conn,"prescriptions","draft").unwrap());
         for row in &pending { assert!(prepare_draft_replay(&mut conn,row,&server).unwrap().is_none()); }
-        let burns = pending_recovery_number_burns(&mut conn).unwrap();
-        assert_eq!(burns,json!([{"prescriptionId":"draft","rxBlockId":"block","rxNumber":100}]).as_array().unwrap().clone());
-        acknowledge_recovery_number_burn(&mut conn,"draft","block",100).unwrap();
-        acknowledge_recovery_number_burn(&mut conn,"draft","block",100).unwrap();
-        assert!(pending_recovery_number_burns(&mut conn).unwrap().is_empty());
-        cache_rx_block_status(&mut conn,&json!({
-            "id":"block","clinic_id":"clinic","device_id":"device","start_number":100,"end_number":109,
-            "consumed":0,"status":"active"
-        })).unwrap();
-        assert_eq!(active_block_remaining(&mut conn,"device").unwrap(),9);
         let copied = copy_draft_recovery(&mut conn,"draft","actor").unwrap();
         let copy = get_prescription(&mut conn,&copied.id).unwrap().unwrap();
         assert_ne!(copy["id"],server["id"]);
@@ -4291,31 +3573,10 @@ mod draft_conflict_tests {
         assert!(copy["verification"].is_null());
         assert_eq!(copy["diagnosis"],"Unsent local");
         assert_ne!(copy["items"][0]["id"],local["items"][0]["id"]);
-        assert!(!related_outbox(&mut conn,&copied.id).unwrap().iter().any(|row| row["operation"] == "sign_prescription"));
+        assert!(related_outbox(&mut conn,&copied.id).unwrap().iter().all(|row| row.get("operation").and_then(Value::as_str).is_some_and(is_draft_operation)));
         remove(path,conn);
     }
 
-    #[test]
-    fn draft_conflict_resolved_content_never_replays_stale_sign_and_requires_explicit_new_sign() {
-        let (path,mut conn,mut server) = fixture();
-        edit(&mut conn,"draft","Offline");
-        let old_sign = offline_sign(&mut conn,"draft","device","doctor","actor").unwrap();
-        server["revision"] = json!(1);
-        server["diagnosis"] = json!("Server chosen");
-        observe_server_draft(&mut conn,&server).unwrap();
-        resolve_draft_use_server(&mut conn,"draft",&server).unwrap();
-        let row = pending_outbox_rows(&mut conn).unwrap().into_iter().find(|row| row["id"] == old_sign.outbox_id).unwrap();
-        assert!(prepare_draft_replay(&mut conn,&row,&server).unwrap().is_none());
-        assert_eq!(row["status"],"pending");
-        let fresh = offline_sign(&mut conn,"draft","device","doctor","actor").unwrap();
-        assert_eq!(fresh.rx_number,101);
-        let rows = pending_outbox_rows(&mut conn).unwrap();
-        assert_eq!(rows.len(),1);
-        assert_eq!(rows[0]["id"],fresh.outbox_id);
-        assert!(prepare_draft_replay(&mut conn,&rows[0],&server).unwrap().is_some());
-        assert_eq!(draft_conflict_state(&mut conn,"draft").unwrap().unwrap()["recovery"]["consumedRxNumber"],100);
-        remove(path,conn);
-    }
 }
 
 #[cfg(test)]
@@ -4323,7 +3584,7 @@ mod draft_conflict_signed_choice_tests {
     use super::*;
 
     #[test]
-    fn draft_conflict_sign_racing_resolution_preserves_pending_choice_and_local_edits_as_recovery() {
+    fn online_first_prescriptions_issue_racing_resolution_preserves_pending_choice_and_local_edits() {
         let mut conn = SqliteConnection::establish(":memory:").unwrap();
         initialize_test_db(&mut conn);
         issued_snapshot_tests::seed_render_inputs(&mut conn,"actor","doctor");
@@ -4338,14 +3599,12 @@ mod draft_conflict_signed_choice_tests {
         observe_server_draft(&mut conn,&server).unwrap();
         begin_draft_resolution(&mut conn,"race","local").unwrap();
         let pending = outbox_rows(&mut conn).unwrap();
-        server["status"] = json!("signed");
-        server["rxNumber"] = json!(500);
-        server["verification"] = json!({"code":"signed-race"});
+        let server = issued_snapshot_tests::server_issued("race","doctor","signed");
         commit_draft_resolution(&mut conn,"race",&server).unwrap();
         let state = draft_conflict_state(&mut conn,"race").unwrap().unwrap();
         assert_eq!(state["state"],"recovery");
         assert_eq!(state["recovery"]["local"]["diagnosis"],"Local");
-        assert_eq!(get_prescription(&mut conn,"race").unwrap().unwrap()["verification"]["code"],"signed-race");
+        assert_eq!(get_prescription(&mut conn,"race").unwrap().unwrap()["verification"]["code"],"AAAA-BBBB-CCCC-DDDD");
         assert_eq!(outbox_rows(&mut conn).unwrap(),pending);
         assert!(begin_draft_resolution(&mut conn,"race","local").is_err());
     }
@@ -4391,7 +3650,7 @@ mod draft_conflict_signed_choice_tests {
             assert_eq!(copied["diagnosis"],"Legacy local");
             assert_eq!(copied["items"][0]["medName"],"Legacy medicine");
             assert!(copied["issuedSnapshot"].is_null());
-            assert!(!related_outbox(&mut conn,&copy.id).unwrap().iter().any(|row| row["operation"] == "sign_prescription"));
+            assert!(related_outbox(&mut conn,&copy.id).unwrap().iter().all(|row| row.get("operation").and_then(Value::as_str).is_some_and(is_draft_operation)));
         }
         drop(conn);
         std::fs::remove_file(path).unwrap();

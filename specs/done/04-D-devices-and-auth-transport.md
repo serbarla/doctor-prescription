@@ -1,5 +1,7 @@
 # Spec 04 — Phase D: Devices and auth transport
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes block-linked device registration timing; device authorization and revocation remain independent of numbering.
+
 - Source: `context/architecture.md` §7 (auth transport defect and decision), §15, §17 risk 1 (P0); `context/PRD.md` §9 (devices), D-20; `context/database-design.md` §2, §6, §8 (`sessions.device_id`).
 - Depends on: 01-A, 02-B.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

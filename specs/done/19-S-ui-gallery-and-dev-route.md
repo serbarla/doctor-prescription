@@ -1,5 +1,7 @@
 # Spec 19 — Phase S: UI gallery and developer route
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes the gallery requirements for number-block controls and provisional issuance status.
+
 - Source: `UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` step 9; `context/Design.md` §§Components, Tokens, Surfaces, Elevation, Layout; `context/architecture.md` §3; `context/sitemap.md` §1.3, §5.
 - Depends on: 15-O, 16-P, 17-Q, 18-R.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

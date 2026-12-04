@@ -1,35 +1,36 @@
 #!/usr/bin/env python3
 # /// block
 # name = "reconnect-probe"
-# summary = "Desktop GUI reconnect: oldest-first outbox drain and final PDF QR."
+# summary = "Replay desktop drafts on reconnect; verify explicit issuance, the final PDF, and its QR."
 # effects = "network"
 # example = ["--port", "8123"]
-# matches = ['/api/prescriptions/:id/pdf', '/api/rx/blocks', '/api/devices/register']
+# matches = ['/api/prescriptions/:id/pdf', '/api/devices/register']
 #
 # [returns]
 # keys = ["ok", "checks", "prescription_id", "rx_number", "code", "qr_payload", "gui_screenshot"]
-# doc = "checks: provision (admin bootstrap, doctor assigned, device registered, block allocated); seed (session meta + 6 pending outbox rows in order); gui_window (screenshot captured while the GUI process runs); drain_synced (every outbox row synced); oldest_first (server audit signs queued number before the later one); reconciled_a/reconciled_b (detail status signed with queued numbers and verification codes); pdf_* (final PDF 200, A4, QR decodes to {base}/verify/{code}, filename present)."
+# doc = "On macOS, seed synthetic drafts and a patient mutation in an isolated desktop store, verify oldest-first server replay without issuance, then explicitly issue one acknowledged draft and inspect and verify its PDF QR. The optional screenshot path is retained only with --data-dir."
 #
 # [params]
 # port = { type = "int", default = 8123, min = 1, max = 65535, help = "port the throwaway server listens on" }
 # password = { type = "str", default = "ProbePass123!", help = "password shared by the probe accounts" }
 # binary = { type = "path", default = "persona-sanus/target/debug/persona-sanus", help = "desktop binary built with --no-default-features --features desktop" }
 # server-binary = { type = "path", default = "persona-sanus/target/dx/persona-sanus/release/web/server", help = "release server binary built by dx build --release --fullstack" }
-# data-dir = { type = "path", default = "", help = "desktop local data dir; a throwaway tempdir is used when omitted" }
+# data-dir = { type = "path", default = "", help = "parent directory for a fresh probe store and GUI screenshot; a throwaway directory is used otherwise" }
 # timeout = { type = "int", default = 90, min = 5, max = 600, help = "seconds to wait for the GUI drain" }
 #
 # [provenance]
 # created = "2026-11-13"
 # source = "spec 11-K divergence 1"
 # ///
-"""Prove the desktop GUI reconnect run: outbox drains oldest-first and the final PDF QR resolves."""
+"""Verify desktop draft reconnect and explicit online issuance against an isolated stack."""
+import hashlib
 import http.cookiejar
 import importlib.util
 import json
 import os
-import re
 import secrets
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -64,10 +65,10 @@ def session_token(jar):
     return ""
 
 
-def wait_health(base, timeout):
+def wait_health(base, proc, timeout):
     """Poll the health endpoint until it answers 200."""
     deadline = time.time() + timeout
-    while time.time() < deadline:
+    while time.time() < deadline and proc.poll() is None:
         try:
             with urllib.request.urlopen(base + "/health", timeout=2) as response:
                 if response.status == 200:
@@ -77,10 +78,11 @@ def wait_health(base, timeout):
     return False
 
 
-def launch_gui(binary, base, data_dir, cwd):
+def launch_gui(binary, base, data_dir, home, cwd):
     """Launch the desktop binary detached with the probe origin and data dir."""
     env = dict(
         os.environ,
+        HOME=home,
         PERSONA_SERVER_ORIGIN=base,
         PERSONA_LOCAL_DATA_DIR=data_dir,
     )
@@ -110,16 +112,39 @@ def stop_gui(proc):
             pass
 
 
+def screenshot_window(pid, path):
+    script = """
+ObjC.import('CoreGraphics');
+function run(argv) {
+    var windows = ObjC.deepUnwrap($.CGWindowListCopyWindowInfo(1, 0));
+    var window = windows.find(w => w.kCGWindowOwnerPID === Number(argv[0]) && w.kCGWindowLayer === 0);
+    return window ? String(window.kCGWindowNumber) : '';
+}
+"""
+    result = subprocess.run(
+        ["osascript", "-l", "JavaScript", "-e", script, str(pid)],
+        capture_output=True, text=True, timeout=10,
+    )
+    window = result.stdout.strip()
+    if result.returncode != 0 or not window.isdigit():
+        return False
+    shot = subprocess.run(
+        ["screencapture", "-o", "-x", "-l", window, path],
+        capture_output=True, timeout=30,
+    )
+    return shot.returncode == 0 and os.path.isfile(path) and os.path.getsize(path) > 0
+
+
+def uuid7():
+    return str(uuid.UUID(int=(
+        ((time.time_ns() // 1_000_000) << 80) | (7 << 76)
+        | (secrets.randbits(12) << 64) | (2 << 62) | secrets.randbits(62)
+    )))
+
+
 def outbox_statuses(db_path):
-    """Return outbox rows as (operation, status) ordered by created_at."""
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT operation, status, updated_at FROM outbox ORDER BY created_at"
-        ).fetchall()
-    finally:
-        conn.close()
-    return rows
+    with sqlite3.connect(db_path) as conn:
+        return conn.execute("SELECT operation, status FROM outbox ORDER BY created_at").fetchall()
 
 
 def wait_drained(db_path, timeout):
@@ -131,18 +156,45 @@ def wait_drained(db_path, timeout):
             rows = outbox_statuses(db_path)
         except sqlite3.OperationalError:
             rows = []
-        if rows and all(status == "synced" for _, status, _ in rows):
-            return rows
-        if rows and any(status == "failed" for _, status, _ in rows):
+        if rows and (all(status == "synced" for _, status in rows)
+                     or any(status == "failed" for _, status in rows)):
             return rows
         time.sleep(1)
     return rows
 
 
-def seed_local_db(db_path, meta, rows):
-    """Insert session meta and ordered pending outbox rows."""
-    conn = sqlite3.connect(db_path)
-    try:
+def seed_local_db(db_path, meta, rows, drafts, edit, item):
+    with sqlite3.connect(db_path) as conn:
+        at = rfc3339(time.time())
+        identity = json.loads(meta["session_profile"])
+        scope = json.dumps([
+            json.loads(meta["session_user"])["id"],
+            identity["profile"]["id"],
+            identity["clinic"]["id"],
+            identity["role"],
+            identity["doctor"]["id"],
+        ], separators=(",", ":"))
+        for draft in drafts:
+            id_ = draft["prescriptionId"]
+            meta[f"draft_sync:{id_}"] = json.dumps(
+                {"state": "pending", "base": None, "baseRevision": None, "localOnly": True}
+            )
+            meta[f"prescription_scope:{id_}"] = scope
+            conn.execute(
+                "INSERT INTO prescriptions (id, patient_id, doctor_id, clinic_id, template_version_id,"
+                " diagnosis, validity, instructions, client_id, created_at, updated_at, created_by)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    id_, draft["patientId"], draft["doctorId"], draft["clinicId"], draft["templateVersionId"],
+                    edit["diagnosis"] if id_ == edit["prescriptionId"] else draft["diagnosis"],
+                    draft["validity"], draft["instructions"], draft["clientId"], at, at, draft["createdBy"],
+                ),
+            )
+        conn.execute(
+            "INSERT INTO prescription_items (id, prescription_id, position, med_name, dose,"
+            " created_at, updated_at, created_by) VALUES (?, ?, 1, ?, ?, ?, ?, ?)",
+            (item["itemId"], item["prescriptionId"], item["medName"], item["dose"], at, at, item["createdBy"]),
+        )
         for key, value in meta.items():
             conn.execute(
                 "INSERT OR REPLACE INTO sync_meta (key, value, updated_at) VALUES (?, ?, ?)",
@@ -156,7 +208,7 @@ def seed_local_db(db_path, meta, rows):
                 " status, attempts, next_retry_at, last_error, created_at, updated_at)"
                 " VALUES (?, ?, ?, ?, ?, 'pending', 0, NULL, NULL, ?, ?)",
                 (
-                    str(uuid.uuid4()),
+                    uuid7(),
                     operation,
                     entity_type,
                     entity_id,
@@ -165,34 +217,17 @@ def seed_local_db(db_path, meta, rows):
                     at,
                 ),
             )
-        conn.commit()
-    finally:
-        conn.close()
 
 
-def audit_sign_order(db_path, first_id, second_id):
-    """Return True when audit sign rows arrive in the queued order."""
-    conn = sqlite3.connect(db_path)
-    try:
-        rows = conn.execute(
-            "SELECT entity_id FROM audit_log WHERE action = 'sign_prescription'"
-            " AND entity_id IN (?, ?) ORDER BY rowid",
-            (first_id, second_id),
+def audit_actions(db_path, patient_client_id, first_id, second_id, item_id):
+    with sqlite3.connect(db_path) as conn:
+        patient = conn.execute("SELECT id FROM patients WHERE client_id = ?", (patient_client_id,)).fetchone()
+        return conn.execute(
+            "SELECT action, entity_id FROM audit_log WHERE entity_id IN (?, ?, ?, ?)"
+            " AND action IN ('create_patient', 'create_prescription', 'update_prescription',"
+            " 'upsert_prescription_item', 'sign_prescription') ORDER BY rowid",
+            (patient[0] if patient else None, first_id, second_id, item_id),
         ).fetchall()
-    finally:
-        conn.close()
-    return [row[0] for row in rows] == [first_id, second_id]
-
-
-def pdf_streams(pdf):
-    """Yield decompressed FlateDecode stream bytes from a PDF."""
-    import zlib
-
-    for match in re.finditer(rb"stream\r?\n(.*?)endstream", pdf, re.S):
-        try:
-            yield zlib.decompress(match.group(1))
-        except zlib.error:
-            continue
 
 
 def probe(port, password, binary, server_binary, data_dir, timeout):
@@ -202,11 +237,13 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
     app_dir = os.path.abspath("persona-sanus")
     binary = os.path.abspath(binary)
     server_binary = os.path.abspath(server_binary)
-    own_data_dir = None
-    if not data_dir:
+    if data_dir:
+        os.makedirs(data_dir, exist_ok=True)
+        data_dir = os.path.abspath(tempfile.mkdtemp(prefix="reconnect-desktop-", dir=data_dir))
+        own_data_dir = None
+    else:
         own_data_dir = tempfile.TemporaryDirectory(prefix="reconnect-desktop-")
         data_dir = own_data_dir.name
-    data_dir = os.path.abspath(data_dir)
     screenshot = os.path.join(data_dir, "gui.png")
     verdict_extra = {
         "prescription_id": None,
@@ -222,26 +259,18 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
     gui = None
     server = None
 
-    def finish(code):
-        if gui is not None:
-            stop_gui(gui)
-        if server is not None:
-            server.send_signal(signal.SIGTERM)
-            try:
-                server.wait(timeout=GRACE)
-            except subprocess.TimeoutExpired:
-                server.kill()
-        if own_data_dir is not None and code == 0:
-            own_data_dir.cleanup()
-        tmpdir.cleanup()
-
     try:
+        probe_mod.MFA_SECRETS_PATH = os.path.join(tmpdir.name, "mfa-secrets.json")
         checks["binaries"] = os.path.isfile(binary) and os.path.isfile(server_binary)
         if not checks["binaries"]:
             return {"ok": False, "checks": checks, "error": "binary missing", **verdict_extra}
+        with socket.socket() as port_check:
+            port_check.bind(("127.0.0.1", port))
         env = dict(
             os.environ,
             DATABASE_URL=database_url,
+            PERSONA_ENV="",
+            PERSONA_COOKIE_SECURE="false",
             RUSTAUTH_SECRET=secrets.token_hex(24),
             IP="127.0.0.1",
             PORT=str(port),
@@ -254,10 +283,9 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        checks["health"] = wait_health(base, 60)
+        checks["health"] = wait_health(base, server, 60)
         if not checks["health"]:
             checks["seed"] = checks["gui_window"] = checks["drain"] = False
-            finish(1)
             return {"ok": False, "checks": checks, "error": "server never healthy", **verdict_extra}
 
         run = uuid.uuid4().hex
@@ -268,42 +296,26 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
         checks["signup_admin"] = probe_mod.signup_or_signin(
             base, admin_jar, admin_email, password, "Probe Reconnect Admin"
         )
-        checks["doctor_signup"] = probe_mod.signup_or_signin(
-            base, doctor_jar, doctor_email, password, "Probe Reconnect Doctor"
+        me = probe_mod.provision_prescription_doctor(
+            base, password, doctor_email, admin_jar, doctor_jar, checks,
         )
-        doctor_profile = probe_mod.find_profile(base, admin_jar, doctor_email)
-        checks["assign_doctor"] = probe_mod.assign_role(base, admin_jar, doctor_profile, "doctor")
-        status, me = probe_mod.get_json(base, "/api/me", doctor_jar)
-        checks["doctor_me"] = status == 200 and me.get("role") == "doctor"
-        if not all(checks[key] for key in ["signup_admin", "doctor_signup", "assign_doctor", "doctor_me"]):
+        if not all(checks[key] for key in ("signup_admin", "doctor_signup", "assign_doctor", "doctor_me")):
             checks["seed"] = checks["gui_window"] = checks["drain"] = False
-            finish(1)
             return {"ok": False, "checks": checks, "error": "account provisioning failed", **verdict_extra}
 
-        device_path = os.path.expanduser(
-            "~/Library/Application Support/PersonaSanus/device_id"
-        )
-        if os.path.isfile(device_path):
-            with open(device_path) as handle:
-                device_id = handle.read().strip()
-        else:
-            device_id = str(uuid.uuid4())
-            os.makedirs(os.path.dirname(device_path), exist_ok=True)
-            with open(device_path, "w") as handle:
-                handle.write(device_id)
-        status, device = probe_mod.register_device(
-            base, doctor_jar, device_id, "Probe Reconnect Device"
-        )
+        home = os.path.join(tmpdir.name, "home")
+        device_dir = os.path.join(home, "Library", "Application Support", "PersonaSanus")
+        os.makedirs(device_dir)
+        device_id = uuid7()
+        with open(os.path.join(device_dir, "device_id"), "w") as handle:
+            handle.write(device_id)
+        status, device = probe_mod.http_post(base, "/api/devices/register", doctor_jar, {
+            "deviceId": device_id, "platform": "macos", "name": "Probe Reconnect Device",
+        })
         checks["register_device"] = status == 200 and device.get("id") == device_id
-        status, block = probe_mod.http_post(base, "/api/rx/blocks", doctor_jar, {})
-        block_id = block.get("id")
-        start = block.get("startNumber")
-        checks["allocate_block"] = (
-            status == 200 and bool(block_id) and isinstance(start, int)
-        )
         status, patient = probe_mod.http_post(
             base, "/api/patients", doctor_jar,
-            {"fullName": f"Paciente Reconexión {run[:6]}", "nationalId": f"9{run[:9]}"},
+            {"fullName": f"Paciente Reconexión {run[:6]}", "nationalId": f"9{int(run[:12], 16) % 10**9:09d}"},
         )
         patient_id = patient.get("id")
         checks["seed_patient"] = status == 200 and bool(patient_id)
@@ -312,7 +324,9 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
             {"name": f"Plantilla Reconexión {run[:6]}", "ownerType": "clinic"},
         )
         template_id = template.get("id")
-        doc = probe_mod.template_document("Paciente: {{patient.name}}")
+        doc = probe_mod.template_document(
+            "Paciente: {{patient.name}}\nNúmero de receta: {{prescription.number}}"
+        )
         status, version = probe_mod.http_post(
             base, f"/api/templates/{template_id}/versions", admin_jar,
             {"docJson": json.dumps(doc), "theme": json.dumps({"margin_mm": 15})},
@@ -326,29 +340,25 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
             status == 200 and published.get("currentVersionId") == version_id
         )
 
-        def make_draft(suffix):
-            payload = {
+        def make_draft(id_):
+            return {
+                "prescriptionId": id_,
                 "patientId": patient_id,
                 "templateVersionId": version_id,
-                "clientId": f"gui-{run[:8]}-{suffix}",
-                "diagnosis": "Diagnóstico de sincronización",
+                "clientId": id_,
+                "clinicId": me["clinic"]["id"],
+                "doctorId": me["doctor"]["id"],
+                "createdBy": me["profile"]["id"],
+                "diagnosis": "Diagnóstico sintético inicial",
                 "validity": "3 días",
                 "instructions": "Tomar con alimentos.",
+                "seedTemplateMedications": False,
             }
-            status, draft = probe_mod.http_post(base, "/api/prescriptions", doctor_jar, payload)
-            return status, draft, payload
 
-        status_a, draft_a, payload_a = make_draft("a")
-        status_b, draft_b, payload_b = make_draft("b")
-        id_a, id_b = draft_a.get("id"), draft_b.get("id")
-        checks["seed_drafts"] = (
-            status_a == 200 and status_b == 200 and bool(id_a) and bool(id_b)
-        )
-        if not checks["allocate_block"] or not checks["seed_drafts"]:
-            checks["seed"] = checks["gui_window"] = checks["drain"] = False
-            finish(1)
+        if not all(checks[name] for name in ("register_device", "seed_patient", "seed_template")):
             return {"ok": False, "checks": checks, "error": "fixture seeding failed", **verdict_extra}
-
+        id_a, id_b = uuid7(), uuid7()
+        payload_a, payload_b = make_draft(id_a), make_draft(id_b)
         token = session_token(doctor_jar)
         status, session = probe_mod.get_json(base, "/api/auth/get-session", doctor_jar)
         user_json = (session.get("user") if isinstance(session.get("user"), dict) else None) or {
@@ -359,116 +369,110 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
         checks["session"] = status == 200 and bool(token)
 
         local_db = os.path.join(data_dir, "desktop-local.sqlite")
-        gui = launch_gui(binary, base, data_dir, app_dir)
+        gui = launch_gui(binary, base, data_dir, home, app_dir)
         deadline = time.time() + 30
-        while time.time() < deadline and not os.path.isfile(local_db):
+        while time.time() < deadline and gui.poll() is None and not os.path.isfile(local_db):
             time.sleep(0.5)
         stop_gui(gui)
         gui = None
         checks["schema_boot"] = os.path.isfile(local_db)
         if not checks["schema_boot"]:
             checks["seed"] = checks["gui_window"] = checks["drain"] = False
-            finish(1)
             return {"ok": False, "checks": checks, "error": "first GUI boot created no local DB", **verdict_extra}
 
-        item_id = str(uuid.uuid4())
+        patient_client_id = uuid7()
+        edit = {
+            "prescriptionId": id_a,
+            "createdBy": me["profile"]["id"],
+            "diagnosis": "Diagnóstico sintético editado sin conexión",
+            "validity": payload_a["validity"],
+            "instructions": payload_a["instructions"],
+        }
+        item = {
+            "prescriptionId": id_a,
+            "createdBy": me["profile"]["id"],
+            "itemId": uuid7(),
+            "medName": "Paracetamol",
+            "dose": "500 mg",
+        }
         rows = [
-            (
-                "create_patient", "patient", f"gui-patient-{run[:8]}",
-                {
-                    "fullName": f"Paciente Cola {run[:6]}",
-                    "nationalId": f"8{run[:9]}",
-                    "birthDate": "",
-                    "sex": "",
-                    "phone": "",
-                    "notes": "",
-                    "clientId": f"gui-patient-{run[:8]}",
-                },
-            ),
+            ("create_patient", "patient", patient_client_id, {
+                "fullName": f"Paciente Cola {run[:6]}",
+                "nationalId": f"8{int(run[:12], 16) % 10**9:09d}",
+                "clientId": patient_client_id,
+            }),
             ("create_prescription", "prescription", id_a, payload_a),
-            (
-                "upsert_prescription_item", "prescription", id_a,
-                {
-                    "prescriptionId": id_a,
-                    "itemId": item_id,
-                    "medName": "Paracetamol",
-                    "dose": "500 mg",
-                    "route": "",
-                    "frequency": "",
-                    "duration": "",
-                    "quantity": "",
-                    "notes": "",
-                },
-            ),
-            (
-                "sign_prescription", "prescription", id_a,
-                {"prescriptionId": id_a, "rxNumber": start, "rxBlockId": block_id},
-            ),
+            ("update_prescription", "prescription", id_a, edit),
+            ("upsert_prescription_item", "prescription_item", item["itemId"], item),
             ("create_prescription", "prescription", id_b, payload_b),
-            (
-                "sign_prescription", "prescription", id_b,
-                {"prescriptionId": id_b, "rxNumber": start + 1, "rxBlockId": block_id},
-            ),
         ]
         seed_local_db(
             local_db,
             {
                 "session_token": token,
+                "session_mfa_verified": hashlib.sha256(token.encode()).hexdigest(),
                 "session_user": json.dumps(user_json),
                 "session_profile": json.dumps(me),
                 "session_expires_at": rfc3339(time.time() + 30 * 86400),
             },
-            rows,
+            rows, (payload_a, payload_b), edit, item,
         )
-        checks["seed"] = len(outbox_statuses(local_db)) == 6
+        checks["seed"] = outbox_statuses(local_db) == [(row[0], "pending") for row in rows]
 
-        gui = launch_gui(binary, base, data_dir, app_dir)
+        gui = launch_gui(binary, base, data_dir, home, app_dir)
         drained = wait_drained(local_db, timeout)
         checks["gui_window"] = gui.poll() is None
-        if checks["gui_window"]:
-            shot = subprocess.run(
-                ["screencapture", "-o", "-x", screenshot],
-                capture_output=True, timeout=60,
-            )
-            checks["screenshot"] = (
-                shot.returncode == 0
-                and os.path.isfile(screenshot)
-                and os.path.getsize(screenshot) > 10000
-            )
-        else:
-            checks["screenshot"] = False
-        checks["drain"] = bool(drained) and all(
-            status == "synced" for _, status, _ in drained
-        )
-        checks["drain_ops"] = [op for op, _, _ in drained] == [row[0] for row in rows]
+        checks["screenshot"] = checks["gui_window"] and screenshot_window(gui.pid, screenshot)
+        checks["drain"] = drained == [(row[0], "synced") for row in rows]
         stop_gui(gui)
         gui = None
 
-        checks["oldest_first"] = audit_sign_order(
-            os.path.join(tmpdir.name, "server.db"), id_a, id_b
+        server_db = os.path.join(tmpdir.name, "server.db")
+        actions = audit_actions(server_db, patient_client_id, id_a, id_b, item["itemId"])
+        checks["oldest_first"] = (
+            len(actions) == len(rows)
+            and [op for op, _ in actions] == [row[0] for row in rows]
+            and [id_ for _, id_ in actions[1:]] == [id_a, id_a, item["itemId"], id_b]
         )
-        status, detail_a = probe_mod.get_json(base, f"/api/prescriptions/{id_a}", doctor_jar)
-        status_b2, detail_b = probe_mod.get_json(
-            base, f"/api/prescriptions/{id_b}", doctor_jar
+        path = f"/api/prescriptions/{id_a}"
+        status, detail_a = probe_mod.http_json(base, "GET", path, doctor_jar)
+        status_b, detail_b = probe_mod.http_json(base, "GET", f"/api/prescriptions/{id_b}", doctor_jar)
+        checks["draft_a_acknowledged"] = (
+            status == 200 and probe_mod.is_unissued(detail_a)
+            and detail_a.get("clientId") == id_a and detail_a.get("diagnosis") == edit["diagnosis"]
+            and [(row.get("id"), row.get("medName"), row.get("dose")) for row in detail_a.get("items", [])]
+            == [(item["itemId"], item["medName"], item["dose"])]
         )
-        code_a = (detail_a.get("verification") or {}).get("code")
-        code_b = (detail_b.get("verification") or {}).get("code")
-        checks["reconciled_a"] = (
-            status == 200
-            and detail_a.get("status") == "signed"
-            and detail_a.get("rxNumber") == start
-            and bool(code_a)
+        checks["draft_b_acknowledged"] = (
+            status_b == 200 and probe_mod.is_unissued(detail_b)
+            and detail_b.get("clientId") == id_b and detail_b.get("diagnosis") == payload_b["diagnosis"]
         )
-        checks["reconciled_b"] = (
-            status_b2 == 200
-            and detail_b.get("status") == "signed"
-            and detail_b.get("rxNumber") == start + 1
-            and bool(code_b)
+        if not all(checks.values()):
+            return {"ok": False, "checks": checks, "error": "reconnect did not acknowledge both drafts", **verdict_extra}
+
+        draft_pdf_status, _, _ = pdf_mod.open_url(base, f"{path}/pdf", doctor_jar)
+        checks["draft_pdf_rejected"] = draft_pdf_status == 422
+        issue = probe_mod.issue_fields(detail_a)
+        status, signed = probe_mod.http_post(base, f"{path}/sign", doctor_jar, issue)
+        number = signed.get("rxNumber")
+        code = (signed.get("verification") or {}).get("code")
+        checks["explicit_issue"] = (
+            status == 200 and signed.get("id") == id_a and signed.get("status") == "signed"
+            and number == 1 and bool(code) and bool(signed.get("signedAt"))
         )
-        verdict_extra["prescription_id"] = id_a
-        verdict_extra["rx_number"] = start
-        verdict_extra["code"] = code_a
-        verdict_extra["gui_screenshot"] = screenshot if checks["screenshot"] else ""
+        status, replay = probe_mod.http_post(base, f"{path}/sign", doctor_jar, issue)
+        checks["issue_replay"] = (
+            status == 200 and replay == signed
+            and audit_actions(server_db, patient_client_id, id_a, id_b, item["itemId"])
+            == [*actions, ("sign_prescription", id_a)]
+        )
+        status, verified = probe_mod.get_json(base, f"/api/verify/{code}", http.cookiejar.CookieJar())
+        checks["verification_valid"] = (
+            status == 200 and verified.get("status") == "valid" and verified.get("rxNumber") == number
+        )
+        verdict_extra.update(prescription_id=id_a, rx_number=number, code=code)
+        if own_data_dir is None and checks["screenshot"]:
+            verdict_extra["gui_screenshot"] = screenshot
 
         status, headers, pdf = pdf_mod.open_url(
             base, f"/api/prescriptions/{id_a}/pdf", doctor_jar
@@ -479,36 +483,34 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
             abs(actual - target) <= 1 for actual, target in zip(box, A4)
         )
         checks["pdf_filename"] = bool(pdf_mod.disposition_filename(headers))
-        expected = f"{base}/verify/{code_a}"
-        payload = ""
-        if checks["pdf_ok"]:
-            for header, stream in pdf_mod.image_objects(pdf):
-                payload = pdf_mod.decode_qr(header, stream, expected, 10)
-                if payload:
-                    break
+        expected = f"{base}/verify/{code}"
+        payload = pdf_mod.issued_qr_payload(pdf, expected, 10) if checks["pdf_ok"] else ""
         verdict_extra["qr_payload"] = payload
-        checks["pdf_qr"] = payload == expected
-        number_b16 = str(start).encode("utf-16-be")
-        number_ascii = str(start).encode("ascii")
-        numbers = any(
-            number_b16 in stream or number_ascii in stream for stream in pdf_streams(pdf)
-        ) if checks["pdf_ok"] else False
-        checks["pdf_number_text"] = numbers
+        checks["pdf_qr"] = bool(code) and payload == expected
+        checks["pdf_number_text"] = checks["explicit_issue"] and (
+            f"Número de receta: {number:06d}" in " ".join(pdf_mod.extract_pdf_text(pdf).split())
+        )
 
-        gate = [
-            "binaries", "health", "schema_boot", "session", "seed", "gui_window",
-            "screenshot", "drain", "drain_ops", "oldest_first", "reconciled_a",
-            "reconciled_b", "pdf_ok", "pdf_a4", "pdf_filename", "pdf_qr",
-        ]
-        ok = all(checks.get(name) for name in gate)
-        finish(0 if ok else 1)
+        ok = all(checks.values())
         verdict = {"ok": ok, "checks": checks, **verdict_extra}
         if not ok:
             verdict["error"] = "one or more reconnect checks failed"
         return verdict
     except Exception as error:
-        finish(1)
         return {"ok": False, "checks": checks, "error": str(error), **verdict_extra}
+    finally:
+        if gui is not None:
+            stop_gui(gui)
+        if server is not None and server.poll() is None:
+            server.terminate()
+            try:
+                server.wait(timeout=GRACE)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait()
+        if own_data_dir is not None:
+            own_data_dir.cleanup()
+        tmpdir.cleanup()
 
 
 def main():

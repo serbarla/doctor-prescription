@@ -957,7 +957,14 @@ async fn migration_retains_enabled_factors_and_revokes_legacy_privileged_session
              INSERT INTO user_mfa(user_id,secret,enabled,created_at,updated_at) VALUES ('doctor','KEEPSECRET',1,'2026','2026');",
         )
         .unwrap();
-    connection.revert_last_migration(db::MIGRATIONS).unwrap();
+    let mandatory_mfa = diesel::migration::MigrationVersion::from("20261130000001");
+    let applied = connection.applied_migrations().unwrap();
+    assert!(applied.contains(&mandatory_mfa));
+    loop {
+        if connection.revert_last_migration(db::MIGRATIONS).unwrap() == mandatory_mfa {
+            break;
+        }
+    }
     connection
         .batch_execute(
             "INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,mfa_pending) VALUES \
@@ -1488,13 +1495,16 @@ async fn staging_admin_security_boundaries() {
         Some(value) => std::env::set_var("PERSONA_ENV", value),
         None => std::env::remove_var("PERSONA_ENV"),
     };
+    for mode in ["staging", "development"] {
+        set_environment(Some(mode));
+        assert!(auth_server::staging_admin_enabled());
+        staging_admin_password_access_and_rotation().await;
+        staging_admin_isolated_clinic_preserves_existing_accounts().await;
+        staging_admin_provisioning_conflicts_and_rollback().await;
+        staging_admin_ordinary_privileged_users_keep_mfa().await;
+        staging_admin_profile_device_membership_and_expiry_are_enforced().await;
+    }
     set_environment(Some("staging"));
-    assert!(auth_server::staging_admin_enabled());
-    staging_admin_password_access_and_rotation().await;
-    staging_admin_isolated_clinic_preserves_existing_accounts().await;
-    staging_admin_provisioning_conflicts_and_rollback().await;
-    staging_admin_ordinary_privileged_users_keep_mfa().await;
-    staging_admin_profile_device_membership_and_expiry_are_enforced().await;
 
     let seeded = fixture();
     let app = app(state(&seeded));
@@ -1508,7 +1518,7 @@ async fn staging_admin_security_boundaries() {
         .execute(&mut *connection)
         .unwrap();
     }
-    for mode in [None, Some("development"), Some("production"), Some("unknown"), Some("Staging")] {
+    for mode in [None, Some("production"), Some("unknown"), Some("Staging"), Some("Development")] {
         set_environment(mode);
         assert!(!auth_server::staging_admin_enabled(), "{mode:?}");
         let empty = fixture();

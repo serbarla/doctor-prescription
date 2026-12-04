@@ -67,7 +67,7 @@ The navbar band is shared chrome, not Home copy: its strings, role guards, sessi
 | Condition (in order) | Label | Target |
 |---|---|---|
 | No session | `Emitir receta` | `/login` (`Route::AuthPage {}`) |
-| Session and `Me::can_create_prescriptions()` (role `doctor` or `nursing`) | `Emitir receta` | `/prescriptions/new` (`patient_id: None, template_id: None`) |
+| Session and `Me::can_create_prescriptions()` (role `doctor` or `nursing`) | `Emitir receta`; `Nueva receta` on offline desktop (68-BP target) | `/prescriptions/new` (`patient_id: None`, `template_id: None`) |
 | Session with a role that cannot create (`administrator`, `secretary`) | `Ver recetas` | `/prescriptions` (`status: None`) |
 | Session with no profile or no role | `Completar perfil` | `/settings/profile` |
 
@@ -160,7 +160,7 @@ The A4 mock content is fictional and constant. It is the only patient-shaped tex
 |---|---|
 | Session check in flight | Navbar renders the signed-out right group; the Hero CTA renders the `no session` row. The page never blocks on the session fetch and never flashes a second headline |
 | Signed-in, role missing or `profiles` incomplete | CTA becomes `Completar perfil` → `/settings/profile` |
-| Signed-in, desktop offline | CTA still points at `/prescriptions/new` — offline issuance is supported (FR-040); only the sync indicator changes |
+| Signed-in, desktop offline | 68-BP target: a user who can draft sees `Nueva receta` to `/prescriptions/new`, not an offline issuance action. Issue requires reconnect, draft sync and an explicit authorized action; other role destinations are unchanged |
 | Verification submit with empty code | `ErrorText` `Ingresa el código de verificación.` below the field; no navigation |
 | Anchor click `Verificar una receta` | in-page scroll to `#verificar`; no route change |
 

@@ -8,6 +8,7 @@
 | Layout | Inside `#[layout(Navbar)]`, opened at `persona-sanus/src/main.rs:51` and never closed, so the navbar band renders above it on web and desktop. Root is `PageShell id="prescriptions-page"` → `div#prescriptions-page.ui-page > div.ui-container.ui-stack`; Paper canvas, no full-bleed band, no per-page width. One `Card` carries the form; no sidebar, split view, sticky footer, or `h2` section card |
 | Locale | `es-EC` on every string below, punctuation included. `receta`, `paciente`, `plantilla`, `vigencia`, `diagnóstico`. No dates or times are rendered or formatted on this screen; `Vigencia` is free text passed through unchanged. No English remains in the shipped picker-error surfaces (see §7) |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: "Create from `?patient_id=` + `?template_id=`. Prefills variables, medications, diagnosis. Query params optional — patient/template pickers shown when absent." Shipped: patient and template selection seeded from the two query values, published-template filter, full prefill from the published template document (diagnosis field editable in the template editor and stored in `doc_json`; medication blocks listed in the form and copied into prescription items server-side on create; variables listed from `variables_spec` and resolved server-side at preview), free-text diagnosis/validity/instructions, API create, desktop local-create fallback, and detail navigation. Shipped: `PageShell`/`PageHeader`/`Card` form adoption with picker fetch failures surfaced and access denial in `Notice`; no medication editor, signing, PDF, or billing. |
+| 68-BP | [Online-first prescriptions](../../specs/done/68-BP-online-first-prescriptions.md) retains desktop draft creation and sync. Issuance requires a separate online action. |
 
 ## 1. Purpose
 
@@ -19,7 +20,7 @@ The create step of the issue path: turn applicable patient and template context 
 4. Dispatch through the same authorized create path the deployment surface already has — `api::create_prescription` online, `desktop_local::create_local_prescription` plus outbox on an unreachable desktop — and navigate to the new draft's detail page.
 5. Keep the action deliberately narrow: this screen creates a draft and immediately leaves. Medication editing, signing, PDF, and verification are later screens.
 
-It never renders medication editing or medication rows (`PrescriptionItem`, add/remove/reorder/upsert, FR-011); a sign, issue, publish, void, or supersede action (`sign_prescription_dispatch`, `void_prescription_dispatch`, `supersede_prescription_dispatch`, FR-013); an A4 preview, PDF/print/share action, QR, verification code, or `PENDIENTE DE SINCRONIZACIÓN` placeholder (FR-022, FR-030–034, FR-043); an RX number, block indicator, pending count, or outbox failure list (FR-014, FR-042/043; D-02); billing, price, trial, plan, quota, or `sync_locked` copy (D-04, v1.1); a signature or stamp field, image, or imprint (D-06); any rich-text affordance, formatting toolbar, contenteditable surface, HTML field, or markdown hint (D-21); patient cédula, birth date, sex, phone, notes, search, duplicate check, or create/edit (the patient screens); template letterhead/body/footer fields, variable insertion, image slots, version publish, or library upload (the template screens); an audit log or sensitive-read banner (the audit screen). Neither query value carries PHI: both are opaque ids, and no free text is ever added to the URL.
+This screen renders no medication editor, lifecycle action, A4/PDF/print/share, QR, verification code, issued number, sync counts or failure list. It never shows billing, signature/stamp imagery, rich text, or patient/template editing controls. Both query values are opaque ids; no clinical text enters the URL.
 
 Selecting a template prefills the form from the published template document: the page reads the selected version's `doc_json` and `variables_spec`; the template's diagnosis value seeds the `Diagnóstico` field (editable, and never overwritten once the operator types), its medication blocks are listed read-only in the form, and its variables are listed as a surface while their values still resolve server-side at preview from patient/doctor/clinic/prescription. The create payload still carries only the version id plus the operator's text fields; the medication copy and the diagnosis fallback happen server-side in `service::create_prescription` (template medication blocks become `prescription_items` rows; an empty submitted diagnosis falls back to the template diagnosis).
 
@@ -77,7 +78,7 @@ When either selection normalizes to an empty string, the page sets `message` to 
 
 On desktop, the shipped create path first probes `http::is_server_reachable()` (a two-second `GET /health`). Reachable, or on web where the probe is compiled to `true`, uses `api::create_prescription` and the server owns clinic, doctor, number, and audit fields. Unreachable uses `desktop_local::create_local_prescription` inside the local SQLite cache, carrying the patient id, the selected template-version id, the actor's clinic id, the actor's doctor id when present, the three free-text fields, and the actor profile id; it inserts a `draft` and enqueues the `create_prescription` outbox row with the local UUID as `client_id`. Success then refreshes the sync indicator via `probe_sync_status()` and navigates to the local id's detail page.
 
-The page itself never reports the draft as synced and never labels it provisional; that status belongs to the navbar indicator and to `/prescriptions/:id` and `/prescriptions`. A local insert failure leaves the operator on this page with the returned message and the typed values intact; there is no silent success and no second API attempt. On web the desktop branch is compiled out entirely.
+The local record remains an unissued draft. Pending or failed draft sync is visible through the shell and history. Reconnect uploads the draft only; a doctor must explicitly issue the acknowledged revision online. A local insert error preserves typed values without navigation or a second API attempt. Web has no offline draft path.
 
 ### 2.9 Access denied
 
@@ -172,7 +173,7 @@ The shipped code seeds `selected_template` verbatim from `template_id` while its
 - Plain text only (D-21): `textarea` and `select`/`input` values are strings, rendered as text. No HTML, rich-text surface, `contenteditable`, file formatting, or markdown parsing. Nothing on this screen previews the fields.
 - No billing, price, trial, plan, quota, subscription, or `sync_locked` copy (D-04). None of these states exists on this page, including on the desktop fallback; v1 has no billing states.
 - No signature or stamp image, field, or placeholder (D-06). The doctor signs the printed page after `/prescriptions/:id/preview`.
-- Prescription numbering is not this screen's action (FR-014, D-02): no number is requested, shown, allocated, burned, or previewed at draft creation, and no `RxBlockIndicator` renders. A number is consumed only at signing.
+- Only the server assigns the next clinic number during successful explicit online issue, never at draft creation (FR-014, D-02, 68-BP).
 - Offline is a write path, not a hidden one: desktop cache keeps the draft and outbox until sync, and the page never claims a server copy exists. It never hides a local failure behind an empty success. The desktop cache is not app-encrypted (D-07), so the authorized clinic workstation and OS disk encryption remain the prerequisite; this page adds no local storage of its own.
 - Exactly one Primary per viewport, `Crear borrador`; the denied state has none. `Cancelar` and `Volver a recetas` are Secondary. No chromatic border, no shadow, no icon-only action.
 - This page lists template medications read-only and preloads the template diagnosis; it never edits medications or template content and never signs. The create payload carries the version id plus the operator's text fields; the server copies the template's medication blocks into prescription items and falls back to the template diagnosis when the submitted diagnosis is empty; later screens edit medications and expand variables at preview.
@@ -209,7 +210,7 @@ The shipped code seeds `selected_template` verbatim from `template_id` while its
 | Submit valid, request in flight | Primary shows `Creando...`, disabled since and `aria-busy`; one request only; fields keep their text; Cancelar remains a link |
 | API returns an error | `saving` false, default label, `message` renders the returned error in `ErrorText`; selections and text remain; no navigation |
 | API returns a draft | Navigation to `/prescriptions/{id}`; no success toast, no local copy is written by this branch |
-| Desktop offline local insert succeeds | Sync indicator is refreshed via `probe_sync_status`; navigation to the local draft's `/prescriptions/{id}`; the draft is provisional until the outbox syncs |
+| Desktop offline insert succeeds | Refresh the sync indicator and open local detail. `Borrador` persists across restart and stays unissued after draft sync |
 | Desktop offline local insert fails | `saving` false, default label, returned local error in `ErrorText`; values remain; no navigation and no fallback API call |
 | Duplicate click while saving | Ignored by the `saving` guard; no second POST, no second outbox row, no second navigation |
 | Draft later signed, voided, or superseded | No change on this screen; it has already left for `/prescriptions/:id` and renders no status badge or history |
@@ -311,8 +312,7 @@ python3 .blocks/markdown-table-check.py --path context/screens/done/Prescription
 
 - Do not add: medication editor, medication rows, `PrescriptionItem`, add/remove/reorder, or any medication prefill; that is `/prescriptions/:id` (FR-011).
 - Do not add: sign, issue, publish, void, supersede, acknowledge-warnings, or any `*_dispatch` call; drafts only here (FR-013).
-- Do not add: A4 preview, PDF, print, share, QR, verification code/URL, provisional `PENDIENTE DE SINCRONIZACIÓN` label, or any verification surface (FR-022, FR-030–034, FR-043).
-- Do not add: RX number, block allocation, `RxBlockIndicator`, pending count, failed outbox rows, or `sync_locked` (FR-014, D-02, D-04).
+- Do not add A4, PDF/print/share, QR, verification controls, issued number, local issuance, pending counts, or failed outbox rows here.
 - Do not add: billing, price, trial, plan, quota, subscription, or payment copy; v1 has no billing states (D-04).
 - Do not add: signature or stamp fields, images, placeholders, or “digital signature” copy (D-06).
 - Do not add: rich text, formatting toolbar, `contenteditable`, HTML input/preview, markdown rendering, or editor dependency (D-21).

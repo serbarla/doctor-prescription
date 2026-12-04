@@ -44,7 +44,7 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
 });
 
 pub(crate) fn staging_admin_enabled() -> bool {
-    std::env::var("PERSONA_ENV").ok().as_deref() == Some("staging")
+    matches!(std::env::var("PERSONA_ENV").ok().as_deref(), Some("staging" | "development"))
 }
 
 pub(crate) fn is_staging_admin(user: &db::User) -> bool {

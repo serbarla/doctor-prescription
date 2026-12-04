@@ -35,7 +35,7 @@ pub use button::{Button, ButtonLink, ButtonVariant, LinkAction, NavLink};
 #[allow(unused_imports)]
 pub use domain::{
     AccountStatusBadge, DeviceStatusBadge, ImageLibrary, LlmExplainLink, PrescriptionStatusBadge,
-    QuotaMeter, RxBlockIndicator, SyncStatus, SyncStatusIndicator, TemplateStatusBadge,
+    QuotaMeter, SyncStatus, SyncStatusIndicator, TemplateStatusBadge,
     VerificationCodeForm, VerificationResultCard, VerificationSeal,
 };
 #[allow(unused_imports)]

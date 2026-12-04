@@ -2,18 +2,20 @@
 
 | Field | Value |
 |---|---|
-| Source | `context/PRD.md` (Draft v0.8 — 2026-11-12) §5.7/§5.8/§6, `context/sitemap.md` |
+| Source | `context/PRD.md` §5.2/§5.5/§5.7/§5.8/§6 and D-22; `context/sitemap.md` |
 | Engine | SQLite (single node), accessed via Diesel 2.3 (`sqlite`, `r2d2`) |
 | Server DB | `app.db` (local) / `/data/app.db` under Docker (`persona-data` volume) |
 | Desktop DB | separate local cache SQLite + outbox queue |
 | Identity | App-owned auth module: `users` (Argon2 password hash) and `sessions` (SHA-256 hashed opaque tokens), created by the initial Diesel migration |
+
+The prescription schema and outbox follow [68-BP](../specs/done/68-BP-online-first-prescriptions.md). Use fresh, disposable development stores for the cutover; see the runbook.
 
 ## 1. Design decisions
 
 | Decision | Choice | Rationale |
 |---|---|---|
 | App profile table name | **`profiles`**, not `users` | `users` belongs to the auth module (credentials + session owner). The PRD §6 `users` table **collides**; renamed to `profiles` and linked via `auth_user_id` → `users.id`. This is the one forced deviation from §6. |
-| Entity IDs | `TEXT` UUID v7 (time-ordered) | Offline-first: the desktop must mint globally-unique ids without a server round-trip. Matches the auth module's `TEXT` ids. |
+| Entity IDs | `TEXT` UUID v7 (time-ordered) | Desktop can mint IDs for supported local writes, including drafts. Entity IDs are independent of the server-assigned prescription number. |
 | Timestamps | `TEXT`, UTC ISO-8601/RFC3339 (`2026-11-11T12:34:56Z`) | Shared with the auth tables; sorts lexicographically for range queries (30-day retention, audit). |
 | Dates only | `TEXT` `YYYY-MM-DD` | `patients.birth_date`. |
 | Enums | `TEXT` + `CHECK` | SQLite has no enum type. |
@@ -61,8 +63,7 @@ App-owned tables (this design):
 | `verification_codes` | Hashed verification code per signed prescription | §6 `verification_codes` |
 | `audit_log` | Actor/action/entity trail + sensitive reads | §6 `audit_log` |
 | `assets` | Clinic/doctor logos plus the image library, in private object storage | §7, FR-020/030, §5.8 FR-080–085 |
-| `rx_counters` | Per-clinic highest allocated number (block allocation) | FR-014 |
-| `rx_blocks` | Preallocated number blocks per device; consumed counts and burned tails | FR-014, D-02 |
+| `rx_counters` | Highest prescription number committed at issuance per clinic; server only | FR-014, D-22 |
 | `tax_rates` | Effective-dated IVA rate; 15% seeded | §5.7, §9 |
 | `plans` | Seeded plan catalog ($5 monthly, $50 yearly) | §5.7 FR-060 |
 | `billing_accounts` | Billing identity (legal name/tax id) + contact per clinic | §5.7 FR-063 |
@@ -98,8 +99,6 @@ erDiagram
     profiles ||--o{ audit_log : "acts"
     clinics ||--o| assets : "logo"
     clinics ||--o{ assets : "image library"
-    clinics ||--o{ rx_blocks : "allocates numbers"
-    rx_blocks ||--o{ prescriptions : "numbers"
     clinics ||--o{ payment_methods : "stores card token"
     payment_methods ||--o{ payment_transactions : "charges"
     clinics ||--o| billing_accounts : "pays via"
@@ -127,7 +126,7 @@ Auth relationship: `profiles.auth_user_id` → `users.id` (1:1). `sessions.devic
 | `assets.status` | `pending`, `ready` |
 | `assets.content_type` | `image/jpeg`, `image/png` |
 | `devices.platform` | `macos`, `windows`, `web` |
-| `outbox.operation` | `create_patient`, `update_patient`, `create_template`, `publish_template_version`, `create_prescription`, `update_prescription`, `upsert_prescription_item`, `sign_prescription`, `void_prescription`, `supersede_prescription` |
+| `outbox.operation` | `create_patient`, `update_patient`, `create_template`, `publish_template_version`, `create_prescription`, `update_prescription`, `upsert_prescription_item`, `delete_prescription_item`, `reorder_prescription_items`; prescription writes are draft-only |
 | `outbox.status` | `pending`, `failed`, `synced` (`synced` set client-side on server ack; kept as history) |
 | `tax_rates.name` | `IVA` |
 | `plans.code` | `monthly`, `yearly` |
@@ -139,7 +138,7 @@ Auth relationship: `profiles.auth_user_id` → `users.id` (1:1). `sessions.devic
 
 The `tax_rates`, `plans`, `subscriptions`, `payment_methods`, `payment_transactions`, and `payment_events` enumerations are v1.1-only. Tax rates are stored as basis points: `1500` = 15.00%. The applicable rate is the latest `tax_rates` row whose `effective_from <= now`.
 
-State machine (FR-013): `draft → signed → superseded/voided`. Signing locks editing; a correction sets the old record to `superseded` and creates a new record with `supersedes_id` → old `id`. Voiding requires `void_reason`.
+State machine (FR-013): `draft → signed → superseded/voided`; every transition out of `draft` and every issued lifecycle change is performed online by the server. A correction atomically issues the new record and sets the old record to `superseded`. Voiding requires `void_reason` and does not reuse the number.
 
 ## 5. Schema (SQLite DDL)
 
@@ -187,7 +186,6 @@ CREATE TABLE clinics (
   timezone         TEXT NOT NULL DEFAULT 'America/Guayaquil',
   llm_url_template TEXT,                                              -- e.g. https://chat.openai.com/?q={med}
   retention_days   INTEGER NOT NULL DEFAULT 30,
-  rx_block_size    INTEGER NOT NULL DEFAULT 50,                       -- FR-014: numbers per allocated block
   server_retention_until TEXT NOT NULL,                               -- creation + 3 calendar months (D-09)
   data_grace_ends_at     TEXT,                                        -- v1: server_retention_until + 30 days; v1.1: set at lock
   created_at       TEXT NOT NULL,
@@ -295,13 +293,12 @@ CREATE TABLE prescriptions (
   clinic_id           TEXT NOT NULL REFERENCES clinics(id),
   template_version_id TEXT REFERENCES template_versions(id),
   status              TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft','signed','superseded','voided')),
-  rx_number           INTEGER,                                        -- from an allocated block (FR-014, D-02)
-  rx_block_id         TEXT REFERENCES rx_blocks(id),
+  rx_number           INTEGER,                                        -- assigned by the server at issuance; NULL on drafts
   diagnosis           TEXT,
   validity            TEXT,                                           -- validity/recommendations (FR-010)
   instructions        TEXT,                                           -- general instructions (plain text from a form textarea, D-21)
-  signed_at           TEXT,
-  synced_at           TEXT,                                           -- server: set when accepted from the outbox; cache: NULL = not yet uploaded
+  signed_at           TEXT,                                           -- server issue timestamp; NULL on drafts
+  synced_at           TEXT,                                           -- cache server acknowledgment, not issuance state
   voided_at           TEXT,
   void_reason         TEXT,
   client_id           TEXT NOT NULL UNIQUE,                           -- idempotency (FR-041)
@@ -313,7 +310,7 @@ CREATE TABLE prescriptions (
 );
 CREATE UNIQUE INDEX uq_prescriptions_rx
   ON prescriptions (clinic_id, rx_number)
-  WHERE rx_number IS NOT NULL;                                        -- unique; gaps allowed (D-02)
+  WHERE rx_number IS NOT NULL;
 CREATE INDEX idx_prescriptions_patient ON prescriptions (patient_id, created_at);
 CREATE INDEX idx_prescriptions_doctor  ON prescriptions (doctor_id, created_at);
 CREATE INDEX idx_prescriptions_status  ON prescriptions (clinic_id, status, created_at);
@@ -361,26 +358,8 @@ CREATE INDEX idx_audit_at     ON audit_log (at);
 
 CREATE TABLE rx_counters (
   clinic_id       TEXT PRIMARY KEY REFERENCES clinics(id) ON DELETE CASCADE,
-  last_rx_number  INTEGER NOT NULL DEFAULT 0                          -- highest allocated, not consumed
+  last_rx_number  INTEGER NOT NULL DEFAULT 0                          -- highest number committed at issuance
 );
-
-CREATE TABLE rx_blocks (
-  id           TEXT PRIMARY KEY,
-  clinic_id    TEXT NOT NULL REFERENCES clinics(id) ON DELETE CASCADE,
-  device_id    TEXT NOT NULL REFERENCES devices(id),
-  start_number INTEGER NOT NULL,
-  end_number   INTEGER NOT NULL,
-  consumed     INTEGER NOT NULL DEFAULT 0 CHECK (consumed >= 0),
-  status       TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','exhausted','revoked')),
-  allocated_at TEXT NOT NULL,
-  created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL,
-  created_by   TEXT REFERENCES profiles(id),
-  CHECK (start_number > 0 AND end_number >= start_number),
-  CHECK (consumed <= end_number - start_number + 1),
-  UNIQUE (clinic_id, start_number)
-);
-CREATE UNIQUE INDEX uq_rx_blocks_active ON rx_blocks (device_id) WHERE status = 'active';
 
 -- v1.1 billing schema: these tables are not created in v1 (PRD D-04)
 CREATE TABLE tax_rates (
@@ -517,8 +496,8 @@ CREATE INDEX idx_payment_events_tx ON payment_events (transaction_id, created_at
 
 ## 6. Constraints & invariants
 
-- **Block-allocated `rx_number` (FR-014, D-02):** a device requests a block inside `BEGIN IMMEDIATE`: insert the `rx_counters` row if absent, `UPDATE rx_counters SET last_rx_number = last_rx_number + N`, then insert `rx_blocks(start_number, end_number)`. A web client registers a `devices` row with `platform='web'` before its first allocation; desktop installs use their own row. Offline signing increments `consumed` locally; on sync the server accepts the number only when it lies inside a block issued to that device and is unused. Unused tails stay burned (recorded in `rx_blocks`), so numbering is unique and monotonic per clinic but not contiguous; `uq_prescriptions_rx` makes a duplicate fail loudly. Block size comes from `clinics.rx_block_size` (default 50, configurable per clinic).
-- **Corrections (FR-013, FR-024):** a supersede creates a new `prescriptions` row with its own `rx_number` from a block and its own `verification_codes` row; the replaced row keeps its number and becomes `superseded`. The old code stays resolvable and reports `superseded`.
+- **Server-assigned `rx_number` (FR-014, D-22):** within `BEGIN IMMEDIATE`, initialize the clinic counter if absent, increase it by one, and persist the issued prescription, immutable document snapshot, verification code and audit. `uq_prescriptions_rx` enforces uniqueness within the clinic. Drafts have no number, issue time, or code. Failures roll back the increment; replay returns the committed result without allocating a new number. Only the server holds the counter. Retention and lifecycle changes never make a number reusable.
+- **Corrections (FR-013, FR-024):** a supersede uses the same server issuance transaction, assigns the new row its own number and code, and records `supersedes_id`. The replaced row keeps its number, snapshot, and code; verification reports `superseded`.
 - **Draft attribution (FR-010):** `prescriptions.doctor_id` is NULL on a nursing draft and `created_by` records the author; the table CHECK blocks any non-draft row without a doctor. Signing sets `doctor_id` and `signed_at`.
 - **Idempotency (FR-041):** `prescriptions.client_id` is client-generated and `UNIQUE`; `patients.client_id` and `templates.client_id` follow the same rule (nullable UNIQUE columns shipped directly in `create_app_schema`; spec 11-K needed no separate migration). A replayed upload matches on `client_id` and is a no-op/return of the existing row — never a duplicate. `template_versions.id` is client-minted, so a publish replay conflicts on the primary key and returns the existing version; updates carry full state and are naturally idempotent.
 - **Image quota (FR-080–082):** v1 allows 1 non-deleted `assets` row with `kind='image'` per clinic; the v1.1 tiers are `active`/`past_due` = 5, `trialing`/`locked` = 1, `canceled` = 0. Each `size_bytes <= 10485760`. The service counts and inserts in one `BEGIN IMMEDIATE` transaction; a `pending` row reserves the slot, and a failed upload deletes it. Exceeding the quota returns `409 image_quota_exceeded`.
@@ -533,7 +512,7 @@ CREATE INDEX idx_payment_events_tx ON payment_events (transaction_id, created_at
 - **Soft delete (ARCO):** `patients.deleted_at` for logical deletion; hard delete only when no retention obligation applies (§9).
 - **One subscription per clinic (v1.1):** `subscriptions.clinic_id` is `UNIQUE`; the row is created in the same transaction as the clinic with `status='trialing'` and `trial_ends_at = created_at + 3 calendar months`. v1 creates no subscription row; retention dates stay on `clinics` (`server_retention_until`, `data_grace_ends_at`).
 - **Entitlement is derived from time, not only status (v1.1, `can_sync`):** allow when `status='trialing' AND now < trial_ends_at`, or `status IN ('active','past_due') AND now < COALESCE(grace_ends_at, current_period_end + 7 days)`. `locked`/`canceled` deny. v1 has no gate; every authenticated clinic may sync.
-- **Device revocation:** `devices.revoked_at` marks an install as untrusted. Session validation rejects a `sessions.device_id` whose device is revoked or missing; revoking a device is audited. `sessions.device_id` is nullable so a web session needs no device row until it allocates a number block, at which point the client registers a `devices` row with `platform='web'`.
+- **Device revocation:** `devices.revoked_at` marks an install as untrusted. Session validation rejects a `sessions.device_id` whose device is revoked or missing; revocation is audited. Nullable session device linkage and registration are independent of prescription numbering.
 - **Audit retention:** `audit_log` is append-only and retained for 5 years. No purge job runs before the window; export/archive, never in-place rewrite. Billing and asset transitions keep writing rows regardless of clinic state.
 - **Payment state machine:** `pending → approved | canceled | failed`, and `approved → reversed` only. `uq_payment_tx_pending` allows at most one in-flight request per subscription; a new request requires the previous one to be resolved or expired.
 - **`clientTransactionId`:** `payment_transactions.id` (UUID v7) is sent verbatim to PayPhone and never reused. `provider_transaction_id` is `UNIQUE`; null until the POST returns a `transactionId`.
@@ -545,9 +524,9 @@ CREATE INDEX idx_payment_events_tx ON payment_events (transaction_id, created_at
 - **Retention (FR-069, D-12):** trimming runs by default in v1, only when `now >= clinics.data_grace_ends_at`, and only on rows with `created_at > clinics.server_retention_until`. v1 sets `data_grace_ends_at = server_retention_until + 30 days` at clinic creation; v1.1 sets it at lock time and clears it while the clinic is active. Never delete the first 3 months; offer export first. v1.1 restricts trimming to `locked`/`canceled` clinics (still keyed off `clinics.server_retention_until`). Delete children before parents and skip any row referenced by a retained record. Counsel sign-off remains an external prerequisite.
 - **Billing audit:** every state transition writes `audit_log` with `entity='subscription'|'payment_method'|'payment_transaction'` and no PHI. Payer phone/tax id belong to billing, not clinical records.
 
-## 7. Desktop local schema (offline-first, FR-040–043)
+## 7. Desktop cache and draft storage (FR-040–043)
 
-The desktop keeps a **separate** SQLite database. It mirrors a read cache of server tables (same column shape) plus these local-only tables:
+The desktop keeps a **separate** SQLite database for authorized cached entities, durable local draft work and these local-only tables. Issued records sync down as read-only history. The server's `rx_counters` table has no desktop mirror.
 
 ```sql
 CREATE TABLE outbox (
@@ -555,8 +534,8 @@ CREATE TABLE outbox (
   operation     TEXT NOT NULL CHECK (operation IN (
                   'create_patient','update_patient','create_template',
                   'publish_template_version','create_prescription',
-                  'upsert_prescription_item','sign_prescription',
-                  'void_prescription','supersede_prescription')),
+                  'update_prescription','upsert_prescription_item',
+                  'delete_prescription_item','reorder_prescription_items')),
   entity_type   TEXT NOT NULL,
   entity_id     TEXT NOT NULL,
   payload_json  TEXT NOT NULL,
@@ -607,15 +586,15 @@ CREATE TABLE template_server_links (
 );
 ```
 
-- **Images offline (FR-040):** cache every image pinned by a cached published template; verify `sha256` before rendering; never evict an image still referenced by a cached template; local filenames use the asset id only; the cache cap is per asset at the 10 MiB upload cap (logo + one library image ≤ 20 MiB in v1; 60 MiB at the v1.1 five-image quota plus logo). New image uploads are online-only; the outbox carries no image bytes.
+- **Images offline (FR-040):** cache assets for supported template previews and synced issued records, verify their digest, and retain them while referenced. The cap is 10 MiB per asset. Offline prescription drafts render text-only labels instead of the bytes. New image uploads are online-only; the outbox carries no image bytes.
 - **Retention (FR-042):** cache evicts **server-backed** prescriptions older than `clinics.retention_days` (default 30). Eviction removes only local rows, never server data; re-download on demand. Rows with no server copy (local `synced_at IS NULL` or still in `outbox`) are never evicted — they are the only copy.
 - **Durable template drafts (spec 47-AU):** save the validated document, theme/margin, actor/clinic ownership and original server version/revision atomically. Repeated saves update one actor-scoped draft without mutating published versions or queuing a version save. Cache refresh and eviction retain the draft and its template row, including a linked server-template row. Explicit authorized server save alone clears `unsynced`; conflicts and failures preserve the prior durable copy and outbox. Initialization is additive and retains existing cache and pending/failed operations.
-- **Entitlement cache (v1.1):** `sync_meta` stores `entitlement_status`, `entitlement_checked_at`, `trial_ends_at`, `server_retention_until`, `image_quota`, `image_render_limit`, and `sync_locked_reason` for offline UI. v1 caches only `last_synced_at`, the active `rx_block`, and `image_quota=1`; there is no entitlement to cache.
+- **Entitlement cache (v1.1):** `sync_meta` stores `entitlement_status`, `entitlement_checked_at`, `trial_ends_at`, `server_retention_until`, `image_quota`, `image_render_limit`, and `sync_locked_reason` for offline UI. In v1 there is no entitlement to cache.
 - **Session persistence (offline restart):** `sync_meta` stores `session_token`, `session_user`, `session_profile`, `session_expires_at`, and `session_mfa_verified` (SHA-256 of the token, recorded only after a successful privileged server login and authorized profile lookup). The opaque token is stored plaintext in the app-data dir (`0700`); OS disk encryption is required. A previously MFA-authenticated, unexpired session may resume offline without reauthentication. Privileged legacy caches without the matching assurance marker are rejected; empty or invalid expiry is rejected. The marker is local metadata, not a server credential or proof against local disk tampering. Reachable server refusal or sign-out clears all authentication keys. Remote role changes and device/session revocation cannot be detected while disconnected; the server remains authoritative on reconnect.
-- **`pending_sync` is client-derived**, not a server column: a prescription whose sign/upload still sits in `outbox` (`status` `pending` or `failed`) renders as `pending_sync` (FR-043, `/prescriptions?status=pending_sync`); an acked row flips to `synced` and stays as sync history. Its PDF carries `PENDIENTE DE SINCRONIZACIÓN` and the QR is inactive until the upload succeeds.
-- **PDFs are not stored** on the server or in the local cache: `printpdf` renders bytes on demand from the pinned `template_versions.doc_json` + items + variables (PRD FR-030). No `pdf_blob`/`pdf_path` column exists; desktop renders in-process through the same module, so an offline reprint needs no cached PDF file.
+- **Draft sync state is client-derived.** Keep the acknowledged draft revision, unacknowledged operations, and any conflict copy. `pending_sync` and `failed` describe draft writes; only a server acknowledgment clears pending work. Never put issue, void or supersede in the outbox. Network loss does not alter prescription lifecycle.
+- **PDFs are not stored** on the server or in the local cache. `printpdf` uses frozen issuance inputs for cached issued output, or draft fields/layout and text-only placeholders for an offline draft copy. No `pdf_blob`/`pdf_path` column exists.
 - **`sync_locked` (v1.1):** the outbox keeps growing while billing is locked; rows are never discarded. After renewal, drain oldest-first with the existing `client_id` idempotency; show size/count so the user knows what is pending. v1 never locks sync.
-- **Conflict rule (PRD §4 flow 2):** server wins for signed data; only an in-progress draft prompts for a choice.
+- **Conflict and retention (FR-041/042):** issued data is server-authoritative. Draft revision conflicts preserve both alternatives. Evict only server-backed records outside the configured retention window with no pending edit or conflict; never evict a local-only draft.
 
 ## 8. Migrations
 
@@ -625,7 +604,7 @@ CREATE TABLE template_server_links (
 - `20261112000001_add_session_device` adds nullable `sessions.device_id` after `devices` exists (spec 04-D); the nullable UNIQUE `client_id` columns on `patients` and `templates` (spec 11-K) shipped directly in `create_app_schema`, so no separate sync migration exists.
 - `20261113000000_hardening_mfa_audit` (spec 12-L) creates `user_mfa`, adds `sessions.mfa_pending`, and installs the `audit_log_no_update`/`audit_log_no_delete` triggers.
 - `20261130000001_mandatory_mfa` (spec 46-AT) adds `sessions.mfa_verified` and `user_mfa.last_step`, creates `mfa_tickets` and `mfa_recovery_codes`, and deletes every session whose user has a doctor or administrator membership so the rollout cannot inherit unassured privileged access. Enabled TOTP secrets are preserved; pending unenrolled setups are invalidated. The reversible `down.sql` drops the new tables and columns. **Rollback relaxes enforcement:** after reverting, operators must revoke doctor/administrator sessions manually.
-- The app-schema migration creates every non-billing table from §2 in FK-safe order: `profiles`, `clinics` (created with `logo_asset_id = NULL`), `assets`, `clinic_members`, `devices`, `doctors`, `patients`, `templates`, `template_versions`, `template_version_assets`, `rx_counters`, `rx_blocks`, `prescriptions`, `prescription_items`, `verification_codes`, and `audit_log`. The circular `clinics` ↔ `assets` logo reference follows the §6 insertion order. MinIO runs as a Compose service and the bucket is created at server startup, holding no SQLite data.
+- `20261204000000_online_first_prescriptions` removes device number reservations and their columns; only `rx_counters` remains for issuance. Use fresh isolated server and desktop stores for the development cutover. There is no pre-cutover prescription compatibility bridge or automatic reset.
 - **v1.1:** a dedicated `*_create_billing` migration runs after the app-schema migration: `tax_rates` (with the 15% seed), `plans` (tax-inclusive amounts only), `billing_accounts`, `payment_methods`, `subscriptions`, `payment_transactions`, `payment_events`, and the partial indexes. It also backfills one `trialing` subscription per existing clinic. v1 does not create these tables.
 - **Backfill policy (v1.1):** existing clinics get `trial_ends_at = migration_time + 3 calendar months` (grandfathering) so the migration never locks a live clinic. New clinics use `created_at + 3 calendar months`. Retention boundaries remain on `clinics` (`server_retention_until`, `data_grace_ends_at`); the migration clears `clinics.data_grace_ends_at` for backfilled `trialing` clinics so no trim runs while they are active.
 - Seed prices and the seed tax rate live in the v1.1 migration, not in runtime code, so a fresh DB and an upgraded DB start with the same catalog.
@@ -636,7 +615,7 @@ CREATE TABLE template_server_links (
 
 - **`users` → `profiles` rename** is the only difference from the PRD v0.7 §6 table list; the database introduces no tables beyond §6.
 - **`assets` table** is in PRD v0.7 §6; it tracks object keys/ownership because §7 references `asset_id` (logo) with signed URLs. The image library extends it with `clinic_id`, `kind`, `status`, dimensions, and soft delete; `template_version_assets` pins references. Signature/stamp kinds are removed (D-06).
-- **`rx_counters`, `rx_blocks`, `devices`, and `tax_rates`** are in PRD §6. `rx_counters` + `rx_blocks` provide block-allocated, unique, monotonic numbers with recorded gaps (FR-014, D-02); `devices` backs revocation; `tax_rates` keeps IVA data-driven (v1.1).
+- **Devices and IVA** are independent of numbering: `devices` backs revocation; `tax_rates` keeps IVA data-driven (v1.1).
 - **Object storage:** MinIO in the Compose stack, private bucket, versioning plus encrypted daily backup, least-privilege credentials, signed GET URLs valid for 15 minutes. The bucket holds template/branding images only; no PHI.
 - **Image policy:** JPEG/PNG only; WebP and SVG rejected; magic-byte validation, dimension decode, EXIF/GPS stripping, 10 MiB cap; no patient photos; no content moderation in v1.
 - **Image packaging and lapse behavior (v1.1):** `active` and `past_due` get 5 library images; `trialing` and `locked` get 1; `canceled` gets 0; v1 is flat 1. The logo is excluded. From `past_due`, only the logo and one library image render and the rest show a placeholder; `locked` keeps that image; `canceled` soft-deletes assets, removes objects (including the logo), and renders placeholders while keeping published-version pins intact (D-05).
@@ -650,7 +629,7 @@ CREATE TABLE template_server_links (
 - **Refunds:** same-day API Reverse is automatic; later refunds are manual by the Administrator, recorded as `status='reversed'` plus an audit row.
 - **Billing tables (v1.1)** are in PRD §6 marked v1.1 and are not created in v1; the only deviation remains `users` → `profiles`.
 
-`context/PRD.md` and `context/architecture.md` were aligned with these decisions on 2026-11-11 (PRD v0.7: `printpdf` PDF renderer, preallocated numbers, single clinic, billing deferred, **PayPhone Tokenization** provider, logo-only branding, 1-image v1 quota, enforced retention, auto-update, plaintext verification codes, clinic-owned retention).
+**Prescription numbering update:** PRD D-22 and spec 68-BP supersede the original numbering assumptions. Only the server assigns a prescription number, when an issue or replacement commits.
 
 **External prerequisites (not schema blockers):**
 

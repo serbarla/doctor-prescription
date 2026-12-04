@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # /// block
 # name = "persona-probe"
-# summary = "Probe persona-sanus: auth, roles, patients, devices, template versions, prescriptions, and HVQ (flow hvq)."
+# summary = "Probe persona-sanus auth, roles, patients, devices, templates, prescriptions, and HVQ."
 # effects = "network"
 # example = ["--base", "http://127.0.0.1:8080", "--email", "probe@example.com", "--password", "ProbePass123!"]
-# matches = ['/api/auth/sign-up/email', '/api/auth/(sign-in|sign-out|get-session)', '/api/me', '/api/settings/users', '/api/patients', '/api/devices', '/api/templates', '/api/prescriptions', '/api/rx', '/api/verify', '/api/sync', '/api/audit', '/api/auth/mfa/*', '/api/auth/change-password']
+# matches = ['/api/auth/sign-up/email', '/api/auth/(sign-in|sign-out|get-session)', '/api/me', '/api/settings/users', '/api/patients', '/api/devices', '/api/templates', '/api/prescriptions', '/api/verify', '/api/sync', '/api/audit', '/api/auth/mfa/*', '/api/auth/change-password']
 #
 # [returns]
 # keys = ["ok", "checks", "base", "patient_id", "template_id", "prescription_id", "rx_number", "code"]
-# doc = "checks maps probe names to booleans; flow=signin checks signin plus session; flow=roles checks bootstrap signup, unaffiliated second signup, role assignment, server-side refusal, and the assigned role; flow=patients checks clinic-scoped CRUD, search, dedupe, administrator read-only, and soft delete; flow=devices checks registration, session linking, listing, revocation, revoked-session rejection, and re-linking on a fresh sign-in; flow=templates checks clinic-master create, doctor ownership, draft edit, publish, current version, immutable published version, canonical variables, and archive refusal; flow=rx checks number-block allocation and refusal, draft creation with ordered items, signing with a block number and verification code, idempotent replay, supersede, and void; flow=hvq creates an HVQ-preset template (no preset param on the API, so the v2 HVQ doc_json is posted as a version), publishes it, creates a patient with medicalRecordNo 722846-774928 and allergies Penicilina, asserts EDAD matches regex \\d+a \\d+m \\d+d via the prescription preview, creates a signed prescription with validityDays 3, warningSigns, instructions, and 2 items with quantityNumber 40 and notes; flow=verify runs the rx fixtures and checks the public verification endpoint unauthenticated for each status, not found, absence of PHI keys, and a 429 rate limit under repetition (last)"
+# doc = "checks maps probe names to booleans. Prescription flows use synthetic patients and templates; rx checks draft replay, ordered items, explicit server issuance, stale revision refusal, issuance and correction retries, and void; sync checks idempotent draft mutations without auto-issuance, explicit issuance, verification, and sync channels; hvq checks HVQ clinical fields and preview; verify checks the unauthenticated verification statuses, lack of PHI, and rate limit."
 #
 # [params]
 # base = { type = "str", required = true, help = "server origin, e.g. http://127.0.0.1:8080" }
 # email = { type = "str", default = "probe@example.com", help = "account email for the probe flow" }
 # password = { type = "str", default = "ProbePass123!", help = "account password for the probe flow" }
 # name = { type = "str", default = "Probe Tester", help = "display name used by signup (full flow only)" }
-# flow = { type = "enum", values = ["full", "signin", "roles", "patients", "devices", "templates", "rx", "hvq", "verify", "sync", "security"], default = "full", help = "full runs signup then signout then signin; signin only signs in (needs an existing account); roles exercises bootstrap, membership, role assignment, and server-side refusal; patients exercises CRUD, search, dedupe, scoping, and soft delete; devices exercises registration, session linking, listing, revocation, and re-linking; templates exercises creation, draft editing, publishing, immutability, and archiving; rx exercises blocks, drafts, items, signing, replay, supersede, and void; hvq exercises the HVQ-preset template, HCL/allergies patient, and signed HVQ prescription; verify runs the rx fixtures then checks the public verification endpoint unauthenticated (statuses, not found, no PHI, rate limit; security checks token hygiene, uniform errors, Origin, headers, MFA, password rotation, audit, and rate limitast); sync exercises idempotent replay, foreign and reused number rejection, burned tails, and the sync channels" }
+# flow = { type = "enum", values = ["full", "signin", "roles", "patients", "devices", "templates", "rx", "hvq", "verify", "sync", "security"], default = "full", help = "workflow to probe; use rx, hvq, sync and verify on a disposable synthetic stack" }
 # db = { type = "path", default = "", help = "SQLite file used by the server for the second-clinic fixture; defaults to DATABASE_URL or persona-sanus/app.db" }
 #
 # [provenance]
@@ -70,13 +70,13 @@ DEVICES = [
 ]
 RX = [
     "signup_admin", "admin_me", "doctor_signup", "assign_doctor", "doctor_me",
-    "register_device", "allocate_block", "duplicate_allocation_refused",
+    "register_device",
     "create_patient", "create_template", "save_template_version",
     "publish_template", "create_draft", "add_item_one", "add_item_two",
-    "reorder_items", "sign_prescription", "rx_number_in_block",
-    "verification_created", "block_consumed", "replay_create_idempotent",
-    "replay_sign_idempotent", "supersede", "superseded_number",
-    "superseded_code", "old_superseded", "old_code_superseded",
+    "reorder_items", "stale_revision_refused", "sign_prescription",
+    "verification_created", "replay_create_idempotent",
+    "replay_sign_idempotent", "supersede", "replay_supersede_idempotent",
+    "superseded_number", "superseded_code", "old_superseded", "old_code_superseded",
     "create_third", "sign_third", "void_third", "void_status",
     "old_code_voided",
 ]
@@ -86,11 +86,10 @@ VERIFY = [
 ]
 SYNC = [
     "signup_admin", "admin_me", "doctor_signup", "assign_doctor", "doctor_me",
-    "register_device", "allocate_block", "create_patient", "create_template",
-    "save_template_version", "publish_template", "create_draft", "add_item",
-    "sign_reconciled", "replay_create_idempotent", "replay_sign_idempotent",
-    "foreign_number_rejected", "foreign_block_rejected", "reused_number_rejected",
-    "burned_tail_recorded", "sync_state_ok", "sync_events_stream",
+    "register_device", "create_patient", "create_template", "save_template_version",
+    "publish_template", "create_draft", "replay_create_idempotent", "draft_edit",
+    "add_item", "replay_draft_changes", "draft_stays_unissued", "explicit_issue",
+    "replay_sign_idempotent", "verification_valid", "sync_state_ok", "sync_events_stream",
 ]
 TEMPLATES = [
     "signup_admin", "admin_me", "create_template", "doctor_signup",
@@ -200,10 +199,10 @@ def store_mfa_secret(email, secret):
         json.dump(secrets, handle)
 
 
-def totp_code(secret):
+def totp_code(secret, offset_steps=0):
     """Compute the current TOTP code for a base32 secret with stdlib only."""
     key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
-    counter = int(time.time()) // 30
+    counter = int(time.time()) // 30 + offset_steps
     digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
     offset = digest[-1] & 0x0F
     value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
@@ -215,16 +214,31 @@ def complete_mfa(base, jar, email, ticket):
     secret = load_mfa_secrets().get(email, "")
     if not secret or not ticket:
         return False
-    status, data = http_post(
-        base, "/api/auth/mfa/verify", jar,
-        {"ticket": ticket, "code": totp_code(secret)},
-    )
-    if cookie_session_ok(status, data, jar):
-        return True
-    if status == 200:
-        status, data = get_json(base, "/api/auth/get-session", jar)
-        return status == 200 and bool(data.get("session"))
+    for offset in (-1, 0, 1):
+        status, data = http_post(
+            base, "/api/auth/mfa/verify", jar,
+            {"ticket": ticket, "code": totp_code(secret, offset)},
+        )
+        if cookie_session_ok(status, data, jar):
+            return True
+        if status != 401:
+            return False
     return False
+
+
+def setup_mfa(base, jar, email, ticket):
+    status, data = http_post(base, "/api/auth/mfa/enroll", jar, {"ticket": ticket})
+    secret = data.get("secret")
+    if status != 200 or not secret:
+        return False
+    status, data = http_post(
+        base, "/api/auth/mfa/confirm", jar,
+        {"ticket": ticket, "code": totp_code(secret, -1)},
+    )
+    if not cookie_session_ok(status, data, jar):
+        return False
+    store_mfa_secret(email, secret)
+    return True
 
 
 def signin_with_mfa(base, jar, email, password):
@@ -235,6 +249,8 @@ def signin_with_mfa(base, jar, email, password):
     )
     if data.get("mfaRequired"):
         return complete_mfa(base, jar, email, data.get("mfaTicket", ""))
+    if data.get("mfaSetupRequired"):
+        return setup_mfa(base, jar, email, data["mfaSetupTicket"])
     return cookie_session_ok(status, data, jar)
 
 
@@ -272,6 +288,8 @@ def signup_or_signin(base, jar, email, password, name):
         base, "/api/auth/sign-up/email", jar,
         {"name": name, "email": email, "password": password, "rememberMe": True},
     )
+    if data.get("mfaSetupRequired"):
+        return setup_mfa(base, jar, email, data["mfaSetupTicket"])
     if cookie_session_ok(status, data, jar):
         maybe_enroll_mfa(base, jar, email)
         return True
@@ -368,7 +386,7 @@ def now_iso():
 
 def find_profile(base, admin_jar, email):
     """Return the profileId for an email seen by the administrator."""
-    status, users = get_json(base, "/api/settings/users", admin_jar)
+    status, users = http_json(base, "GET", "/api/settings/users", admin_jar)
     if status != 200:
         return None
     return next(
@@ -963,13 +981,38 @@ def probe_templates(base, password, flow):
     return verdict
 
 
+def provision_prescription_doctor(base, password, email, admin_jar, doctor_jar, checks):
+    checks["doctor_signup"] = signup_or_signin(base, doctor_jar, email, password, "Probe Doctor")
+    status, me = get_json(base, "/api/me", doctor_jar)
+    if status == 200 and me.get("role") == "doctor":
+        checks["assign_doctor"] = True
+    else:
+        profile = find_profile(base, admin_jar, email)
+        checks["assign_doctor"] = assign_role(base, admin_jar, profile, "doctor")
+        if checks["assign_doctor"]:
+            signin_with_mfa(base, doctor_jar, email, password)
+        status, me = get_json(base, "/api/me", doctor_jar)
+    checks["doctor_me"] = (
+        status == 200 and me.get("role") == "doctor" and bool((me.get("doctor") or {}).get("id"))
+    )
+    return me
+
+
+def is_unissued(draft):
+    return draft.get("status") == "draft" and all(
+        draft.get(field) is None for field in ("rxNumber", "signedAt", "verification")
+    )
+
+
+def issue_fields(prescription):
+    return {"expectedRevision": prescription["revision"], "acknowledgeWarnings": True}
 
 
 def probe_rx(base, password, flow):
-    """Exercise number blocks, drafts, ordered items, signing, supersede, and void."""
+    """Exercise draft replay, ordered items, issuance, correction, and void."""
     checks = {}
     run = uuid.uuid4().hex
-    admin_email = f"probe-{flow}-admin@example.com"
+    admin_email = "probe-rx-admin@example.com"
     doctor_email = f"probe-{flow}-doctor@example.com"
     admin_jar = http.cookiejar.CookieJar()
     doctor_jar = http.cookiejar.CookieJar()
@@ -1001,32 +1044,19 @@ def probe_rx(base, password, flow):
             **verdict_extra,
         }
 
-    checks["doctor_signup"] = signup_or_signin(
-        base, doctor_jar, doctor_email, password, "Probe Rx Doctor"
-    )
-    doctor_profile = find_profile(base, admin_jar, doctor_email)
-    checks["assign_doctor"] = assign_role(base, admin_jar, doctor_profile, "doctor")
-    status, doctor_me = get_json(base, "/api/me", doctor_jar)
-    checks["doctor_me"] = (
-        status == 200
-        and doctor_me.get("role") == "doctor"
-        and isinstance(doctor_me.get("doctor"), dict)
-    )
+    provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks)
+    if not checks["doctor_me"]:
+        return {
+            "ok": False,
+            "checks": {item: bool(checks.get(item)) for item in RX},
+            "base": base,
+            "error": "doctor bootstrap failed",
+            **verdict_extra,
+        }
 
     device_id = f"probe-rx-{run}"
     status, device = register_device(base, doctor_jar, device_id, "Probe Rx Device")
     checks["register_device"] = status == 200 and device.get("id") == device_id
-
-    status, block = http_post(base, "/api/rx/blocks", doctor_jar, {})
-    block_id = block.get("id")
-    checks["allocate_block"] = (
-        status == 200
-        and bool(block_id)
-        and isinstance(block.get("startNumber"), int)
-        and isinstance(block.get("endNumber"), int)
-    )
-    status, _ = http_post(base, "/api/rx/blocks", doctor_jar, {})
-    checks["duplicate_allocation_refused"] = status == 409
 
     status, patient = http_post(
         base,
@@ -1034,7 +1064,7 @@ def probe_rx(base, password, flow):
         doctor_jar,
         {
             "fullName": f"Paciente Rx {run}",
-            "nationalId": f"9{run[:9]}",
+            "nationalId": f"9{int(run[:12], 16) % 10**9:09d}",
         },
     )
     patient_id = patient.get("id")
@@ -1084,15 +1114,23 @@ def probe_rx(base, password, flow):
     checks["create_draft"] = (
         status == 200
         and bool(prescription_id)
-        and draft.get("status") == "draft"
+        and is_unissued(draft)
         and draft.get("clientId") == client_id
     )
+    status, replay = http_post(base, "/api/prescriptions", doctor_jar, draft_payload)
+    checks["replay_create_idempotent"] = (
+        status == 200 and bool(prescription_id) and replay == draft
+    )
+
+    item_one_id = str(uuid.uuid4())
 
     status, item_one = http_post(
         base,
         f"/api/prescriptions/{prescription_id}/items",
         doctor_jar,
         {
+            "itemId": item_one_id,
+            "expectedRevision": draft.get("revision"),
             "medName": "Paracetamol",
             "dose": "500 mg",
             "route": "oral",
@@ -1101,13 +1139,17 @@ def probe_rx(base, password, flow):
             "quantity": "9",
         },
     )
-    item_one_id = item_one.get("id")
-    checks["add_item_one"] = status == 200 and bool(item_one_id)
+    checks["add_item_one"] = status == 200 and any(
+        item.get("id") == item_one_id for item in item_one.get("items", [])
+    )
+    item_two_id = str(uuid.uuid4())
     status, item_two = http_post(
         base,
         f"/api/prescriptions/{prescription_id}/items",
         doctor_jar,
         {
+            "itemId": item_two_id,
+            "expectedRevision": item_one.get("revision"),
             "medName": "Ibuprofeno",
             "dose": "400 mg",
             "route": "oral",
@@ -1116,14 +1158,11 @@ def probe_rx(base, password, flow):
             "quantity": "4",
         },
     )
-    item_two_id = item_two.get("id")
-    checks["add_item_two"] = (
-        status == 200 and bool(item_two_id) and item_two_id != item_one_id
+    checks["add_item_two"] = status == 200 and any(
+        item.get("id") == item_two_id for item in item_two.get("items", [])
     )
-
-    _, current = get_json(base, f"/api/prescriptions/{prescription_id}", doctor_jar)
     seeded_ids = [
-        item["id"] for item in current.get("items", [])
+        item["id"] for item in item_two.get("items", [])
         if item.get("id") not in (item_one_id, item_two_id)
     ]
     reorder_ids = [item_two_id, item_one_id, *seeded_ids]
@@ -1131,7 +1170,7 @@ def probe_rx(base, password, flow):
         base,
         f"/api/prescriptions/{prescription_id}/items/reorder",
         doctor_jar,
-        {"itemIds": reorder_ids},
+        {"itemIds": reorder_ids, "expectedRevision": item_two.get("revision")},
     )
     items = ordered.get("items", [])
     checks["reorder_items"] = (
@@ -1141,12 +1180,17 @@ def probe_rx(base, password, flow):
         == list(range(1, len(reorder_ids) + 1))
     )
 
-    status, signed = http_post(
-        base,
-        f"/api/prescriptions/{prescription_id}/sign",
-        doctor_jar,
-        {"acknowledgeWarnings": True},
+    path = f"/api/prescriptions/{prescription_id}"
+    issue = issue_fields(ordered)
+    status, _ = http_post(
+        base, f"{path}/sign", doctor_jar,
+        {**issue, "expectedRevision": issue["expectedRevision"] - 1},
     )
+    detail_status, still_draft = http_json(base, "GET", path, doctor_jar)
+    checks["stale_revision_refused"] = (
+        status == 409 and detail_status == 200 and still_draft == ordered and is_unissued(still_draft)
+    )
+    status, signed = http_post(base, f"{path}/sign", doctor_jar, issue)
     rx_number = signed.get("rxNumber")
     verification = signed.get("verification") or {}
     code = verification.get("code")
@@ -1159,13 +1203,8 @@ def probe_rx(base, password, flow):
         and signed.get("id") == prescription_id
         and signed.get("status") == "signed"
         and isinstance(rx_number, int)
-        and signed.get("rxBlockId") == block_id
-    )
-    checks["rx_number_in_block"] = (
-        isinstance(rx_number, int)
-        and isinstance(block.get("startNumber"), int)
-        and isinstance(block.get("endNumber"), int)
-        and block["startNumber"] <= rx_number <= block["endNumber"]
+        and rx_number > 0
+        and bool(signed.get("signedAt"))
     )
     checks["verification_created"] = (
         bool(code)
@@ -1173,49 +1212,17 @@ def probe_rx(base, password, flow):
         and verification_status == "valid"
     )
 
-    status, block_status = get_json(base, "/api/rx/block-status", doctor_jar)
-    checks["block_consumed"] = (
-        status == 200
-        and block_status.get("active") is True
-        and block_status.get("consumed", 0) >= 1
-        and block_status.get("remaining", 0)
-        <= block.get("endNumber", 0) - block.get("startNumber", 0) + 1
-    )
+    status, replay_sign = http_post(base, f"{path}/sign", doctor_jar, issue)
+    checks["replay_sign_idempotent"] = status == 200 and replay_sign == signed
 
-    status, replay = http_post(base, "/api/prescriptions", doctor_jar, draft_payload)
-    checks["replay_create_idempotent"] = (
-        status == 200
-        and replay.get("id") == prescription_id
-        and replay.get("rxNumber") == rx_number
-    )
-
-    status, count_before = get_json(
-        base, f"/api/prescriptions?patientId={patient_id}", doctor_jar
-    )
-    status, replay_sign = http_post(
-        base,
-        f"/api/prescriptions/{prescription_id}/sign",
-        doctor_jar,
-        {"acknowledgeWarnings": True},
-    )
-    status, count_after = get_json(
-        base, f"/api/prescriptions?patientId={patient_id}", doctor_jar
-    )
-    checks["replay_sign_idempotent"] = (
-        replay_sign.get("id") == prescription_id
-        and replay_sign.get("rxNumber") == rx_number
-        and (replay_sign.get("verification") or {}).get("code") == code
-        and len(count_before.get("prescriptions", []))
-        == len(count_after.get("prescriptions", []))
-    )
-
-    supersede_client = f"rx-{run}-two"
-    status, corrected = http_post(
-        base,
-        f"/api/prescriptions/{prescription_id}/supersede",
-        doctor_jar,
-        {"clientId": supersede_client, "acknowledgeWarnings": True},
-    )
+    correction = {
+        **issue_fields(signed),
+        "clientId": f"rx-{run}-two",
+        "diagnosis": "Diagnóstico sintético corregido",
+        "validity": "5 días",
+        "instructions": "Instrucciones sintéticas corregidas.",
+    }
+    status, corrected = http_post(base, f"{path}/supersede", doctor_jar, correction)
     corrected_id = corrected.get("id")
     corrected_number = corrected.get("rxNumber")
     corrected_code = (corrected.get("verification") or {}).get("code")
@@ -1226,17 +1233,20 @@ def probe_rx(base, password, flow):
         and corrected_id != prescription_id
         and corrected.get("status") == "signed"
         and corrected.get("supersedesId") == prescription_id
+        and all(corrected.get(field) == correction[field] for field in ("diagnosis", "validity", "instructions"))
         and (corrected.get("verification") or {}).get("status") == "valid"
     )
     checks["superseded_number"] = (
         isinstance(corrected_number, int)
         and isinstance(rx_number, int)
-        and corrected_number > rx_number
+        and corrected_number == rx_number + 1
     )
     checks["superseded_code"] = (
         bool(corrected_code) and corrected_code != code
     )
-    status, old = get_json(base, f"/api/prescriptions/{prescription_id}", doctor_jar)
+    status, replay_correction = http_post(base, f"{path}/supersede", doctor_jar, correction)
+    checks["replay_supersede_idempotent"] = status == 200 and replay_correction == corrected
+    status, old = http_json(base, "GET", path, doctor_jar)
     checks["old_superseded"] = (
         status == 200
         and old.get("status") == "superseded"
@@ -1258,23 +1268,25 @@ def probe_rx(base, password, flow):
     )
     third_id = third.get("id")
     checks["create_third"] = status == 200 and bool(third_id)
-    http_post(
+    status, third_with_item = http_post(
         base,
         f"/api/prescriptions/{third_id}/items",
         doctor_jar,
-        {"medName": "Loratadina", "dose": "10 mg"},
+        {"medName": "Loratadina", "dose": "10 mg", "expectedRevision": third.get("revision")},
     )
     status, third_signed = http_post(
         base,
         f"/api/prescriptions/{third_id}/sign",
         doctor_jar,
-        {"acknowledgeWarnings": True},
+        issue_fields(third_with_item),
     )
     third_code = (third_signed.get("verification") or {}).get("code")
     verdict_extra["voided_code"] = third_code
     checks["sign_third"] = (
         status == 200
         and third_signed.get("status") == "signed"
+        and isinstance(corrected_number, int)
+        and third_signed.get("rxNumber") == corrected_number + 1
         and bool(third_code)
     )
 
@@ -1289,15 +1301,15 @@ def probe_rx(base, password, flow):
         and voided.get("status") == "voided"
         and voided.get("voidReason") == "Error de dosificación"
     )
-    status, third_after = get_json(base, f"/api/prescriptions/{third_id}", doctor_jar)
+    status, third_after = http_json(base, "GET", f"/api/prescriptions/{third_id}", doctor_jar)
     checks["void_status"] = (
         status == 200
         and third_after.get("status") == "voided"
         and (third_after.get("verification") or {}).get("status") == "voided"
     )
-    status, old_after = get_json(base, f"/api/prescriptions/{prescription_id}", doctor_jar)
+    status, old_after = http_json(base, "GET", path, doctor_jar)
     checks["old_code_voided"] = (
-        (old_after.get("verification") or {}).get("status") == "superseded"
+        status == 200 and (old_after.get("verification") or {}).get("status") == "superseded"
     )
 
     ok = all(checks.get(item) for item in RX)
@@ -1379,7 +1391,7 @@ def probe_hvq(base, password, flow):
     """Exercise the HVQ preset template, HCL/allergies patient, signed HVQ rx."""
     checks = {}
     run = uuid.uuid4().hex
-    admin_email = f"probe-{flow}-admin@example.com"
+    admin_email = "probe-rx-admin@example.com"
     doctor_email = f"probe-{flow}-doctor@example.com"
     admin_jar = http.cookiejar.CookieJar()
     doctor_jar = http.cookiejar.CookieJar()
@@ -1409,17 +1421,7 @@ def probe_hvq(base, password, flow):
             **verdict_extra,
         }
 
-    checks["doctor_signup"] = signup_or_signin(
-        base, doctor_jar, doctor_email, password, "Probe HVQ Doctor"
-    )
-    doctor_profile = find_profile(base, admin_jar, doctor_email)
-    checks["assign_doctor"] = assign_role(base, admin_jar, doctor_profile, "doctor")
-    status, doctor_me = get_json(base, "/api/me", doctor_jar)
-    checks["doctor_me"] = (
-        status == 200
-        and doctor_me.get("role") == "doctor"
-        and isinstance(doctor_me.get("doctor"), dict)
-    )
+    doctor_me = provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks)
     doctor = doctor_me.get("doctor") or {}
     status, updated_doctor = http_post(
         base, "/api/settings/profile", doctor_jar,
@@ -1435,8 +1437,6 @@ def probe_hvq(base, password, flow):
     checks["doctor_license"] = (
         status == 200 and (updated_doctor.get("doctor") or {}).get("licenseNo") == "1803693264"
     )
-    register_device(base, doctor_jar, f"probe-hvq-{run}", "Probe HVQ Device")
-    http_post(base, "/api/rx/blocks", doctor_jar, {})
 
     status, template = http_post(
         base, "/api/templates", admin_jar,
@@ -1464,8 +1464,8 @@ def probe_hvq(base, password, flow):
     status, patient = http_post(
         base, "/api/patients", doctor_jar,
         {
-            "fullName": f"Casares Romero Gabriela Andrea {run[:8]}",
-            "nationalId": f"9{run[:9]}",
+            "fullName": f"Paciente Sintético HVQ {run[:8]}",
+            "nationalId": f"9{int(run[:12], 16) % 10**9:09d}",
             "medicalRecordNo": "722846-774928",
             "allergies": "Penicilina",
             "birthDate": "2006-04-15",
@@ -1493,11 +1493,14 @@ def probe_hvq(base, password, flow):
         },
     )
     prescription_id = draft.get("id")
-    checks["create_draft"] = status == 200 and bool(prescription_id)
+    checks["create_draft"] = status == 200 and bool(prescription_id) and is_unissued(draft)
 
+    item_one_id = str(uuid.uuid4())
     status, item_one = http_post(
         base, f"/api/prescriptions/{prescription_id}/items", doctor_jar,
         {
+            "expectedRevision": draft.get("revision"),
+            "itemId": item_one_id,
             "medName": "Prednisona 20mg",
             "dose": "20 miligramos",
             "route": "vía oral",
@@ -1507,11 +1510,16 @@ def probe_hvq(base, password, flow):
             "notes": "Aplicar poca cantidad",
         },
     )
-    checks["add_item_one"] = status == 200 and bool(item_one.get("id"))
+    checks["add_item_one"] = status == 200 and any(
+        item.get("id") == item_one_id for item in item_one.get("items", [])
+    )
 
+    item_two_id = str(uuid.uuid4())
     status, item_two = http_post(
         base, f"/api/prescriptions/{prescription_id}/items", doctor_jar,
         {
+            "expectedRevision": item_one.get("revision"),
+            "itemId": item_two_id,
             "medName": "Gluconato de Zinc 50mg",
             "dose": "1 tableta",
             "route": "vía oral",
@@ -1521,17 +1529,20 @@ def probe_hvq(base, password, flow):
             "notes": "1 tableta despues de la merienda",
         },
     )
-    checks["add_item_two"] = status == 200 and bool(item_two.get("id"))
+    checks["add_item_two"] = status == 200 and any(
+        item.get("id") == item_two_id for item in item_two.get("items", [])
+    )
 
     status, signed = http_post(
         base, f"/api/prescriptions/{prescription_id}/sign", doctor_jar,
-        {"acknowledgeWarnings": True},
+        issue_fields(item_two),
     )
     verdict_extra["prescription_id"] = prescription_id
     verdict_extra["rx_number"] = signed.get("rxNumber")
     verdict_extra["code"] = (signed.get("verification") or {}).get("code")
     checks["sign_prescription"] = (
         status == 200 and signed.get("status") == "signed"
+        and isinstance(signed.get("rxNumber"), int) and bool(verdict_extra["code"])
     )
     checks["hvq_fields"] = (
         signed.get("validityDays") == 3
@@ -1571,10 +1582,10 @@ def probe_hvq(base, password, flow):
 
 
 def probe_sync(base, password, flow):
-    """Exercise idempotent replay, foreign and reused number rejection, burned tails, and sync channels."""
+    """Replay draft mutations and verify that only explicit issuance assigns a number."""
     checks = {}
     run = uuid.uuid4().hex
-    admin_email = f"probe-{flow}-admin@example.com"
+    admin_email = "probe-rx-admin@example.com"
     doctor_email = f"probe-{flow}-doctor@example.com"
     admin_jar = http.cookiejar.CookieJar()
     doctor_jar = http.cookiejar.CookieJar()
@@ -1604,34 +1615,15 @@ def probe_sync(base, password, flow):
             **verdict_extra,
         }
 
-    checks["doctor_signup"] = signup_or_signin(
-        base, doctor_jar, doctor_email, password, "Probe Sync Doctor"
-    )
-    doctor_profile = find_profile(base, admin_jar, doctor_email)
-    checks["assign_doctor"] = assign_role(base, admin_jar, doctor_profile, "doctor")
-    status, doctor_me = get_json(base, "/api/me", doctor_jar)
-    checks["doctor_me"] = (
-        status == 200
-        and doctor_me.get("role") == "doctor"
-        and isinstance(doctor_me.get("doctor"), dict)
-    )
+    provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks)
 
     device_id = f"probe-sync-{run}"
     status, device = register_device(base, doctor_jar, device_id, "Probe Sync Device")
     checks["register_device"] = status == 200 and device.get("id") == device_id
 
-    status, block = http_post(base, "/api/rx/blocks", doctor_jar, {})
-    block_id = block.get("id")
-    start = block.get("startNumber")
-    end = block.get("endNumber")
-    checks["allocate_block"] = (
-        status == 200 and bool(block_id)
-        and isinstance(start, int) and isinstance(end, int) and end >= start
-    )
-
     status, patient = http_post(
         base, "/api/patients", doctor_jar,
-        {"fullName": f"Paciente Sync {run}", "nationalId": f"9{run[:9]}"},
+        {"fullName": f"Paciente Sync {run}", "nationalId": f"9{int(run[:12], 16) % 10**9:09d}"},
     )
     patient_id = patient.get("id")
     verdict_extra["patient_id"] = patient_id
@@ -1660,97 +1652,82 @@ def probe_sync(base, password, flow):
         status == 200 and published.get("currentVersionId") == version_id
     )
 
-    def make_draft(suffix):
-        payload = {
-            "patientId": patient_id,
-            "templateVersionId": version_id,
-            "clientId": f"sync-{run}-{suffix}",
-            "diagnosis": "Diagnóstico de sincronización",
-            "validity": "3 días",
-            "instructions": "Tomar con alimentos.",
-        }
-        status, draft = http_post(base, "/api/prescriptions", doctor_jar, payload)
-        return status, draft, payload
-
-    def sign(prescription_id, rx_number=None, rx_block=None):
-        payload = {"acknowledgeWarnings": True}
-        if rx_number is not None:
-            payload["rxNumber"] = rx_number
-        if rx_block is not None:
-            payload["rxBlockId"] = rx_block
-        return http_post(
-            base, f"/api/prescriptions/{prescription_id}/sign", doctor_jar, payload
-        )
-
-    status, draft, draft_payload = make_draft("one")
-    prescription_id = draft.get("id")
-    checks["create_draft"] = (
-        status == 200 and bool(prescription_id) and draft.get("status") == "draft"
-    )
-    status, item = http_post(
-        base, f"/api/prescriptions/{prescription_id}/items", doctor_jar,
-        {"medName": "Paracetamol", "dose": "500 mg"},
-    )
-    checks["add_item"] = status == 200 and bool(item.get("id"))
-
-    status, signed = sign(prescription_id, start, block_id)
-    code = (signed.get("verification") or {}).get("code")
-    verdict_extra["prescription_id"] = prescription_id
-    verdict_extra["rx_number"] = signed.get("rxNumber")
-    verdict_extra["code"] = code
-    checks["sign_reconciled"] = (
-        status == 200
-        and signed.get("status") == "signed"
-        and signed.get("rxNumber") == start
-        and signed.get("rxBlockId") == block_id
-        and bool(code)
-    )
-
-    status, replay = http_post(base, "/api/prescriptions", doctor_jar, draft_payload)
-    checks["replay_create_idempotent"] = (
-        status == 200 and replay.get("id") == prescription_id
-    )
-    status, replay_sign = sign(prescription_id, start, block_id)
-    checks["replay_sign_idempotent"] = (
-        status == 200
-        and replay_sign.get("id") == prescription_id
-        and replay_sign.get("rxNumber") == start
-        and (replay_sign.get("verification") or {}).get("code") == code
-    )
-
-    status, second, _ = make_draft("two")
-    second_id = second.get("id")
-    status, _ = sign(second_id, end + 1000, block_id)
-    checks["foreign_number_rejected"] = status in (400, 409)
-    status, _ = sign(second_id, start + 5, f"foreign-{run}")
-    checks["foreign_block_rejected"] = status in (400, 404, 409)
-    status, _ = sign(second_id, start, block_id)
-    checks["reused_number_rejected"] = status in (400, 409)
-
-    status, third, _ = make_draft("three")
-    third_id = third.get("id")
-    status, tail = sign(third_id, start + 2, block_id)
-    status, block_status = get_json(base, "/api/rx/block-status", doctor_jar)
-    status, listing = get_json(
-        base, f"/api/prescriptions?patientId={patient_id}", doctor_jar
-    )
-    numbers = {
-        row.get("rxNumber")
-        for row in listing.get("prescriptions", [])
+    draft_payload = {
+        "patientId": patient_id,
+        "templateVersionId": version_id,
+        "clientId": f"sync-{run}",
+        "diagnosis": "Diagnóstico de sincronización",
+        "validity": "3 días",
+        "seedTemplateMedications": False,
     }
-    checks["burned_tail_recorded"] = (
-        tail.get("status") == "signed"
-        and block_status.get("consumed") == 3
-        and (start + 1) not in numbers
-        and start in numbers
+    status, draft = http_post(base, "/api/prescriptions", doctor_jar, draft_payload)
+    prescription_id = draft.get("id")
+    checks["create_draft"] = status == 200 and bool(prescription_id) and is_unissued(draft)
+    status, replay = http_post(base, "/api/prescriptions", doctor_jar, draft_payload)
+    checks["replay_create_idempotent"] = status == 200 and bool(prescription_id) and replay == draft
+
+    path = f"/api/prescriptions/{prescription_id}"
+    edit = {
+        "expectedRevision": draft.get("revision"),
+        "operationId": str(uuid.uuid4()),
+        "diagnosis": "Diagnóstico sintético actualizado",
+        "validity": "3 días",
+        "instructions": "Tomar con alimentos.",
+    }
+    status, edited = http_json(base, "PUT", path, doctor_jar, edit)
+    checks["draft_edit"] = status == 200 and edited.get("diagnosis") == edit["diagnosis"]
+    status, replay_edit = http_json(base, "PUT", path, doctor_jar, edit)
+
+    item = {
+        "expectedRevision": edited.get("revision"),
+        "operationId": str(uuid.uuid4()),
+        "itemId": str(uuid.uuid4()),
+        "medName": "Paracetamol",
+        "dose": "500 mg",
+    }
+    item_status, with_item = http_post(base, f"{path}/items", doctor_jar, item)
+    checks["add_item"] = item_status == 200 and [
+        (row.get("id"), row.get("medName"), row.get("dose")) for row in with_item.get("items", [])
+    ] == [(item["itemId"], item["medName"], item["dose"])]
+    replay_status, replay_item = http_post(base, f"{path}/items", doctor_jar, item)
+    checks["replay_draft_changes"] = (
+        status == 200 and replay_edit == edited
+        and replay_status == 200 and replay_item == with_item
     )
+
+    status, acknowledged = http_json(base, "GET", path, doctor_jar)
+    list_status, listing = http_json(base, "GET", f"/api/prescriptions?patientId={patient_id}", doctor_jar)
+    checks["draft_stays_unissued"] = (
+        status == 200 and acknowledged == with_item and is_unissued(acknowledged)
+        and list_status == 200
+        and [row.get("id") for row in listing.get("prescriptions", [])] == [prescription_id]
+    )
+    issue = issue_fields(acknowledged)
+    status, signed = http_post(base, f"{path}/sign", doctor_jar, issue)
+    rx_number = signed.get("rxNumber")
+    code = (signed.get("verification") or {}).get("code")
+    verdict_extra.update(prescription_id=prescription_id, rx_number=rx_number, code=code)
+    checks["explicit_issue"] = (
+        status == 200 and signed.get("id") == prescription_id and signed.get("status") == "signed"
+        and isinstance(rx_number, int) and rx_number > 0 and bool(signed.get("signedAt")) and bool(code)
+    )
+    status, replay_sign = http_post(base, f"{path}/sign", doctor_jar, issue)
+    checks["replay_sign_idempotent"] = status == 200 and replay_sign == signed
+    if code:
+        status, verification = get_json(
+            base, f"/api/verify/{urllib.parse.quote(code, safe='')}", http.cookiejar.CookieJar()
+        )
+        checks["verification_valid"] = (
+            status == 200 and verification.get("status") == "valid"
+            and verification.get("rxNumber") == rx_number
+        )
 
     status, state = get_json(base, "/api/sync/state?since=999999999", doctor_jar)
     checks["sync_state_ok"] = (
         status == 200
         and isinstance(state.get("cursor"), int)
         and state.get("events") == []
-        and state.get("rxBlock", {}).get("blockId") == block_id
+        and set(state) == {"serverTime", "cursor", "version", "events"}
     )
     if checks["sync_state_ok"]:
         cursor = state["cursor"]
@@ -1762,7 +1739,8 @@ def probe_sync(base, password, flow):
             status == 200
             and len(events) == 1
             and events[0].get("cursor") == cursor
-            and bool(events[0].get("entityId"))
+            and events[0].get("action") == "change"
+            and events[0].get("entityId") == ""
             and "patientName" not in json.dumps(events[0])
             and "diagnosis" not in json.dumps(events[0])
         )
@@ -1809,7 +1787,7 @@ PHI_KEYS = [
 def probe_verify(base, password):
     """Run the rx fixtures, then check the public verification endpoint unauthenticated."""
     checks = {}
-    fixtures = probe_rx(base, password, "rx")
+    fixtures = probe_rx(base, password, "verify")
     checks["rx_fixtures"] = bool(fixtures.get("ok"))
     valid_code = fixtures.get("valid_code")
     superseded_code = fixtures.get("code")
@@ -1819,6 +1797,7 @@ def probe_verify(base, password):
             "ok": False,
             "checks": {item: False for item in VERIFY},
             "base": base,
+            "rx_checks": fixtures.get("checks"),
             "error": "rx fixtures failed",
         }
     jar = http.cookiejar.CookieJar()

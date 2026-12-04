@@ -1,5 +1,7 @@
 # Spec 10 — Phase J: Desktop offline
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes offline signing, number blocks and provisional issuance; offline drafts and cached issued records remain distinct.
+
 - Source: `context/PRD.md` §5.5 (FR-040–043), §4 flow 2, D-07; `context/architecture.md` §7 (desktop), §9 (sync contract); `context/database-design.md` §7 (desktop local schema).
 - Depends on: 04-D, 05-E, 06-F, 07-G, 08-H.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

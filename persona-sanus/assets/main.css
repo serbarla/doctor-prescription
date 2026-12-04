@@ -1972,21 +1972,6 @@ input[type="file"]:focus-visible {
   flex-shrink: 0;
 }
 
-.ui-rx-block {
-  background-color: var(--color-cream);
-  border: 1px solid var(--color-hairline);
-  border-radius: var(--radius-lg);
-  padding: var(--spacing-12) var(--spacing-16);
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--spacing-12);
-  font-size: var(--text-body-sm);
-  line-height: 1.5;
-  color: var(--color-ink);
-}
-
 .ui-quota {
   display: flex;
   flex-direction: column;
@@ -2182,22 +2167,6 @@ input[type="file"]:focus-visible {
 #gallery-status .ui-gallery-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
   align-items: stretch;
-}
-
-#gallery-status .ui-rx-block {
-  flex-direction: column;
-  align-items: stretch;
-}
-
-#gallery-status .ui-rx-block .ui-button {
-  width: 100%;
-}
-
-#gallery-status .ui-rx-block .ui-button:disabled {
-  background-color: transparent;
-  border-color: var(--color-mist);
-  color: var(--color-mist);
-  opacity: 1;
 }
 
 #gallery-verification {

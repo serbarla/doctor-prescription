@@ -1,5 +1,7 @@
 # Spec 23 — Phase W: Prescription adoption
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes the block controls and provisional issuance workflow below.
+
 - Source: `UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` step 15 and the Page adoption table; `context/sitemap.md` §§1.1–1.3; `context/PRD.md` FR-010–014, FR-022, FR-030–034, FR-040–043, D-06, D-21; `context/architecture.md` §3; `context/database-design.md` §4.
 - Depends on: 15-O, 16-P, 17-Q, 18-R, 19-S, 20-T, 22-V.
 - Repo root `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

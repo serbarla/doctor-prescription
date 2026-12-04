@@ -697,12 +697,18 @@ pub fn sample_medications() -> Vec<MedicationBlock> {
     ]
 }
 
-fn value_map(values: &[(String, String)]) -> BTreeMap<String, String> {
-    values.iter().cloned().collect()
+pub fn resolve_text(template: &str, values: &[(String, String)]) -> (String, Vec<String>) {
+    resolve_text_with(template, |key| lookup_value(values, key))
 }
 
-pub fn resolve_text(template: &str, values: &[(String, String)]) -> (String, Vec<String>) {
-    let map = value_map(values);
+fn lookup_value<'a>(values: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    values.iter().rev().find(|(name, _)| name == key).map(|(_, value)| value.as_str())
+}
+
+fn resolve_text_with<'a>(
+    template: &str,
+    lookup: impl Fn(&str) -> Option<&'a str>,
+) -> (String, Vec<String>) {
     let mut output = String::new();
     let mut warnings = Vec::new();
     let mut rest = template;
@@ -713,7 +719,7 @@ pub fn resolve_text(template: &str, values: &[(String, String)]) -> (String, Vec
             Some(end) => {
                 let key = after[..end].trim();
                 if TEMPLATE_VARIABLES.contains(&key) {
-                    match map.get(key) {
+                    match lookup(key) {
                         Some(value) => output.push_str(value),
                         None => output.push_str("(dato no disponible)"),
                     }
@@ -789,45 +795,37 @@ pub fn medication_line(medication: &MedicationBlock) -> Option<String> {
     Some(format!("• {}", parts.join(" · ")))
 }
 
-pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let width = width.max(1);
+fn wrap_preserving_text(text: &str, limit: f32, advance: impl Fn(char) -> f32) -> Vec<String> {
     let mut lines = Vec::new();
     for raw in text.split('\n') {
-        if raw.trim().is_empty() {
-            lines.push(String::new());
-            continue;
-        }
         let mut line = String::new();
-        for word in raw.split_whitespace() {
-            let mut word = word.to_owned();
-            while word.chars().count() > width {
-                if !line.is_empty() {
+        let mut used = 0.0;
+        for ch in raw.chars() {
+            let width = advance(ch);
+            if !line.is_empty() && used + width > limit {
+                let split = line.char_indices().rev()
+                    .find(|(_, ch)| ch.is_whitespace())
+                    .map(|(index, ch)| index + ch.len_utf8())
+                    .unwrap_or(line.len());
+                let rest = line.split_off(split);
+                lines.push(line);
+                line = rest;
+                used = line.chars().map(&advance).sum();
+                if !line.is_empty() && used + width > limit {
                     lines.push(std::mem::take(&mut line));
+                    used = 0.0;
                 }
-                let split = word
-                    .char_indices()
-                    .nth(width)
-                    .map(|(index, _)| index)
-                    .unwrap_or(word.len());
-                lines.push(word[..split].to_owned());
-                word = word[split..].to_owned();
             }
-            if word.is_empty() {
-                continue;
-            }
-            if line.is_empty() {
-                line.push_str(&word);
-            } else if line.chars().count() + 1 + word.chars().count() <= width {
-                line.push(' ');
-                line.push_str(&word);
-            } else {
-                lines.push(std::mem::take(&mut line));
-                line = word;
-            }
+            line.push(ch);
+            used += width;
         }
         lines.push(line);
     }
     lines
+}
+
+pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    wrap_preserving_text(text, width.max(1) as f32, |_| 1.0)
 }
 
 pub fn quantity_in_words(n: i32) -> String {
@@ -966,7 +964,7 @@ pub struct DocumentMeta {
     pub verification_code: Option<String>,
     pub rx_number: Option<i32>,
     pub issued_at: Option<String>,
-    pub provisional: bool,
+    pub draft_copy: bool,
     pub qr_data_url: Option<String>,
 }
 
@@ -979,7 +977,14 @@ pub struct DocumentLayout {
     pub margin_mm: u32,
     pub pages: Vec<LayoutPage>,
     pub images: Vec<ImageSlot>,
-    pub logo_asset_id: Option<String>,
+    pub logo: Option<LayoutLogo>,
+    pub draft_notice: Option<&'static str>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum LayoutLogo {
+    Asset(String),
+    Placeholder(&'static str),
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1013,10 +1018,11 @@ pub enum LayoutBlock {
     Image {
         slot_index: usize,
     },
+    ImagePlaceholder(&'static str),
     Spacer {
         height_mm: f32,
     },
-    Qr,
+    Qr { label: Option<&'static str> },
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -1042,6 +1048,7 @@ fn text_width_chars(width_mm: f32, size_pt: f32) -> usize {
 }
 pub(crate) const TABLE_HEADER_SIZE: f32 = 6.5;
 pub(crate) const TABLE_BODY_SIZE: f32 = 7.0;
+pub(crate) const TEXT_LINE_MM_PER_PT: f32 = 0.52;
 
 pub(crate) fn wrap_table_text(text: &str, width_mm: f32, size_pt: f32) -> Vec<String> {
     fn advance(ch: char) -> f32 {
@@ -1057,34 +1064,7 @@ pub(crate) fn wrap_table_text(text: &str, width_mm: f32, size_pt: f32) -> Vec<St
         }
     }
     let limit = ((width_mm - 2.0).max(0.0) * 2.834_646 / size_pt - 0.1).max(0.1);
-    let mut lines = Vec::new();
-    for raw in text.split('\n') {
-        let mut line = String::new();
-        let mut used = 0.0;
-        for word in raw.split_whitespace() {
-            let word_width: f32 = word.chars().map(advance).sum();
-            if !line.is_empty() {
-                if used + advance(' ') + word_width <= limit {
-                    line.push(' ');
-                    used += advance(' ');
-                } else {
-                    lines.push(std::mem::take(&mut line));
-                    used = 0.0;
-                }
-            }
-            for ch in word.chars() {
-                let width = advance(ch);
-                if !line.is_empty() && used + width > limit {
-                    lines.push(std::mem::take(&mut line));
-                    used = 0.0;
-                }
-                line.push(ch);
-                used += width;
-            }
-        }
-        lines.push(line);
-    }
-    lines
+    wrap_preserving_text(text, limit, advance)
 }
 
 fn text_block(lines: Vec<String>, size_pt: f32, bold: bool, color: TextColor) -> LayoutBlock {
@@ -1114,7 +1094,7 @@ fn text_block_prefix(
 
 fn block_height(block: &LayoutBlock, width_mm: f32) -> f32 {
     match block {
-        LayoutBlock::Text { lines, size_pt, .. } => lines.len() as f32 * size_pt * 0.4,
+        LayoutBlock::Text { lines, size_pt, .. } => lines.len() as f32 * size_pt * TEXT_LINE_MM_PER_PT,
         LayoutBlock::Rule => 2.0,
         LayoutBlock::Table {
             header,
@@ -1159,9 +1139,9 @@ fn block_height(block: &LayoutBlock, width_mm: f32) -> f32 {
                 .sum();
             header_height + body_height
         }
-        LayoutBlock::Image { .. } => 31.0,
+        LayoutBlock::Image { .. } | LayoutBlock::ImagePlaceholder(_) => 29.0,
         LayoutBlock::Spacer { height_mm } => *height_mm,
-        LayoutBlock::Qr => 20.0,
+        LayoutBlock::Qr { .. } => 20.0,
     }
 }
 
@@ -1191,32 +1171,50 @@ fn field_variable(kind: &FieldKind) -> &'static str {
     }
 }
 
-fn resolve(template: &str, values: &[(String, String)]) -> String {
-    resolve_text(template, values).0
+struct LayoutValues<'a> {
+    entries: &'a [(String, String)],
+    draft_copy: bool,
+}
+
+fn resolve(template: &str, values: &LayoutValues<'_>) -> String {
+    resolve_text_with(template, |key| {
+        if values.draft_copy && matches!(key, "prescription.number" | "prescription.date" | "prescription.time") {
+            Some("")
+        } else {
+            lookup_value(values.entries, key)
+        }
+    }).0
 }
 
 fn make_letterhead_blocks(
     document: &TemplateDocument,
-    values: &[(String, String)],
+    values: &LayoutValues<'_>,
     width_mm: f32,
 ) -> Vec<LayoutBlock> {
     let mut blocks = Vec::new();
     let doctor = resolve(&document.letterhead.doctor_details, values);
     let clinic = resolve(&document.letterhead.clinic_details, values);
-    let doctor_lines = wrap_text(&doctor, text_width_chars(width_mm, 13.0));
-    let mut clinic_lines = wrap_text(&clinic, text_width_chars(width_mm, 8.0));
+    let text_width = if document.letterhead.logo_asset_id.is_some() { width_mm - 20.0 } else { width_mm };
+    let doctor_lines = wrap_text(&doctor, text_width_chars(text_width, 13.0));
+    let mut clinic_lines = wrap_text(&clinic, text_width_chars(text_width, 8.0));
     if let Some(form_code) = document.letterhead.form_code.as_deref() {
-        clinic_lines.push(format!("Código: {form_code}"));
+        clinic_lines.extend(wrap_text(&format!("Código: {form_code}"), text_width_chars(text_width, 8.0)));
     }
     blocks.push(text_block(doctor_lines, 13.0, true, TextColor::Primary));
     blocks.push(text_block(clinic_lines, 8.0, false, TextColor::Muted));
+    if document.letterhead.logo_asset_id.is_some() {
+        let used: f32 = blocks.iter().map(|block| block_height(block, width_mm)).sum();
+        if used < 18.0 {
+            blocks.push(LayoutBlock::Spacer { height_mm: 18.0 - used });
+        }
+    }
     blocks.push(LayoutBlock::Rule);
     blocks
 }
 
 fn make_patient_fields_blocks(
     fields: &[FieldKind],
-    values: &[(String, String)],
+    values: &LayoutValues<'_>,
     width_mm: f32,
 ) -> Vec<LayoutBlock> {
     fields
@@ -1243,9 +1241,10 @@ fn make_patient_fields_blocks(
 fn make_validity_block(
     label_1_day: &str,
     label_3_days: &str,
-    values: &[(String, String)],
+    values: &LayoutValues<'_>,
+    width_mm: f32,
 ) -> LayoutBlock {
-    let validity = values
+    let validity = values.entries
         .iter()
         .find(|(key, _)| key == "prescription.validity")
         .map(|(_, value)| value.as_str())
@@ -1261,7 +1260,7 @@ fn make_validity_block(
         "[ ]"
     };
     let line = format!("VIGENCIA: {check_1} {label_1_day}  {check_3} {label_3_days}");
-    text_block_prefix(vec![line], 8.5, TextColor::Ink, "VIGENCIA: ".to_owned())
+    text_block_prefix(wrap_text(&line, text_width_chars(width_mm, 8.5)), 8.5, TextColor::Ink, "VIGENCIA: ".to_owned())
 }
 
 fn quantity_cell(medication: &MedicationBlock) -> String {
@@ -1391,7 +1390,7 @@ fn make_indication_list(
 fn make_section_blocks(
     section: &Section,
     document: &TemplateDocument,
-    values: &[(String, String)],
+    values: &LayoutValues<'_>,
     width_mm: f32,
     medications: &[MedicationBlock],
 ) -> Vec<LayoutBlock> {
@@ -1401,7 +1400,7 @@ fn make_section_blocks(
         Section::Validity {
             label_1_day,
             label_3_days,
-        } => vec![make_validity_block(label_1_day, label_3_days, values)],
+        } => vec![make_validity_block(label_1_day, label_3_days, values, width_mm)],
         Section::Diagnosis { show_allergies } => {
             let mut blocks = Vec::new();
             let diagnosis = resolve("{{prescription.diagnosis}}", values);
@@ -1439,14 +1438,14 @@ fn make_section_blocks(
             let resolved_title = resolve(title, values);
             if !resolved_title.trim().is_empty() {
                 blocks.push(text_block(
-                    vec![resolved_title],
+                    wrap_text(&resolved_title, text_width_chars(width_mm, 9.0)),
                     9.0,
                     true,
                     TextColor::Primary,
                 ));
             }
             let resolved_text = resolve(text, values);
-            if !resolved_text.trim().is_empty() {
+            if !resolved_text.is_empty() {
                 blocks.push(text_block(
                     wrap_text(&resolved_text, text_width_chars(width_mm, 9.0)),
                     9.0,
@@ -1571,7 +1570,7 @@ fn make_section_blocks(
                     TextColor::Ink,
                 ),
                 text_block(
-                    vec!["FIRMA: __________________    N° CÉDULA: __________________    PARENTESCO: __________________".to_owned()],
+                    wrap_table_text("FIRMA: __________________    N° CÉDULA: __________________    PARENTESCO: __________________", width_mm, 8.0),
                     8.0,
                     false,
                     TextColor::Ink,
@@ -1582,27 +1581,27 @@ fn make_section_blocks(
     }
 }
 
-fn footer_text(_values: &[(String, String)], meta: &DocumentMeta) -> Vec<String> {
+fn footer_text(meta: &DocumentMeta) -> Vec<String> {
     let mut lines = Vec::new();
-    if let (Some(number), Some(date)) = (meta.rx_number, meta.issued_at.as_deref()) {
-        lines.push(format!("Receta No. {number:06} · {date}"));
-    } else if let Some(date) = meta.issued_at.as_deref() {
-        lines.push(format!("Fecha de emisión: {date}"));
-    }
-    if meta.provisional {
-        lines.push("PENDIENTE DE SINCRONIZACIÓN".to_owned());
-    } else if let Some(code) = meta.verification_code.as_deref() {
-        lines.push(format!("Código de verificación: {code}"));
+    if !meta.draft_copy {
+        if let (Some(number), Some(date)) = (meta.rx_number, meta.issued_at.as_deref()) {
+            lines.push(format!("Receta No. {number:06} · {date}"));
+        } else if let Some(date) = meta.issued_at.as_deref() {
+            lines.push(format!("Fecha de emisión: {date}"));
+        }
+        if let Some(code) = meta.verification_code.as_deref() {
+            lines.push(format!("Código de verificación: {code}"));
+        }
     }
     lines.push("Firma: ______________________________".to_owned());
     lines
 }
 
-fn make_signature_qr_blocks(values: &[(String, String)], meta: &DocumentMeta) -> Vec<LayoutBlock> {
+fn make_signature_qr_blocks(meta: &DocumentMeta, width_mm: f32) -> Vec<LayoutBlock> {
     let mut blocks = Vec::new();
-    let footer_lines = footer_text(values, meta);
+    let footer_lines = footer_text(meta).iter().flat_map(|line| wrap_text(line, text_width_chars(width_mm, 7.5))).collect();
     blocks.push(text_block(footer_lines, 7.5, false, TextColor::Muted));
-    blocks.push(LayoutBlock::Qr);
+    blocks.push(LayoutBlock::Qr { label: meta.draft_copy.then_some("Código QR") });
     blocks
 }
 
@@ -1613,13 +1612,28 @@ fn is_fixed_section(section: &Section) -> bool {
     )
 }
 
+fn make_image_blocks(document: &TemplateDocument, width_mm: f32, draft_copy: bool) -> Vec<LayoutBlock> {
+    let mut blocks = Vec::new();
+    for (slot_index, image) in document.images.iter().enumerate() {
+        blocks.push(if draft_copy {
+            LayoutBlock::ImagePlaceholder("Imagen de la clínica")
+        } else {
+            LayoutBlock::Image { slot_index }
+        });
+        if !image.caption.trim().is_empty() {
+            blocks.push(text_block(wrap_text(&image.caption, text_width_chars(width_mm, 8.0)), 8.0, false, TextColor::Muted));
+        }
+    }
+    blocks
+}
+
 pub fn paginate_document(
     document: &TemplateDocument,
     values: &[(String, String)],
     margin_mm: u32,
     medications: &[MedicationBlock],
     meta: &DocumentMeta,
-) -> DocumentLayout {
+) -> Result<DocumentLayout, String> {
     let margin = margin_mm.clamp(5, 40);
     let (page_width, page_height, panels_geometry) = match document.page.orientation {
         Orientation::Portrait => {
@@ -1644,11 +1658,7 @@ pub fn paginate_document(
         }
     };
 
-    let meds = if medications.is_empty() {
-        &document.medications
-    } else {
-        medications
-    };
+    let values = LayoutValues { entries: values, draft_copy: meta.draft_copy };
 
     let mut all_panel_blocks: Vec<Vec<LayoutBlock>> = Vec::new();
     for (panel_index, (panel, (_x, width))) in document
@@ -1660,7 +1670,7 @@ pub fn paginate_document(
         let mut blocks: Vec<LayoutBlock> = Vec::new();
         let mut table_title_emitted = false;
         for section in &panel.sections {
-            let section_blocks = make_section_blocks(section, document, values, *width, meds);
+            let section_blocks = make_section_blocks(section, document, &values, *width, medications);
             if matches!(
                 section,
                 Section::MedicationTable { .. } | Section::IndicationList { .. }
@@ -1669,7 +1679,7 @@ pub fn paginate_document(
                 && !section_blocks.is_empty()
             {
                 blocks.push(text_block(
-                    vec![panel.title.clone()],
+                    wrap_text(&panel.title, text_width_chars(*width, 10.0)),
                     10.0,
                     true,
                     TextColor::Primary,
@@ -1681,14 +1691,12 @@ pub fn paginate_document(
                 && !document.images.is_empty()
                 && panel_index == 0
             {
-                for index in 0..document.images.len() {
-                    blocks.push(LayoutBlock::Image { slot_index: index });
-                }
+                blocks.extend(make_image_blocks(document, *width, meta.draft_copy));
             }
         }
         if !panel.title.trim().is_empty() && !table_title_emitted {
             blocks.push(text_block(
-                vec![panel.title.clone()],
+                wrap_text(&panel.title, text_width_chars(*width, 10.0)),
                 10.0,
                 true,
                 TextColor::Primary,
@@ -1698,20 +1706,24 @@ pub fn paginate_document(
     }
 
     let usable_height = page_height - 2.0 * margin as f32;
-    let footer_blocks = make_signature_qr_blocks(values, meta);
     let mut pages: Vec<LayoutPage> = Vec::new();
     let mut panel_positions: Vec<usize> = vec![0; all_panel_blocks.len()];
+    let force_signature_qr = (meta.draft_copy || meta.verification_code.is_some())
+        && !document.panels.iter().any(|panel| panel.sections.iter().any(|section| matches!(section, Section::SignatureQr)));
     let fixed_blocks: Vec<Vec<LayoutBlock>> = document
         .panels
         .iter()
         .zip(panels_geometry.iter())
-        .map(|(panel, (_, width))| {
-            panel
-                .sections
-                .iter()
-                .take_while(|section| is_fixed_section(section))
-                .flat_map(|section| make_section_blocks(section, document, values, *width, meds))
-                .collect()
+        .enumerate()
+        .map(|(panel_index, (panel, (_, width)))| {
+            let mut fixed = Vec::new();
+            for section in panel.sections.iter().take_while(|section| is_fixed_section(section)) {
+                fixed.extend(make_section_blocks(section, document, &values, *width, medications));
+                if matches!(section, Section::Letterhead) && panel_index == 0 {
+                    fixed.extend(make_image_blocks(document, *width, meta.draft_copy));
+                }
+            }
+            fixed
         })
         .collect();
 
@@ -1720,13 +1732,12 @@ pub fn paginate_document(
         let mut any_remaining = false;
         for (panel_index, blocks) in all_panel_blocks.iter_mut().enumerate() {
             let (_x, width) = panels_geometry[panel_index];
-            let has_signature_qr = document.panels[panel_index]
-                .sections
-                .iter()
-                .any(|section| matches!(section, Section::SignatureQr));
+            let has_signature_qr = (force_signature_qr && panel_index == 0)
+                || document.panels[panel_index].sections.iter().any(|section| matches!(section, Section::SignatureQr));
             let footer_height = if has_signature_qr {
+                let footer_blocks = make_signature_qr_blocks(meta, width);
                 let text_height = block_height(&footer_blocks[0], width);
-                text_height.max(if page_width > page_height { 20.0 } else { 27.0 })
+                text_height + if page_width > page_height { 20.0 } else { 27.0 }
             } else {
                 0.0
             };
@@ -1740,6 +1751,13 @@ pub fn paginate_document(
                 .iter()
                 .map(|block| block_height(block, width))
                 .sum();
+            let fixed_height: f32 = fixed_blocks[panel_index]
+                .iter()
+                .map(|block| block_height(block, width))
+                .sum();
+            if limit < fixed_height {
+                return Err("La cabecera y el pie no caben en el área imprimible.".to_owned());
+            }
             let mut index = panel_positions[panel_index];
             let mut progressed = false;
             while index < blocks.len() {
@@ -1773,10 +1791,14 @@ pub fn paginate_document(
                             break;
                         }
                         let header_height = block_height(&fragment, width);
-                        let lines_per_page = ((limit - height - header_height - 1.5)
-                            / (TABLE_BODY_SIZE * 0.4))
-                            .floor()
-                            .max(1.0) as usize;
+                        let available = limit - height - header_height;
+                        if available < 5.0 {
+                            return Err("No hay espacio imprimible para continuar la tabla.".to_owned());
+                        }
+                        let lines_per_page = ((available - 1.5) / (TABLE_BODY_SIZE * 0.4)).floor() as usize;
+                        if lines_per_page == 0 {
+                            return Err("No hay espacio imprimible para continuar la tabla.".to_owned());
+                        }
                         let row = &rows[0];
                         let cells = if row.span_all {
                             vec![row.cells.join(" ")]
@@ -1785,6 +1807,7 @@ pub fn paginate_document(
                         };
                         let mut first_cells = Vec::with_capacity(cells.len());
                         let mut remaining_cells = Vec::with_capacity(cells.len());
+                        let mut has_remaining = false;
                         for (cell_index, cell) in cells.iter().enumerate() {
                             let cell_width = if row.span_all {
                                 width
@@ -1793,6 +1816,7 @@ pub fn paginate_document(
                             };
                             let lines = wrap_table_text(cell, cell_width, TABLE_BODY_SIZE);
                             let split = lines.len().min(lines_per_page);
+                            has_remaining |= split < lines.len();
                             first_cells.push(lines[..split].join("\n"));
                             remaining_cells.push(lines[split..].join("\n"));
                         }
@@ -1805,7 +1829,7 @@ pub fn paginate_document(
                         {
                             fragment_rows.push(first);
                         }
-                        if remaining_cells.iter().any(|cell| !cell.is_empty()) {
+                        if has_remaining {
                             let mut rest = row.clone();
                             rest.cells = remaining_cells;
                             remainder = Some(rest);
@@ -1829,8 +1853,24 @@ pub fn paginate_document(
                     }
                 } else {
                     let block_h = block_height(&blocks[index], width);
-                    if height + block_h > limit && progressed {
-                        break;
+                    if height + block_h > limit {
+                        if let LayoutBlock::Text { lines, size_pt, .. } = &mut blocks[index] {
+                            let count = (((limit - height) / (*size_pt * TEXT_LINE_MM_PER_PT)).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
+                            if count > 0 {
+                                let remaining = lines.split_off(count);
+                                let mut continuation = blocks[index].clone();
+                                if let LayoutBlock::Text { lines, .. } = &mut continuation {
+                                    *lines = remaining;
+                                }
+                                page_blocks.push(blocks[index].clone());
+                                blocks[index] = continuation;
+                                break;
+                            }
+                        }
+                        if progressed {
+                            break;
+                        }
+                        return Err("Un elemento no cabe en el área imprimible.".to_owned());
                     }
                     height += block_h;
                     page_blocks.push(blocks[index].clone());
@@ -1874,26 +1914,27 @@ pub fn paginate_document(
     for (page_index, page) in pages.iter_mut().enumerate() {
         let is_last = page_index + 1 == page_total;
         for (panel_index, panel) in page.panels.iter_mut().enumerate() {
-            let has_signature_qr = document.panels[panel_index]
-                .sections
-                .iter()
-                .any(|section| matches!(section, Section::SignatureQr));
+            let has_signature_qr = (force_signature_qr && panel_index == 0)
+                || document.panels[panel_index].sections.iter().any(|section| matches!(section, Section::SignatureQr));
             if is_last && has_signature_qr {
-                panel.blocks.extend(make_signature_qr_blocks(values, meta));
+                panel.blocks.extend(make_signature_qr_blocks(meta, panel.width_mm));
             }
         }
     }
 
-    DocumentLayout {
+    Ok(DocumentLayout {
         primary: document.letterhead.colors.primary.clone(),
         accent: document.letterhead.colors.accent.clone(),
         page_width_mm: page_width,
         page_height_mm: page_height,
         margin_mm: margin,
         pages,
-        images: document.images.clone(),
-        logo_asset_id: document.letterhead.logo_asset_id.clone(),
-    }
+        images: if meta.draft_copy { Vec::new() } else { document.images.clone() },
+        logo: document.letterhead.logo_asset_id.as_ref().map(|id| {
+            if meta.draft_copy { LayoutLogo::Placeholder("Logo") } else { LayoutLogo::Asset(id.clone()) }
+        }),
+        draft_notice: meta.draft_copy.then_some("BORRADOR — NO EMITIDO"),
+    })
 }
 
 #[component]
@@ -1904,6 +1945,7 @@ pub fn A4Preview(
     #[props(default)] medications: Option<Vec<MedicationBlock>>,
     #[props(default)] meta: Option<DocumentMeta>,
     #[props(default)] image_sources: Vec<(String, String)>,
+    #[props(default)] sample: bool,
 ) -> Element {
     let document = match parse_document(&doc_json) {
         Ok(document) => document,
@@ -1911,13 +1953,14 @@ pub fn A4Preview(
             return rsx! { ErrorText { text: error } };
         }
     };
-    let values = if values.is_empty() {
+    let meta = meta.unwrap_or_default();
+    let sample = sample && !meta.draft_copy;
+    let values = if sample && values.is_empty() {
         sample_values()
     } else {
         values
     };
-    let meta = meta.unwrap_or_default();
-    let effective_medications = medications.unwrap_or_else(|| document.medications.clone());
+    let effective_medications = medications.unwrap_or_else(|| if sample { document.medications.clone() } else { Vec::new() });
     let has_tables = document.panels.iter().any(|panel| {
         panel.sections.iter().any(|section| {
             matches!(
@@ -1926,7 +1969,7 @@ pub fn A4Preview(
             )
         })
     });
-    let preview_medications = if effective_medications.is_empty() && has_tables {
+    let preview_medications = if sample && effective_medications.is_empty() && has_tables {
         sample_medications()
     } else {
         effective_medications
@@ -1955,11 +1998,16 @@ pub fn A4Preview(
             }
         }
     }
-    let layout = paginate_document(&document, &values, margin_mm, &preview_medications, &meta);
+    let layout = match paginate_document(&document, &values, margin_mm, &preview_medications, &meta) {
+        Ok(layout) => layout,
+        Err(error) => return rsx! { ErrorText { text: error } },
+    };
     let total = layout.pages.len();
-    let sources: BTreeMap<String, String> = image_sources.into_iter().collect();
-    let qr = meta.qr_data_url.clone();
-    let provisional = meta.provisional;
+    let (sources, qr) = if layout.draft_notice.is_some() {
+        (BTreeMap::new(), None)
+    } else {
+        (image_sources.into_iter().collect(), meta.qr_data_url.as_deref())
+    };
     let landscape_class = if layout.page_width_mm > layout.page_height_mm {
         "a4-page--landscape"
     } else {
@@ -1981,11 +2029,27 @@ pub fn A4Preview(
                             div {
                                 class: "a4-panel",
                                 style: "width: {panel.width_mm}mm;",
+                                if panel.has_letterhead {
+                                    match layout.logo.as_ref() {
+                                        Some(LayoutLogo::Placeholder(label)) => rsx! {
+                                            span { style: "position: absolute; right: 0; top: 0; width: 18mm; height: 18mm; display: grid; place-items: center; font-size: 8pt;", "{label}" }
+                                        },
+                                        Some(LayoutLogo::Asset(id)) => rsx! {
+                                            if let Some(source) = sources.get(id) {
+                                                img { src: "{source}", alt: "Logotipo", style: "position: absolute; right: 0; top: 0; width: 18mm; height: 18mm; object-fit: contain;" }
+                                            }
+                                        },
+                                        None => rsx! {},
+                                    }
+                                }
                                 for block in panel.blocks.iter() {
-                                    { render_layout_block(block, &layout, panel, &sources, qr.as_ref(), provisional) }
+                                    { render_layout_block(block, &layout, panel, &sources, qr) }
                                 }
                             }
                         }
+                    }
+                    if let Some(notice) = layout.draft_notice {
+                        strong { style: "position: absolute; left: 5mm; bottom: 1mm; color: var(--color-plum); font-size: 10pt;", "{notice}" }
                     }
                     p { class: "a4-page-no", "Página {index + 1} de {total}" }
                 }
@@ -2005,8 +2069,7 @@ fn render_layout_block(
     layout: &DocumentLayout,
     panel: &LayoutPanel,
     sources: &BTreeMap<String, String>,
-    qr: Option<&String>,
-    provisional: bool,
+    qr: Option<&str>,
 ) -> Element {
     match block {
         LayoutBlock::Text {
@@ -2023,13 +2086,14 @@ fn render_layout_block(
                 TextColor::Muted => "#555555".to_owned(),
             };
             let bold_class = if *bold { "a4-text--bold" } else { "" };
+            let line_height = size_pt * TEXT_LINE_MM_PER_PT;
             rsx! {
                 div {
                     class: "a4-text",
                     for line in lines.iter() {
                         p {
                             class: "{bold_class}",
-                            style: "font-size: {size_pt}pt; color: {color_hex};",
+                            style: "font-size: {size_pt}pt; line-height: {line_height}mm; color: {color_hex};",
                             if let Some(prefix) = bold_prefix.as_ref().filter(|prefix| line.starts_with(prefix.as_str())) {
                                 span { class: "a4-text--bold", "{prefix}" }
                                 "{line.strip_prefix(prefix).unwrap_or(line)}"
@@ -2101,17 +2165,14 @@ fn render_layout_block(
             if let Some(image) = layout.images.get(*slot_index) {
                 if let Some(source) = image.asset_id.as_ref().and_then(|id| sources.get(id)) {
                     rsx! {
-                        div { class: "a4-image-wrap",
-                            img { class: "a4-image", src: "{source}", alt: "{image.caption}" }
-                            if !image.caption.trim().is_empty() {
-                                p { class: "a4-image-caption", "{image.caption}" }
-                            }
+                        div { class: "a4-image-wrap", style: "height: 29mm; margin: 0; flex-shrink: 0;",
+                            img { class: "a4-image", style: "max-height: 27mm;", src: "{source}", alt: "{image.caption}" }
                         }
                     }
                 } else {
                     rsx! {
-                        div { class: "a4-image-wrap",
-                            p { "Imagen: {image.caption}" }
+                        div { class: "a4-image-wrap", style: "height: 29mm; margin: 0; flex-shrink: 0;",
+                            p { "Imagen" }
                         }
                     }
                 }
@@ -2119,12 +2180,15 @@ fn render_layout_block(
                 rsx! {}
             }
         }
+        LayoutBlock::ImagePlaceholder(label) => rsx! {
+            div { style: "height: 29mm; flex-shrink: 0; display: grid; place-items: center; font-size: 8pt;", "{label}" }
+        },
         LayoutBlock::Spacer { height_mm } => {
             rsx! {
                 div { style: "height: {height_mm}mm;" }
             }
         }
-        LayoutBlock::Qr => {
+        LayoutBlock::Qr { label } => {
             let qr_size = if layout
                 .pages
                 .first()
@@ -2138,8 +2202,8 @@ fn render_layout_block(
                 div {
                     class: "a4-qr",
                     style: "width: {qr_size}mm; height: {qr_size}mm;",
-                    if provisional {
-                        div { class: "a4-qr-placeholder", "QR provisional" }
+                    if let Some(label) = label {
+                        span { style: "display: grid; height: 100%; place-items: center; font-size: 7pt;", "{label}" }
                     } else if let Some(source) = qr {
                         img { src: "{source}", alt: "Código QR de verificación" }
                     } else {
@@ -2406,9 +2470,9 @@ pub fn TemplateDocumentForm(
                     error: None,
                     disabled: false,
                     hide_label: false,
-                    option { value: "", "Sin logo" }
+                    option { value: "", selected: document().letterhead.logo_asset_id.is_none(), "Sin logo" }
                     for asset in library_rows.iter() {
-                        option { value: "{asset.id}", "{asset_label(asset)}" }
+                        option { value: "{asset.id}", selected: document().letterhead.logo_asset_id.as_deref() == Some(asset.id.as_str()), "{asset_label(asset)}" }
                     }
                 }
                 TextField {
@@ -3057,9 +3121,9 @@ pub fn TemplateDocumentForm(
                             error: None,
                             disabled: false,
                             hide_label: false,
-                            option { value: "", "Sin imagen" }
+                            option { value: "", selected: document().images[index].asset_id.is_none(), "Sin imagen" }
                             for asset in library_rows.iter().filter(|asset| asset.kind == "image" && asset.status == "ready") {
-                                option { value: "{asset.id}", "{asset_label(asset)}" }
+                                option { value: "{asset.id}", selected: document().images[index].asset_id.as_deref() == Some(asset.id.as_str()), "{asset_label(asset)}" }
                             }
                         }
                         TextField {
@@ -3338,4 +3402,136 @@ fn asset_label(asset: &api::AssetRow) -> String {
         let id = asset.id.as_str();
         format!("Imagen {}", &id[..id.len().min(8)])
     })
+}
+
+#[cfg(test)]
+mod pdf_fidelity_pagination_tests {
+    use super::*;
+
+    #[test]
+    fn online_first_prescriptions_preview_layout_omits_issued_metadata() {
+        let mut document = TemplateDocument::default();
+        document.letterhead.logo_asset_id = Some("cached-logo".into());
+        document.letterhead.doctor_details = "{{doctor.name}} / {{prescription.number}}".into();
+        document.panels[0].sections.retain(|section| !matches!(section, Section::SignatureQr));
+        document.panels[0].sections.push(Section::FreeText {
+            title: "{{prescription.date}}".into(),
+            text: "{{prescription.time}} {{verification.code}} {{verification.url}}".into(),
+        });
+        let values = [
+            ("doctor.name".into(), "Doctora de prueba".into()),
+            ("prescription.number".into(), "654321".into()),
+            ("prescription.date".into(), "03-02-2041".into()),
+            ("prescription.time".into(), "23:59".into()),
+            ("verification.code".into(), "ABCD-EFAB-0123-4567".into()),
+            ("verification.url".into(), "https://example.test/verify/ABCD-EFAB-0123-4567".into()),
+        ];
+        let meta = DocumentMeta {
+            draft_copy: true,
+            rx_number: Some(987654),
+            issued_at: Some("2042-09-10 11:12".into()),
+            verification_code: Some("issued-code".into()),
+            qr_data_url: Some("data:image/png;base64,cached".into()),
+        };
+        let layout = paginate_document(&document, &values, 15, &[], &meta).unwrap();
+        let blocks = &layout.pages[0].panels[0].blocks;
+        let text = blocks.iter().filter_map(|block| match block {
+            LayoutBlock::Text { lines, .. } => Some(lines.join("\n")),
+            _ => None,
+        }).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Doctora de prueba"));
+        for omitted in ["654321", "03-02-2041", "23:59", "ABCD-EFAB", "https://example.test", "987654", "2042-09-10", "issued-code"] {
+            assert!(!text.contains(omitted), "{omitted}");
+        }
+        assert_eq!(layout.logo, Some(LayoutLogo::Placeholder("Logo")));
+        assert!(blocks.contains(&LayoutBlock::Qr { label: Some("Código QR") }));
+        assert_eq!(layout.draft_notice, Some("BORRADOR — NO EMITIDO"));
+    }
+
+    #[test]
+    fn pdf_fidelity_reception_fields_wrap_without_losing_text() {
+        let document = TemplateDocument::default();
+        let values = LayoutValues { entries: &[], draft_copy: false };
+        let blocks = make_section_blocks(&Section::ReceptionBlock, &document, &values, 137.5, &[]);
+        let LayoutBlock::Text { lines, .. } = &blocks[1] else { panic!("missing reception fields") };
+        assert!(lines.len() > 1);
+        assert_eq!(lines.concat(), "FIRMA: __________________    N° CÉDULA: __________________    PARENTESCO: __________________");
+        let portrait = make_section_blocks(&Section::ReceptionBlock, &document, &values, 180.0, &[]);
+        let LayoutBlock::Text { lines: portrait_lines, .. } = &portrait[1] else { panic!("missing reception fields") };
+        assert!(portrait_lines.len() <= lines.len());
+    }
+
+    #[test]
+    fn pdf_fidelity_preserves_multpage_text_and_table_cells() {
+        let mut document = TemplateDocument::default();
+        let text = (0..160).map(|i| format!("línea{i:03}")).collect::<Vec<_>>().join("\n");
+        let dose = (0..160).map(|i| format!("dosis{i:03}")).collect::<Vec<_>>().join("\n");
+        document.panels[0].sections = vec![
+            Section::FreeText { title: String::new(), text: text.clone() },
+            Section::MedicationTable { style: MedicationTableStyle::Compact, header_captions: medication_table_compact_headers(), show_observations: false },
+            Section::SignatureQr,
+        ];
+        let medication = MedicationBlock { name: "Medicamento".into(), dose: dose.clone(), ..Default::default() };
+        let layout = paginate_document(&document, &[], 15, &[medication], &DocumentMeta::default()).unwrap();
+        assert!(layout.pages.len() > 2);
+        let mut actual_text = Vec::new();
+        let mut actual_dose = Vec::new();
+        for page in &layout.pages {
+            for block in &page.panels[0].blocks {
+                match block {
+                    LayoutBlock::Text { lines, .. } => actual_text.extend(lines.iter().filter(|line| line.starts_with("línea")).cloned()),
+                    LayoutBlock::Table { rows, .. } => {
+                        for row in rows {
+                            actual_dose.extend(row.cells[1].split('\n').filter(|line| !line.is_empty()).map(str::to_owned));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(actual_text, text.split('\n').collect::<Vec<_>>());
+        assert_eq!(actual_dose, dose.split('\n').collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pdf_fidelity_rejects_fixed_content_without_room() {
+        let mut document = TemplateDocument::default();
+        document.letterhead.doctor_details = vec!["Cabecera"; 200].join("\n");
+        assert!(paginate_document(&document, &[], 15, &[], &DocumentMeta::default()).is_err());
+    }
+
+    #[test]
+    fn pdf_fidelity_landscape_panels_continue_independently() {
+        let mut document = TemplateDocument::default();
+        document.page.orientation = Orientation::Landscape;
+        document.page.panel_count = 2;
+        let long_word = "á".repeat(4000);
+        document.panels = vec![
+            Panel { title: String::new(), sections: vec![Section::FreeText { title: String::new(), text: long_word.clone() }] },
+            Panel { title: String::new(), sections: vec![Section::FreeText { title: String::new(), text: "único".into() }] },
+        ];
+        let layout = paginate_document(&document, &[], 15, &[], &DocumentMeta::default()).unwrap();
+        assert!(layout.pages.len() > 1);
+        let mut left = String::new();
+        let mut right = Vec::new();
+        for page in &layout.pages {
+            for block in &page.panels[0].blocks {
+                if let LayoutBlock::Text { lines, .. } = block { left.push_str(&lines.concat()); }
+            }
+            for block in &page.panels[1].blocks {
+                if let LayoutBlock::Text { lines, .. } = block { right.extend(lines.clone()); }
+            }
+        }
+        assert_eq!(left, long_word);
+        assert_eq!(right, vec!["único"]);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pdf_fidelity_wrap_preserves_spacing() {
+    let text = "  uno  dos\ttres largo";
+    assert_eq!(wrap_text(text, 5).concat(), text);
+    assert_eq!(wrap_table_text(text, 18.0, TABLE_BODY_SIZE).concat(), text);
+    assert_eq!(wrap_text("a\n\nb\n", 20), vec!["a", "", "b", ""]);
 }

@@ -113,17 +113,17 @@
     "medications": []
   },
   "variables": {
-    "patient.name": "CASARES ROMERO GABRIELA ANDREA",
-    "patient.national_id": "1724122799",
+    "patient.name": "PACIENTE SINTÉTICA DE PRUEBA",
+    "patient.national_id": "0000000000",
     "patient.age": "20 años",
     "patient.age_detail": "20a 7m 11d",
     "patient.sex": "F",
-    "patient.hcl": "722846-774928",
+    "patient.hcl": "HCL-PRUEBA-001",
     "patient.allergies": "Penicilina",
-    "doctor.name": "NATHALIE PAOLA LASCANO GALLEGOS",
+    "doctor.name": "MÉDICA SINTÉTICA DE PRUEBA",
     "doctor.specialty": "Medicina General",
-    "doctor.national_id": "1803693264",
-    "doctor.license_no": "1803693264",
+    "doctor.national_id": "0000000001",
+    "doctor.license_no": "LICENCIA-PRUEBA-001",
     "doctor.contact": "",
     "clinic.name": "HOSPITAL VOZANDES QUITO HVQ S.A.",
     "clinic.address": "Villalengua Oe237 y Av. 10 de Agosto",
@@ -182,9 +182,9 @@
   ],
   "margin_mm": 8,
   "meta": {
-    "provisional": true
+    "draft_copy": true
   },
-  "expected_pages": 1,
+  "expected_pages": 2,
   "expected_orientation": "landscape",
   "expected_texts": [
     "MEDICACIÓN:",
@@ -194,8 +194,8 @@
     "1 (UNO)",
     "Observación: Aplicar poca cantidad",
     "DATOS DEL PRESCRIPTOR",
-    "1803693264",
-    "722846-774928",
+    "LICENCIA-PRUEBA-001",
+    "HCL-PRUEBA-001",
     "20a 7m 11d"
   ]
 }

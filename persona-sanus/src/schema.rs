@@ -44,7 +44,6 @@ diesel::table! {
         timezone -> Text,
         llm_url_template -> Nullable<Text>,
         retention_days -> Integer,
-        rx_block_size -> Integer,
         server_retention_until -> Text,
         data_grace_ends_at -> Nullable<Text>,
         created_at -> Text,
@@ -181,22 +180,6 @@ diesel::table! {
 }
 
 diesel::table! {
-    rx_blocks (id) {
-        id -> Text,
-        clinic_id -> Text,
-        device_id -> Text,
-        start_number -> Integer,
-        end_number -> Integer,
-        consumed -> Integer,
-        status -> Text,
-        allocated_at -> Text,
-        created_at -> Text,
-        updated_at -> Text,
-        created_by -> Nullable<Text>,
-    }
-}
-
-diesel::table! {
     prescriptions (id) {
         id -> Text,
         patient_id -> Text,
@@ -205,7 +188,6 @@ diesel::table! {
         template_version_id -> Nullable<Text>,
         status -> Text,
         rx_number -> Nullable<Integer>,
-        rx_block_id -> Nullable<Text>,
         diagnosis -> Nullable<Text>,
         validity -> Nullable<Text>,
         recetario_type -> Text,
@@ -333,7 +315,6 @@ diesel::allow_tables_to_appear_in_same_query!(
     template_versions,
     template_version_assets,
     rx_counters,
-    rx_blocks,
     prescriptions,
     prescription_draft_operations,
     prescription_items,

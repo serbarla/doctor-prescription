@@ -7,7 +7,7 @@
 | Route | `/dashboard` — authenticated shell route; no route guard in the enum (`persona-sanus/src/main.rs:56-57`). The page redirects with `navigator.replace(Route::AuthPage {})` once `checked()` is true and `user()` is `None`; signed-in staff of every role stay. No query parameter, no redirect for role |
 | Layout | Inside `#[layout(Navbar)]` (`main.rs:51`, never closed): navbar band above, then `PageShell id="dashboard-page"` → `div#dashboard-page.ui-page > .ui-container.ui-stack`. Paper canvas, 48px top / 80px bottom / 24px inline, 24px stack gap. One `Card` `Sesión`; no full-bleed band, sidebar, or chart |
 | Locale | `es-EC` on every string. `receta`, `cédula`, `clínica`. Dates `DD-MM-AAAA`; timestamps 24-hour. No currency in v1 |
-| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: auth-checked page that redirects signed-out users to `/login`, shows the session identity, and ships the role-aware content: recent prescriptions, drafts, pending sync (desktop), quick actions (New prescription, New patient, New template), and Administrator shortcuts. Shipped as adopted `PageShell` + primitives, with both lists read through `api::fetch_prescriptions` and the desktop widget through `Signal<SyncStatus>`; no new endpoint, no billing, no clinical write from the Dashboard |
+| Status | Route implemented. The [68-BP](../../specs/done/68-BP-online-first-prescriptions.md) sync widget reports connectivity and pending draft changes separately from prescription status. |
 
 ## 1. Purpose
 
@@ -33,7 +33,7 @@ One centered page column. Paper surfaces throughout; no tinted band, no imagery.
 | 4 | Quick actions | `.ui-actions` inside a `Card` | Paper | Zero to four Secondary `ButtonLink`s, role-guarded (§2.2) |
 | 5 | Recent prescriptions | `SectionCard` `Recetas recientes` | Paper | Up to 5 `ListRow`s, each with patient name, status badge, date, number when present, Secondary `Abrir`; `EmptyState` when empty |
 | 6 | Drafts | `SectionCard` `Borradores` | Paper | Up to 5 `ListRow`s from the same authorized set, status `Borrador`; only when the role can create; `EmptyState` when empty |
-| 7 | Pending sync (desktop) | `SectionCard` `Sincronización` / sync widget | Cream `#fffded` strip inside a Paper card | Pending and failed counts, `Provisional` badge, links to the filtered prescription lists; FR-043 |
+| 7 | Pending sync (desktop) | `SectionCard` `Sincronización` / sync widget | Cream `#fffded` strip inside a Paper card | Pending and failed counts and links to draft sync views; FR-043 |
 | 8 | Admin shortcuts | Links inside the quick-actions card | Paper | `Usuarios y roles`, `Clínica y biblioteca`, `Auditoría`; Administrator only |
 
 Regions 2–4 ship in the current page; regions 5–8 are the sitemap's role-aware target, composed from existing read endpoints and the existing sync context. The page never grows a second card for the same idea: quick actions are one card, recent and drafts are distinct `SectionCard`s because they answer different questions.
@@ -61,9 +61,11 @@ Guards are the shipped `Me` methods: `can_create_prescriptions()` for `Nueva rec
 
 Both lists read the same authorized response from `api::fetch_prescriptions("", "", "")`; the Dashboard adds no endpoint, no query parameter, and no client-side role filter. `Recetas recientes` keeps the first five returned rows in their server order. `Borradores` keeps the first five rows whose `status == "draft"`; a signed, superseded, or voided row never appears there.
 
-Each row is a `ListRow`: title `patient_name`, meta status label · created date (`DD-MM-AAAA`) · `No. {rx_number}` when present, badge from `PrescriptionStatusBadge`, trailing Secondary `Abrir` to `/prescriptions/{id}`. On desktop, `pending_sync` and `failed` rows keep their badge and `Abrir` still opens the local detail; on web those statuses are not local states.
+Each `ListRow` shows patient name, lifecycle label, creation date and `No. {rx_number}` only for server-issued records. `Abrir` opens detail; draft sync feedback is separate from lifecycle.
 
 The two sections are not duplicate filters over a client cache with an age cut: the 30-day local retention and on-demand regeneration rules belong to `/prescriptions` (`Prescriptions.md` §4.3) and `PrescriptionPreview.md`. The Dashboard shows the latest authorized rows only, and its refresh is the page mount.
+
+Prescription sync uploads drafts, not issuance. Reconnect does not issue a draft. No numbering controls appear on this page.
 
 ### 2.4 Pending sync (desktop only)
 
@@ -134,8 +136,7 @@ All strings verbatim, `es-EC`; punctuation belongs to the copy. Navbar strings a
 | Prescription status, signed | `Firmada` |
 | Prescription status, superseded | `Reemplazada` |
 | Prescription status, voided | `Anulada` |
-| Prescription status, pending sync | `Provisional` |
-| Prescription status, failed | `Error de sincronización` |
+| Draft sync failure | `Error de sincronización` |
 | Prescription status, unknown | `Desconocido` |
 | Role label, unknown | `Sin rol` |
 
@@ -189,7 +190,7 @@ The Dashboard performs no write and sends no role, clinic, doctor, or filter par
 | Lists loading | `SectionCard` bodies show `LoadingState` `Cargando recetas...`; the session card is already usable |
 | Lists empty | `EmptyState`; no fabricated count, no “0 recetas” badge |
 | List fetch error | `ErrorText` with the returned message or the §3.3 fallback; quick actions remain available |
-| Desktop offline, queue non-empty | Pending or failed sync widget with counts and filtered links; recent rows may include provisional docs |
+| Desktop offline, queue non-empty | Pending or failed counts and filtered links; draft sync does not change lifecycle |
 | Desktop offline, queue empty | No widget; no “all good” banner |
 | Web | No pending/failed widget; no local-cache language |
 | Click a quick action | Normal route navigation; no mutation on the Dashboard |
@@ -277,7 +278,7 @@ Shipped: `fn Dashboard()` at `persona-sanus/src/main.rs:1938` (`#[component]` at
 - Identity: `PageHeader` title `Panel`; subtitle is the session display name, or the account email while `Me` is absent (`main.rs:2016-2020`, `:2055`). The `Sesión` `SectionCard` holds `DetailGrid` items `Nombre`, `Correo`, `Rol`, `Clínica` (`main.rs:2056-2079`); `Rol` is a `Badge` via `role_label` (`ui/format.rs:46`), `Sin rol` when absent; `Clínica` is the clinic name or `Sin clínica asignada.`
 - Role-aware blocks shipped: quick actions in one `Card` (`main.rs:2080-2150`) — `Completar perfil` when no role, otherwise `Nueva receta` (`can_create_prescriptions`), `Nuevo paciente` (`can_write_patients`), `Nueva plantilla` (`can_manage_templates`), and the four Administrator shortcuts (`is_admin`). A denied action is absent, never disabled.
 - Lists: one `api::fetch_prescriptions("", "", "")` call guarded by `can_read_prescriptions()` (`main.rs:1955-1983`); `Recetas recientes` takes the first five rows (`main.rs:2023-2036`) and `Borradores` the first five with `status == "draft"` (`main.rs:2037-2051`), both derived from that single vector — there is no second fetch for drafts. Loading shows `Cargando recetas...`, errors show `ErrorText` with the `No se pudieron cargar las recetas.` fallback (`main.rs:1974-1978`), empty sections show `EmptyState`, and rows are `ListRow` with `PrescriptionStatusBadge` plus Secondary `Abrir`; `Ver todas` links to the general list.
-- Sync widget: `show_sync` is true only with a role and `pending > 0 || failed > 0` (`main.rs:2021-2022`); the `Sincronización` section shows the `Provisional` badge, `status.label()` (`ui/domain.rs:17`), and the `pending_sync` / `failed` links (`main.rs:2224-2247`). The Dashboard adds no endpoint, no query parameter, and no client-side clinic or role filter; the list is server-scoped.
+- The widget shows connectivity and pending draft work. It does not reserve numbers or issue prescriptions on reconnect.
 
 Verification commands, run from the repo root; none is recorded here as executed:
 

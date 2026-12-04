@@ -150,8 +150,8 @@ def foreign(args):
     record = {key: str(uuid.uuid4()) for key in ('clinic', 'patient', 'template', 'version')}
     with sqlite3.connect(args.database) as conn:
         conn.execute('PRAGMA foreign_keys=ON')
-        conn.execute('INSERT INTO clinics(id,name,timezone,retention_days,rx_block_size,server_retention_until,created_at,updated_at) '
-                     'SELECT ?,?,timezone,retention_days,rx_block_size,server_retention_until,created_at,updated_at FROM clinics WHERE id=?',
+        conn.execute('INSERT INTO clinics(id,name,timezone,retention_days,server_retention_until,created_at,updated_at) '
+                     'SELECT ?,?,timezone,retention_days,server_retention_until,created_at,updated_at FROM clinics WHERE id=?',
                      (record['clinic'], 'Synthetic Foreign Prefill Clinic', state['clinic']))
         conn.execute('INSERT INTO patients(id,clinic_id,full_name,sex,created_at,updated_at) '
                      'SELECT ?,?,?,sex,created_at,updated_at FROM patients WHERE id=?',
@@ -185,6 +185,11 @@ def api(args):
         expected = 'Synthetic diagnosis B' if diagnosis is None else diagnosis
         checks[name] = (created.get('diagnosis') or '') == expected
         checks[name + '_medication_once'] = len(detail.get('items', [])) == 1
+        replay = nurse.ok('POST', '/api/prescriptions', body)
+        checks[name + '_unissued_replay'] = (
+            replay == detail and detail['status'] == 'draft'
+            and all(detail.get(field) is None for field in ('rxNumber', 'signedAt', 'verification'))
+        )
     for name, invalid in [('historical', state['historical']), ('archived', state['templates']['Archived']['version']),
                            ('invalid', 'invalid'), ('blank', ''), ('missing', str(uuid.uuid4()))]:
         status, _ = nurse.call('POST', '/api/prescriptions', {'patientId': state['patient'], 'templateVersionId': invalid})

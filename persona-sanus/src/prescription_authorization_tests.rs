@@ -1,6 +1,6 @@
 use diesel::connection::SimpleConnection;
 use diesel::r2d2::{ConnectionManager, Pool};
-use diesel::RunQueryDsl;
+use diesel::{ExpressionMethods, QueryDsl, RunQueryDsl};
 use diesel::SqliteConnection;
 use diesel_migrations::MigrationHarness;
 
@@ -8,8 +8,11 @@ use crate::db;
 use crate::service::{self, ActorContext, PrescriptionInput, PrescriptionItemInput, PrescriptionUpdate};
 
 async fn fixture() -> db::DbPool {
-    let manager = ConnectionManager::<SqliteConnection>::new(":memory:");
-    let pool = Pool::builder().max_size(1).build(manager).unwrap();
+    fixture_with_pool(Pool::builder().max_size(1)
+        .build(ConnectionManager::<SqliteConnection>::new(":memory:")).unwrap()).await
+}
+
+async fn fixture_with_pool(pool: db::DbPool) -> db::DbPool {
     {
         let mut conn = pool.get().unwrap();
         conn.run_pending_migrations(db::MIGRATIONS).unwrap();
@@ -44,7 +47,7 @@ async fn fixture() -> db::DbPool {
     let mut author = actor(&pool, "a");
     author.device_id = Some("device-a".to_owned());
     service::sign_prescription(&pool, &author, "signed-a".to_owned(), service::PrescriptionSignInput {
-        expected_revision: 0, acknowledge_warnings: true, rx_number: None, rx_block_id: None, issued_snapshot: None,
+        expected_revision: 0, acknowledge_warnings: true,
     }).await.unwrap();
     pool
 }
@@ -164,7 +167,7 @@ async fn http_detail_preview_pdf_and_mutations_enforce_authorization() {
     assert!(crate::api_server::sign_prescription(State(state.clone()), a.clone(), Path("draft-b".into()), Json(req)).await.is_err());
     let req = serde_json::from_value(json!({"voidReason":"reason"})).unwrap();
     assert!(crate::api_server::void_prescription(State(state.clone()), a.clone(), Path("void-b".into()), Json(req)).await.is_err());
-    let req = serde_json::from_value(json!({"acknowledgeWarnings":true})).unwrap();
+    let req = serde_json::from_value(json!({"clientId":"replacement","expectedRevision":0,"acknowledgeWarnings":true})).unwrap();
     assert!(crate::api_server::supersede_prescription(State(state.clone()), a, Path("void-b".into()), Json(req)).await.is_err());
 }
 
@@ -184,9 +187,9 @@ async fn handoff_sign_and_transitions_are_owner_only() {
     assert!(crate::api_server::get_prescription(State(state.clone()), headers("b"), Path("unassigned".into())).await.is_err());
     let req = serde_json::from_value(json!({"voidReason":"reason"})).unwrap();
     assert!(crate::api_server::void_prescription(State(state.clone()), headers("n"), Path("unassigned".into()), Json(req)).await.is_err());
-    let req = serde_json::from_value(json!({"clientId":"replacement","acknowledgeWarnings":true})).unwrap();
+    let req = serde_json::from_value(json!({"clientId":"replacement","expectedRevision":0,"acknowledgeWarnings":true})).unwrap();
     assert!(crate::api_server::supersede_prescription(State(state.clone()), headers("b"), Path("unassigned".into()), Json(req)).await.is_err());
-    let req = serde_json::from_value(json!({"clientId":"replacement","acknowledgeWarnings":true})).unwrap();
+    let req = serde_json::from_value(json!({"clientId":"replacement","expectedRevision":0,"acknowledgeWarnings":true})).unwrap();
     assert!(crate::api_server::supersede_prescription(State(state.clone()), headers("a"), Path("unassigned".into()), Json(req)).await.is_ok());
     let mut conn = pool.get().unwrap();
     let original = db::find_prescription_by_id(&mut conn, "c", "unassigned").unwrap().unwrap();
@@ -198,13 +201,15 @@ async fn handoff_sign_and_transitions_are_owner_only() {
 
 #[tokio::test]
 async fn sync_payload_and_stream_do_not_disclose_prescription_identifiers() {
-    use axum::extract::{Query, State};
+    use axum::extract::{Path, Query, State};
+    use axum::Json;
     use tokio_stream::StreamExt;
     let pool = fixture().await;
     let state = state(&pool);
     let b = actor(&pool, "b");
     service::get_prescription(&pool, &b, "draft-b".into()).await.unwrap();
-    service::get_prescription(&pool, &b, "draft-b".into()).await.unwrap();
+    let issue = serde_json::from_value(serde_json::json!({"expectedRevision":0,"acknowledgeWarnings":true})).unwrap();
+    crate::api_server::sign_prescription(State(state.clone()), headers("b"), Path("draft-b".into()), Json(issue)).await.unwrap();
     let response = crate::sync_server::sync_state(State(state.clone()), headers("a"), Query(crate::sync_server::SyncQuery { since: Some(0) })).await.unwrap();
     let text = String::from_utf8(body(response).await).unwrap();
     assert!(!text.contains("draft-b") && !text.contains("private B"));
@@ -286,6 +291,50 @@ async fn request(base: &str, who: &str, method: reqwest::Method, path: &str, dat
 }
 
 #[tokio::test]
+async fn pdf_fidelity_missing_pinned_image_is_an_authorized_http_error() {
+    use sha2::{Digest, Sha256};
+    let pool = fixture().await;
+    let document = service::prescription_document(&pool, &actor(&pool, "a"), "signed-a".into(), false).await.unwrap();
+    let mut snapshot = document.issued_snapshot.unwrap();
+    let mut template: crate::forms::TemplateDocument = serde_json::from_str(&snapshot.doc_json).unwrap();
+    template.letterhead.logo_asset_id = Some("fixture-image".into());
+    snapshot.doc_json = serde_json::to_string(&template).unwrap();
+    snapshot.doc_sha256 = format!("{:x}", Sha256::digest(snapshot.doc_json.as_bytes()));
+    snapshot.assets = vec![crate::api::IssuedSnapshotAsset { id: "fixture-image".into(), sha256: format!("{:x}", Sha256::digest(b"fixture")) }];
+    pool.get().unwrap().batch_execute("DROP TRIGGER prescriptions_issued_snapshot_immutable").unwrap();
+    diesel::sql_query("UPDATE prescriptions SET issued_snapshot = ? WHERE id = 'signed-a'")
+        .bind::<diesel::sql_types::Text, _>(serde_json::to_string(&snapshot).unwrap())
+        .execute(&mut *pool.get().unwrap()).unwrap();
+    let (base, server) = router_fixture(&pool).await;
+    let (status, body) = request(&base, "a", reqwest::Method::GET, "/api/prescriptions/signed-a/pdf", None).await;
+    assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(!body.starts_with(b"%PDF-"));
+    assert!(String::from_utf8(body).unwrap().contains("imágenes originales"));
+    let (status, _) = request(&base, "b", reqwest::Method::GET, "/api/prescriptions/signed-a/pdf", None).await;
+    assert_eq!(status, reqwest::StatusCode::NOT_FOUND);
+    let (status, _) = request(&base, "a", reqwest::Method::GET, "/api/prescriptions/draft-a/pdf", None).await;
+    assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    server.abort();
+}
+
+#[tokio::test]
+async fn pdf_fidelity_overlong_verification_returns_http_errors() {
+    let pool = fixture().await;
+    diesel::sql_query("UPDATE verification_codes SET code = ? WHERE prescription_id = 'signed-a'")
+        .bind::<diesel::sql_types::Text, _>("x".repeat(10000))
+        .execute(&mut *pool.get().unwrap()).unwrap();
+    let (base, server) = router_fixture(&pool).await;
+    for suffix in ["pdf", "preview"] {
+        let (status, body) = request(&base, "a", reqwest::Method::GET, &format!("/api/prescriptions/signed-a/{suffix}"), None).await;
+        assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(!body.starts_with(b"%PDF-"));
+        let message = String::from_utf8(body).unwrap();
+        assert!(message.contains(if suffix == "pdf" { "área imprimible" } else { "verificación" }));
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn router_dispatch_enforces_reads_filters_and_identity_changes() {
     use reqwest::{Method, StatusCode};
     let pool = fixture().await;
@@ -361,7 +410,7 @@ async fn router_dispatch_rejects_mutations_and_replay_without_changes() {
         (Method::POST, "/api/prescriptions/draft-b/items/reorder", Some(json!({"expectedRevision":0,"itemIds":["item-b"]}))),
         (Method::POST, "/api/prescriptions/draft-b/sign", Some(json!({"expectedRevision":0,"acknowledgeWarnings":true}))),
         (Method::POST, "/api/prescriptions/void-b/void", Some(json!({"voidReason":"forbidden"}))),
-        (Method::POST, "/api/prescriptions/void-b/supersede", Some(json!({"clientId":"bad-replacement","acknowledgeWarnings":true}))),
+        (Method::POST, "/api/prescriptions/void-b/supersede", Some(json!({"clientId":"bad-replacement","expectedRevision":0,"acknowledgeWarnings":true}))),
         (Method::POST, "/api/prescriptions", Some(json!({"patientId":"p","templateVersionId":"v","clientId":"client-b","diagnosis":"forbidden"}))),
     ] {
         let (status, response) = request(&base, "a", method, path, data).await;
@@ -375,7 +424,7 @@ async fn router_dispatch_rejects_mutations_and_replay_without_changes() {
             (Method::POST, "/api/prescriptions/draft-a/items", json!({"expectedRevision":0,"medName":"forbidden"})),
             (Method::POST, "/api/prescriptions/draft-a/sign", json!({"expectedRevision":0,"acknowledgeWarnings":true})),
             (Method::POST, "/api/prescriptions/signed-a/void", json!({"voidReason":"forbidden"})),
-            (Method::POST, "/api/prescriptions/signed-a/supersede", json!({"clientId":"bad-replacement","acknowledgeWarnings":true})),
+            (Method::POST, "/api/prescriptions/signed-a/supersede", json!({"clientId":"bad-replacement","expectedRevision":0,"acknowledgeWarnings":true})),
             (Method::POST, "/api/prescriptions", json!({"patientId":"p","templateVersionId":"v","clientId":"client-a"})),
         ] {
             let (status, _) = request(&base, who, method, path, Some(data)).await;
@@ -433,7 +482,7 @@ async fn router_dispatch_supports_nursing_draft_handoff_and_owner_replay() {
     assert_eq!(status, StatusCode::OK);
     let (status, _) = request(&base, "n", Method::PUT, &path, Some(json!({"expectedRevision":5,"diagnosis":"forbidden"}))).await;
     assert!(!status.is_success());
-    let supersede = json!({"clientId":"handoff-replacement","acknowledgeWarnings":true});
+    let supersede = json!({"clientId":"handoff-replacement","expectedRevision":5,"acknowledgeWarnings":true});
     let (status, _) = request(&base, "b", Method::POST, &format!("{path}/supersede"), Some(supersede.clone())).await;
     assert!(!status.is_success());
     let (status, replacement) = request(&base, "a", Method::POST, &format!("{path}/supersede"), Some(supersede.clone())).await;
@@ -657,7 +706,7 @@ async fn draft_conflict_signed_races_preserve_issued_snapshot_number_and_code() 
     assert_eq!(serde_json::from_slice::<Value>(&stale).unwrap()["code"], "draft_conflict");
     {
         let mut connection = pool.get().unwrap();
-        assert!(db::find_active_rx_block(&mut connection, "device-b").unwrap().is_none());
+        assert_eq!(db::find_rx_counter(&mut connection, "c").unwrap().unwrap().last_rx_number, 1);
     }
     let (status, signed) = request(&base, "b", Method::POST, &format!("{root}/sign"),
         Some(json!({"expectedRevision":1,"acknowledgeWarnings":true}))).await;
@@ -685,7 +734,7 @@ async fn draft_conflict_signed_races_preserve_issued_snapshot_number_and_code() 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), signed);
     for (target, who, suffix, data, expected_status) in [
-        (root, "b", "/supersede", json!({"clientId":"draft-conflict-replacement","acknowledgeWarnings":true}), "superseded"),
+        (root, "b", "/supersede", json!({"clientId":"draft-conflict-replacement","expectedRevision":1,"acknowledgeWarnings":true}), "superseded"),
         ("/api/prescriptions/signed-a", "a", "/void", json!({"voidReason":"Synthetic cancellation"}), "voided"),
     ] {
         let (_, before) = request(&base, who, Method::GET, target, None).await;
@@ -868,44 +917,268 @@ async fn draft_conflict_resolution_receipt_rejects_changed_payload_or_revision()
 }
 
 #[tokio::test]
-async fn draft_conflict_rejected_provisional_numbers_burn_without_reuse() {
+async fn online_first_prescriptions_rejects_old_inputs_and_has_no_block_routes() {
     use reqwest::{Method, StatusCode};
     use serde_json::{json, Value};
     let pool = fixture().await;
     let (base, server) = router_fixture(&pool).await;
-    let (status, bytes) = request(&base, "b", Method::POST, "/api/rx/blocks", None).await;
+    for (method, path) in [
+        (Method::POST, "/api/rx/blocks"),
+        (Method::POST, "/api/rx/blocks/retired/burn"),
+        (Method::GET, "/api/rx/block-status"),
+    ] {
+        assert_eq!(request(&base, "b", method, path, Some(json!({}))).await.0, StatusCode::NOT_FOUND);
+    }
+    let (status, bytes) = request(&base, "b", Method::GET, "/api/sync/state", None).await;
     assert_eq!(status, StatusCode::OK);
-    let block: Value = serde_json::from_slice(&bytes).unwrap();
-    let start = block["startNumber"].as_i64().unwrap();
-    let end = block["endNumber"].as_i64().unwrap();
-    let endpoint = format!("/api/rx/blocks/{}/burn", block["id"].as_str().unwrap());
-    for who in ["a", "n", "x", ""] {
-        let (status, _) = request(&base, who, Method::POST, &endpoint, Some(json!({"throughNumber":start + 1}))).await;
-        assert!(!status.is_success());
+    let state: Value = serde_json::from_slice(&bytes).unwrap();
+    assert!(state.get("rxBlock").is_none());
+    assert!(state["events"].is_array());
+
+    let sign = "/api/prescriptions/draft-b/sign";
+    let correction = "/api/prescriptions/signed-a/supersede";
+    for (doctor, path, body) in [
+        ("b", sign, json!({"acknowledgeWarnings":true})),
+        ("b", sign, json!({"expectedRevision":null})),
+        ("a", correction, json!({"clientId":"old-client","acknowledgeWarnings":true})),
+        ("a", correction, json!({"expectedRevision":0})),
+    ] {
+        assert_eq!(request(&base, doctor, Method::POST, path, Some(body)).await.0, StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let (status, _) = request(&base, "b", Method::POST, &endpoint, Some(json!({"throughNumber":end + 1}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    for through in [start + 1, start + 1, start] {
-        let (status, bytes) = request(&base, "b", Method::POST, &endpoint, Some(json!({"throughNumber":through}))).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["consumed"], 2);
+    for (field, value) in [
+        ("rxNumber", json!(700)),
+        ("rx_number", json!(700)),
+        ("rxBlockId", json!("reserved")),
+        ("rx_block_id", json!("reserved")),
+        ("issuedSnapshot", json!({"issuedAt":"2026-01-01T00:00:00Z"})),
+        ("issued_snapshot", Value::Null),
+        ("newPrescriptionId", json!("client-selected")),
+    ] {
+        for (doctor, path, mut body) in [
+            ("b", sign, json!({"expectedRevision":0,"acknowledgeWarnings":true})),
+            ("a", correction, json!({"clientId":"old-client","expectedRevision":0,"acknowledgeWarnings":true})),
+        ] {
+            body[field] = value.clone();
+            assert_eq!(request(&base, doctor, Method::POST, path, Some(body)).await.0, StatusCode::UNPROCESSABLE_ENTITY, "{field}");
+        }
     }
-    let (status, bytes) = request(&base, "b", Method::POST, "/api/prescriptions/draft-b/sign",
-        Some(json!({"expectedRevision":0,"acknowledgeWarnings":true}))).await;
+    let (status, bytes) = request(&base, "b", Method::GET, "/api/prescriptions/draft-b/preview", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let preview: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(preview["issuedAt"], "");
+    assert!(preview.get("provisional").is_none());
+    assert!(preview["rxNumber"].is_null() && preview["verificationCode"].is_null() && preview["qrDataUrl"].is_null());
+    assert_eq!(request(&base, "b", Method::GET, "/api/prescriptions/draft-b/pdf", None).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let (_, after_read) = request(&base, "b", Method::GET, "/api/sync/state", None).await;
+    assert_eq!(serde_json::from_slice::<Value>(&after_read).unwrap()["cursor"], state["cursor"]);
+
+    let update = json!({"expectedRevision":0,"diagnosis":"Synthetic draft edit"});
+    assert_eq!(request(&base, "b", Method::PUT, "/api/prescriptions/draft-b", Some(update)).await.0, StatusCode::OK);
+    let (_, after_edit) = request(&base, "b", Method::GET, "/api/sync/state", None).await;
+    assert!(serde_json::from_slice::<Value>(&after_edit).unwrap()["cursor"].as_i64().unwrap()
+        > state["cursor"].as_i64().unwrap());
+    for (who, revision) in [("a", 1), ("n", 1), ("x", 1), ("b", 0)] {
+        let (status, _) = request(&base, who, Method::POST, sign,
+            Some(json!({"expectedRevision":revision,"acknowledgeWarnings":true}))).await;
+        assert!(!status.is_success(), "{who} at revision {revision}");
+    }
+    {
+        let mut conn = pool.get().unwrap();
+        let draft = db::find_prescription_by_id(&mut conn, "c", "draft-b").unwrap().unwrap();
+        assert!(draft.issued_snapshot.is_none() && draft.rx_number.is_none() && draft.signed_at.is_none());
+        assert!(db::find_verification_code_by_prescription(&mut conn, "draft-b").unwrap().is_none());
+        assert_eq!(db::find_rx_counter(&mut conn, "c").unwrap().unwrap().last_rx_number, 1);
+        assert_eq!(crate::schema::audit_log::table.filter(crate::schema::audit_log::action.eq("sign_prescription"))
+            .count().get_result::<i64>(&mut *conn).unwrap(), 1);
+        let version = db::find_template_version_by_id(&mut conn, "v").unwrap().unwrap();
+        let mut document = crate::forms::parse_document(&version.doc_json).unwrap();
+        document.letterhead.doctor_details = "{{unknown.variable}}".to_owned();
+        diesel::sql_query("UPDATE template_versions SET doc_json=? WHERE id='v'")
+            .bind::<diesel::sql_types::Text, _>(serde_json::to_string(&document).unwrap()).execute(&mut *conn).unwrap();
+    }
+    let (status, bytes) = request(&base, "b", Method::POST, sign,
+        Some(json!({"expectedRevision":1,"acknowledgeWarnings":false}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["code"], "unacknowledged_warnings");
+
+    let earliest = crate::auth_server::now();
+    let (status, bytes) = request(&base, "b", Method::POST, sign, Some(json!({"expectedRevision":1,"acknowledgeWarnings":true}))).await;
     assert_eq!(status, StatusCode::OK);
     let issued: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(issued["rxNumber"], start + 2);
-    let (status, bytes) = request(&base, "b", Method::POST, &endpoint, Some(json!({"throughNumber":end}))).await;
+    assert_eq!(issued["rxNumber"], 2);
+    assert!(issued.get("rxBlockId").is_none());
+    assert!(issued["issuedSnapshot"].get("rxBlockId").is_none());
+    assert_eq!(issued["issuedSnapshot"]["issuedAt"], issued["signedAt"]);
+    let signed_at = issued["signedAt"].as_str().unwrap();
+    assert!(earliest.as_str() <= signed_at && signed_at <= crate::auth_server::now().as_str());
+    pool.get().unwrap().batch_execute("UPDATE devices SET revoked_at='2026' WHERE id='device-b';").unwrap();
+    assert_eq!(request(&base, "b", Method::POST, sign,
+        Some(json!({"expectedRevision":1,"acknowledgeWarnings":true}))).await.0, StatusCode::UNAUTHORIZED);
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn online_first_prescriptions_concurrent_issues_and_duplicate_submissions() {
+    use reqwest::{Method, StatusCode};
+    use serde_json::{json, Value};
+    struct TestDb(std::path::PathBuf);
+    impl Drop for TestDb {
+        fn drop(&mut self) { let _ = std::fs::remove_file(&self.0); }
+    }
+    let file = TestDb(std::env::temp_dir().join(format!("persona-online-first-{}.sqlite", uuid::Uuid::now_v7())));
+    let pool = fixture_with_pool(Pool::builder().max_size(4)
+        .connection_customizer(Box::new(db::ConnectionPragmas))
+        .build(ConnectionManager::<SqliteConnection>::new(file.0.to_str().unwrap())).unwrap()).await;
+    pool.get().unwrap().batch_execute("
+        INSERT INTO templates(id,owner_type,owner_id,name,status,created_at,updated_at)
+            VALUES ('tx','clinic','other','Template','published','2026','2026');
+        INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,status,created_at,updated_at)
+            SELECT 'vx','tx',version_no,doc_json,variables_spec,status,created_at,updated_at FROM template_versions WHERE id='v';
+        UPDATE prescriptions SET status='draft',template_version_id='vx' WHERE id='foreign';
+    ").unwrap();
+    let (base, server) = router_fixture(&pool).await;
+    let issue = |doctor, path| request(&base, doctor, Method::POST, path, Some(json!({"expectedRevision":0,"acknowledgeWarnings":true})));
+    let (a, b, replay, independent) = tokio::join!(
+        issue("a", "/api/prescriptions/draft-a/sign"),
+        issue("b", "/api/prescriptions/draft-b/sign"),
+        issue("a", "/api/prescriptions/draft-a/sign"),
+        issue("x", "/api/prescriptions/foreign/sign"),
+    );
+    let decode = |(status, bytes): (StatusCode, Vec<u8>)| {
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&bytes));
+        serde_json::from_slice::<Value>(&bytes).unwrap()
+    };
+    let (a, b, replay, independent) = (decode(a), decode(b), decode(replay), decode(independent));
+    assert_eq!(a, replay);
+    let mut numbers = [a["rxNumber"].as_i64().unwrap(), b["rxNumber"].as_i64().unwrap()];
+    numbers.sort_unstable();
+    assert_eq!(numbers, [2, 3]);
+    assert_eq!(independent["rxNumber"], 1);
+    assert_ne!(a["verification"]["code"], b["verification"]["code"]);
+    assert_ne!(independent["verification"]["code"], a["verification"]["code"]);
+    let mut conn = pool.get().unwrap();
+    let audit = crate::schema::audit_log::table.filter(crate::schema::audit_log::action.eq("sign_prescription"))
+        .count().get_result::<i64>(&mut *conn).unwrap();
+    assert_eq!(audit, 4);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
+async fn online_first_prescriptions_recovers_after_committed_response_is_lost() {
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::middleware::{from_fn, Next};
+    use reqwest::{Method, StatusCode};
+    use serde_json::{json, Value};
+
+    let pool = fixture().await;
+    let router = crate::api_server::router(state(&pool)).layer(from_fn(|request: Request, next: Next| async move {
+        let drop_body = request.headers().contains_key("x-test-drop-response");
+        let response = next.run(request).await;
+        if drop_body && response.status().is_success() {
+            let (parts, _) = response.into_parts();
+            let body = tokio_stream::iter([Err::<axum::body::Bytes, _>(std::io::Error::other("synthetic lost response"))]);
+            return axum::response::Response::from_parts(parts, Body::from_stream(body));
+        }
+        response
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    for (path, input, number) in [
+        ("/api/prescriptions/draft-a/sign", json!({"expectedRevision":0,"acknowledgeWarnings":true}), 2),
+        ("/api/prescriptions/signed-a/supersede", json!({"expectedRevision":0,"acknowledgeWarnings":true,"clientId":"retry-after-loss"}), 3),
+    ] {
+        let dropped = reqwest::Client::new().post(format!("{base}{path}"))
+            .header(reqwest::header::COOKIE, "persona_session=a")
+            .header("x-test-drop-response", "1").json(&input);
+        assert!(matches!(crate::http::send_typed(dropped).await, Err(crate::http::RequestError::Network(_))));
+        let (id, code) = {
+            let mut conn = pool.get().unwrap();
+            let committed = if number == 2 {
+                db::find_prescription_by_id(&mut conn, "c", "draft-a").unwrap().unwrap()
+            } else {
+                db::find_prescription_by_client_id(&mut conn, "c", "retry-after-loss").unwrap().unwrap()
+            };
+            assert_eq!(committed.rx_number, Some(number));
+            let code = db::find_verification_code_by_prescription(&mut conn, &committed.id).unwrap().unwrap().code;
+            (committed.id, code)
+        };
+        let (status, bytes) = request(&base, "a", Method::POST, path, Some(input.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        let issued: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(issued["rxNumber"], number);
+        assert_eq!(issued["id"], id);
+        assert_eq!(issued["verification"]["code"], code);
+        assert_eq!(request(&base, "a", Method::POST, path, Some(input)).await, (status, bytes));
+    }
+    let mut conn = pool.get().unwrap();
+    assert_eq!(db::find_rx_counter(&mut conn, "c").unwrap().unwrap().last_rx_number, 3);
+    assert_eq!(crate::schema::verification_codes::table.count().get_result::<i64>(&mut *conn).unwrap(), 3);
+    server.abort();
+}
+
+#[tokio::test]
+async fn online_first_prescriptions_correction_replays_and_lifecycle_failures_roll_back() {
+    use reqwest::{Method, StatusCode};
+    use serde_json::{json, Value};
+    let pool = fixture().await;
+    let (base, server) = router_fixture(&pool).await;
+    let root = "/api/prescriptions/signed-a";
+    let correction = "/api/prescriptions/signed-a/supersede";
+    let void = "/api/prescriptions/signed-a/void";
+    let payload = json!({"clientId":"correction-key","expectedRevision":0,"acknowledgeWarnings":true,"diagnosis":"Corrected synthetic diagnosis"});
+    let (_, bytes) = request(&base, "a", Method::GET, root, None).await;
+    let before: Value = serde_json::from_slice(&bytes).unwrap();
+    pool.get().unwrap().batch_execute("
+        CREATE TRIGGER fail_lifecycle_audit BEFORE INSERT ON audit_log
+        WHEN NEW.action IN ('supersede_prescription','void_prescription')
+        BEGIN SELECT RAISE(ABORT,'synthetic lifecycle failure'); END;
+    ").unwrap();
+    assert_eq!(request(&base, "a", Method::POST, correction, Some(payload.clone())).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(request(&base, "a", Method::POST, void, Some(json!({"voidReason":"Synthetic"}))).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    let (_, bytes) = request(&base, "a", Method::GET, root, None).await;
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), before);
+    {
+        let mut conn = pool.get().unwrap();
+        assert_eq!(db::find_rx_counter(&mut conn, "c").unwrap().unwrap().last_rx_number, 1);
+        assert!(db::find_prescription_by_client_id(&mut conn, "c", "correction-key").unwrap().is_none());
+        assert_eq!(crate::schema::verification_codes::table.count().get_result::<i64>(&mut *conn).unwrap(), 1);
+        conn.batch_execute("DROP TRIGGER fail_lifecycle_audit;").unwrap();
+    }
+    let mut stale = payload.clone();
+    stale["expectedRevision"] = json!(1);
+    let (status, bytes) = request(&base, "a", Method::POST, correction, Some(stale)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["code"], "draft_conflict");
+    let (status, bytes) = request(&base, "a", Method::POST, correction, Some(payload.clone())).await;
     assert_eq!(status, StatusCode::OK);
-    let exhausted: Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(exhausted["remaining"], 0);
-    assert_eq!(exhausted["status"], "exhausted");
-    let (status, bytes) = request(&base, "b", Method::POST, "/api/rx/blocks", None).await;
+    let replacement: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(replacement["rxNumber"], 2);
+    assert_eq!(replacement["diagnosis"], "Corrected synthetic diagnosis");
+    assert_eq!(replacement["supersedesId"], "signed-a");
+    let mut different = payload.clone();
+    different["diagnosis"] = json!("Do not replace the committed correction");
+    assert_eq!(request(&base, "a", Method::POST, correction, Some(different)).await.0, StatusCode::CONFLICT);
+    let (status, bytes) = request(&base, "a", Method::POST, correction, Some(payload)).await;
     assert_eq!(status, StatusCode::OK);
-    let fresh: Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(fresh["startNumber"].as_i64().unwrap() > end);
-    let (_, bytes) = request(&base, "b", Method::GET, "/api/prescriptions/draft-b", None).await;
-    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), issued);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), replacement);
+    for (issued, expected) in [(&before, "superseded"), (&replacement, "valid")] {
+        let code = issued["verification"]["code"].as_str().unwrap();
+        let public = service::verify_code(&pool, code).await.unwrap();
+        assert_eq!(public.status, expected);
+        assert_eq!(public.rx_number, issued["rxNumber"].as_i64().map(|number| number as i32));
+    }
+    let replacement_void = format!("/api/prescriptions/{}/void", replacement["id"].as_str().unwrap());
+    assert_eq!(request(&base, "a", Method::POST, &replacement_void, Some(json!({"voidReason":"Synthetic"}))).await.0, StatusCode::OK);
+    let code = replacement["verification"]["code"].as_str().unwrap();
+    assert_eq!(service::verify_code(&pool, code).await.unwrap().status, "voided");
+    let (status, bytes) = request(&base, "a", Method::POST, "/api/prescriptions/draft-a/sign",
+        Some(json!({"expectedRevision":0,"acknowledgeWarnings":true}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap()["rxNumber"], 3);
     server.abort();
 }
 

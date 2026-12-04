@@ -12,7 +12,7 @@ use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 
 use crate::schema::{
     assets, audit_log, clinic_members, clinics, devices, doctors, patients, prescription_items,
-    prescription_draft_operations, prescriptions, profiles, rx_blocks, rx_counters, sessions, template_version_assets,
+    prescription_draft_operations, prescriptions, profiles, rx_counters, sessions, template_version_assets,
     mfa_recovery_codes, mfa_tickets, template_versions, templates, user_mfa, users,
     verification_codes,
 };
@@ -28,7 +28,7 @@ const LOCK_ATTEMPTS: u32 = 6;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 #[derive(Debug)]
-struct ConnectionPragmas;
+pub(crate) struct ConnectionPragmas;
 
 impl CustomizeConnection<SqliteConnection, diesel::r2d2::Error> for ConnectionPragmas {
     fn on_acquire(
@@ -232,7 +232,6 @@ pub struct Clinic {
     pub timezone: String,
     pub llm_url_template: Option<String>,
     pub retention_days: i32,
-    pub rx_block_size: i32,
     pub server_retention_until: String,
     pub data_grace_ends_at: Option<String>,
     pub created_at: String,
@@ -251,7 +250,6 @@ pub struct NewClinic<'a> {
     pub timezone: &'a str,
     pub llm_url_template: Option<&'a str>,
     pub retention_days: i32,
-    pub rx_block_size: i32,
     pub server_retention_until: &'a str,
     pub data_grace_ends_at: Option<&'a str>,
     pub created_at: &'a str,
@@ -1256,7 +1254,7 @@ pub fn list_sync_events(
     diesel::sql_query(
         "SELECT a.rowid AS cursor, a.at \
          FROM audit_log a INNER JOIN clinic_members m ON m.profile_id = a.actor_id \
-         WHERE m.clinic_id = :clinic_id AND a.rowid > :since \
+         WHERE m.clinic_id = :clinic_id AND a.rowid > :since AND a.action <> 'sensitive_read' \
          ORDER BY a.rowid ASC LIMIT 200",
     )
     .bind::<Text, _>(clinic_id)
@@ -1273,7 +1271,7 @@ pub fn sync_cursor(connection: &mut SqliteConnection, clinic_id: &str) -> QueryR
     let row = diesel::sql_query(
         "SELECT MAX(a.rowid) AS cursor FROM audit_log a \
          INNER JOIN clinic_members m ON m.profile_id = a.actor_id \
-         WHERE m.clinic_id = :clinic_id",
+         WHERE m.clinic_id = :clinic_id AND a.action <> 'sensitive_read'",
     )
     .bind::<Text, _>(clinic_id)
     .get_result::<CursorRow>(connection)?;
@@ -1869,7 +1867,6 @@ pub struct Prescription {
     pub template_version_id: Option<String>,
     pub status: String,
     pub rx_number: Option<i32>,
-    pub rx_block_id: Option<String>,
     pub diagnosis: Option<String>,
     pub validity: Option<String>,
     pub recetario_type: String,
@@ -1899,7 +1896,6 @@ pub struct NewPrescription<'a> {
     pub template_version_id: Option<&'a str>,
     pub status: &'a str,
     pub rx_number: Option<i32>,
-    pub rx_block_id: Option<&'a str>,
     pub diagnosis: Option<&'a str>,
     pub validity: Option<&'a str>,
     pub recetario_type: &'a str,
@@ -1991,39 +1987,6 @@ pub struct RxCounter {
     pub last_rx_number: i32,
 }
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Queryable, Selectable)]
-#[diesel(table_name = rx_blocks)]
-pub struct RxBlock {
-    pub id: String,
-    pub clinic_id: String,
-    pub device_id: String,
-    pub start_number: i32,
-    pub end_number: i32,
-    pub consumed: i32,
-    pub status: String,
-    pub allocated_at: String,
-    pub created_at: String,
-    pub updated_at: String,
-    pub created_by: Option<String>,
-}
-
-#[derive(Debug, Insertable)]
-#[diesel(table_name = rx_blocks)]
-pub struct NewRxBlock<'a> {
-    pub id: &'a str,
-    pub clinic_id: &'a str,
-    pub device_id: &'a str,
-    pub start_number: i32,
-    pub end_number: i32,
-    pub consumed: i32,
-    pub status: &'a str,
-    pub allocated_at: &'a str,
-    pub created_at: &'a str,
-    pub updated_at: &'a str,
-    pub created_by: Option<&'a str>,
-}
-
 pub fn find_prescription_by_id(
     connection: &mut SqliteConnection,
     clinic_id: &str,
@@ -2045,19 +2008,6 @@ pub fn find_prescription_by_client_id(
     prescriptions::table
         .filter(prescriptions::clinic_id.eq(clinic_id))
         .filter(prescriptions::client_id.eq(client_id))
-        .select(Prescription::as_select())
-        .first(connection)
-        .optional()
-}
-
-pub fn find_prescription_by_rx_number(
-    connection: &mut SqliteConnection,
-    clinic_id: &str,
-    rx_number: i32,
-) -> QueryResult<Option<Prescription>> {
-    prescriptions::table
-        .filter(prescriptions::clinic_id.eq(clinic_id))
-        .filter(prescriptions::rx_number.eq(Some(rx_number)))
         .select(Prescription::as_select())
         .first(connection)
         .optional()
@@ -2201,7 +2151,6 @@ pub fn mark_prescription_signed(
     id: &str,
     doctor_id: &str,
     rx_number: i32,
-    rx_block_id: &str,
     signed_at: &str,
 ) -> QueryResult<usize> {
     diesel::update(
@@ -2214,7 +2163,6 @@ pub fn mark_prescription_signed(
         prescriptions::status.eq("signed"),
         prescriptions::doctor_id.eq(Some(doctor_id)),
         prescriptions::rx_number.eq(Some(rx_number)),
-        prescriptions::rx_block_id.eq(Some(rx_block_id)),
         prescriptions::signed_at.eq(Some(signed_at)),
         prescriptions::updated_at.eq(signed_at),
     ))
@@ -2225,7 +2173,6 @@ pub fn bind_issued_snapshot(
     connection: &mut SqliteConnection,
     id: &str,
     snapshot: &str,
-    synced_at: Option<&str>,
 ) -> QueryResult<usize> {
     diesel::update(
         prescriptions::table
@@ -2233,10 +2180,7 @@ pub fn bind_issued_snapshot(
             .filter(prescriptions::issued_snapshot.is_null())
             .filter(prescriptions::status.ne("draft")),
     )
-    .set((
-        prescriptions::issued_snapshot.eq(snapshot),
-        prescriptions::synced_at.eq(synced_at),
-    ))
+    .set(prescriptions::issued_snapshot.eq(snapshot))
     .execute(connection)
 }
 
@@ -2483,63 +2427,6 @@ pub fn set_rx_counter(
 ) -> QueryResult<usize> {
     diesel::update(rx_counters::table.filter(rx_counters::clinic_id.eq(clinic_id)))
         .set(rx_counters::last_rx_number.eq(last_rx_number))
-        .execute(connection)
-}
-
-pub fn find_active_rx_block(
-    connection: &mut SqliteConnection,
-    device_id: &str,
-) -> QueryResult<Option<RxBlock>> {
-    rx_blocks::table
-        .filter(rx_blocks::device_id.eq(device_id))
-        .filter(rx_blocks::status.eq("active"))
-        .select(RxBlock::as_select())
-        .first(connection)
-        .optional()
-}
-
-pub fn find_rx_block_by_id(
-    connection: &mut SqliteConnection,
-    id: &str,
-) -> QueryResult<Option<RxBlock>> {
-    rx_blocks::table
-        .filter(rx_blocks::id.eq(id))
-        .select(RxBlock::as_select())
-        .first(connection)
-        .optional()
-}
-
-pub fn insert_rx_block(
-    connection: &mut SqliteConnection,
-    block: &NewRxBlock<'_>,
-) -> QueryResult<usize> {
-    diesel::insert_into(rx_blocks::table)
-        .values(block)
-        .execute(connection)
-}
-
-pub fn set_rx_block_consumed(
-    connection: &mut SqliteConnection,
-    id: &str,
-    consumed: i32,
-    now: &str,
-) -> QueryResult<usize> {
-    diesel::update(rx_blocks::table.filter(rx_blocks::id.eq(id)))
-        .set((
-            rx_blocks::consumed.eq(consumed),
-            rx_blocks::updated_at.eq(now),
-        ))
-        .execute(connection)
-}
-
-pub fn set_rx_block_status(
-    connection: &mut SqliteConnection,
-    id: &str,
-    status: &str,
-    now: &str,
-) -> QueryResult<usize> {
-    diesel::update(rx_blocks::table.filter(rx_blocks::id.eq(id)))
-        .set((rx_blocks::status.eq(status), rx_blocks::updated_at.eq(now)))
         .execute(connection)
 }
 

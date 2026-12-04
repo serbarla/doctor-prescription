@@ -3,20 +3,20 @@
 | Field | Value |
 |---|---|
 | Source | `context/sitemap.md` §1.2 (`/prescriptions` — Prescriptions — history: search/filter by patient, date, status; reprint regenerates the same content; desktop cache ≤ 30 days), §1.3 (PDF download/print; sync and outbox status), §2 (Doctor own, Nursing, Secretary reprint, Administrator read), §3 flows 1, 2, 5, §4 M1/M2, §5 conventions; `context/PRD.md` FR-013, FR-030–FR-034, FR-040–FR-043, D-01, D-04, D-06, D-07, D-21; `context/Design.md` (Paper, Ink, Mist, Hairline, Deep Teal, Bright Teal, Cream, Blossom, Plum, Mint Glass; 24px cards, 8px controls, flat elevation); `UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` step 15, Page adoption row `Prescriptions` (line 228), primitives `PageShell`, `PageHeader`, `FilterBar`, `SearchField`, `SelectField`, `TextField`, `ListRow`, `Badge`, `SectionCard`, `EmptyState`, `LoadingState`, `ErrorText`, `HintText`, `LinkAction`, `PrescriptionStatusBadge`; `context/screens/INDEX.md` §2.3 |
-| Component | `Prescriptions` — `persona-sanus/src/main.rs:4360` (body `4359-4592`); composes planned `PageShell`, `PageHeader`, `FilterBar`, `SearchField`, `SelectField`, `TextField`, `ListRow`, `Badge`, `SectionCard`, `EmptyState`, `LoadingState`, `ErrorText`, `HintText`, `LinkAction`, and `PrescriptionStatusBadge` from `persona-sanus/src/ui/` (the directory is planned, not shipped); reads `Signal<Option<SessionUser>>`, `Signal<Option<Me>>`, `Signal<bool>`, `Signal<String>`, `Signal<Vec<api::Prescription>>`, and `Signal<Vec<(String, String)>>` |
+| Component | `Prescriptions` in `persona-sanus/src/main.rs`; uses shared list, filter, action, and feedback components |
 | Route | `/prescriptions` (`Route::Prescriptions { status: Option<String> }` at `persona-sanus/src/main.rs:84-85`) — authenticated shell; signed-out visitors are replaced with `/login` (`Route::AuthPage {}`); reading requires `Me::can_read_prescriptions()` (any clinic role); optional `?status=` accepts `draft`, `signed`, `superseded`, `voided`, `pending_sync`, `failed`; patient, date, and search values are signals, never query parameters; no role redirect |
 | Layout | `PageShell id="prescriptions-page"` inside `#[layout(Navbar)]` (opens at `main.rs:51`, never closed); root `.ui-page` > `.ui-container.ui-stack`; Paper canvas and Paper rows; Cream empty state; the sync-error card is a Paper `SectionCard`; no full-bleed exception |
 | Locale | `es-EC` on every string; `receta` spelling; dates `DD-MM-AAAA`; no time of day is rendered |
-| Status | ✅ Route implemented: filters and role-scoped history, PDF reprints, and desktop cache fallback. |
+| Status | Route implemented under [68-BP](../../specs/done/68-BP-online-first-prescriptions.md). See its acceptance checklist for browser and desktop evidence. |
 
-The prescription history. It is where a clinician scans issued and working documents, narrows the list, and reopens or reprints a document. It is read-only in every role. This file freezes region order, copy, geometry, and states for the shipped component; it introduces no route, endpoint, table, column, role, or permission.
+The prescription history is a read-only surface. Clinicians narrow the list, reopen a draft, or view and reprint an issued document.
 
 ## 1. Purpose
 
 The screen performs four jobs, in order:
 
 1. **Find.** Search the visible history by patient name and narrow it by lifecycle state, creation date, or both.
-2. **Read the state.** Show at row level whether a prescription is a draft, signed, superseded, or voided, and, on desktop, whether it is provisional or sits behind a failed sync operation.
+2. **Read the state.** Show draft, signed, superseded, or voided at row level. Desktop draft sync feedback is separate from lifecycle.
 3. **Open.** Navigate to one prescription's forms and detail through the opaque `id`.
 4. **Regenerate a copy.** For rows that already have a server-backed final document, offer `Descargar PDF` and `Imprimir`, both rendered on demand from the pinned version by the one `printpdf` pipeline (FR-030–FR-033).
 
@@ -42,7 +42,7 @@ One Paper page, a stack of 24px gaps, descending from the navbar. Header and fil
 | 2 | Page header | `.ui-page-head` · `h1.ui-page-title` · `p.ui-page-subtitle` · `.ui-page-head-actions` | Paper | `Recetas`, the history subtitle, and at most one Primary at the inline end |
 | 3 | Filters | `.ui-filter-bar` | Paper | `SearchField` `Paciente`; `SelectField` `Estado`; `TextField` `Fecha` with date input |
 | 4 | Feedback | `.ui-error-text` | Paper | `ErrorText` carrying `message`, only when non-empty, above every record |
-| 5 | Prescription records | `.ui-list` with one `ListRow` per record | Paper | Title `patient_name`; meta status, date, `No.`; `PrescriptionStatusBadge`; provisional `Badge`; trailing `Abrir`, `Descargar PDF`, `Imprimir`; the expiry `HintText` |
+| 5 | Prescription records | `.ui-list` with one `ListRow` per record | Paper | Patient name, status, date, issued number if present, lifecycle badge, separate draft-sync feedback, open and eligible issued PDF actions |
 | 6 | Empty or loading | `.ui-empty` · `.ui-loading` | Cream · Paper | `EmptyState` title and conditional description; `LoadingState` spinner and label |
 | 7 | Sync errors (desktop failed view) | `SectionCard` · `h2.ui-card-title` | Paper | `Errores de sincronización`; one actionless `ListRow` per failed outbox entry, title `operation`, meta `[detail]` |
 
@@ -73,21 +73,21 @@ The six filter values after `Todos los estados` are the sitemap lifecycle plus t
 |---|---|---|---|
 | All (`""`) | Web and online desktop: `api::fetch_prescriptions("", "", date)` | Every authorized prescription matching the chosen date | Only rows whose own status is `signed`, `superseded`, or `voided` |
 | `draft`, `signed`, `superseded`, `voided` | The same call with the literal filter value | Server-filtered rows plus the client patient search | Only for `signed`, `superseded`, or `voided`; never for a draft |
-| `pending_sync` | Desktop first reads `desktop_local::list_prescriptions(..., "pending_sync")` and returns on success; web and a desktop fallthrough use the API call | Desktop cached provisional rows; each carries the Cream provisional badge regardless of its stored status | None; an unsynced row has no server copy to regenerate |
-| `failed` | Desktop first reads `desktop_local::list_prescriptions(..., "failed")`, then `outbox_rows()` filtered to failed | Desktop local failed prescription rows plus the `Errores de sincronización` card; web returns no matching rows | None |
+| `pending_sync` | Desktop authorized local draft sync view | Unissued drafts with unacknowledged changes; `Borrador` plus pending sync feedback | No issued PDF actions |
+| `failed` | Desktop authorized local draft sync view and failed entries | Drafts with failed/conflicting changes plus `Errores de sincronización`; web has no local rows | No issued PDF actions |
 
 The desktop pending and failed reads take only the status string: the `Fecha` signal is ignored in those two local views, and the patient search still filters the returned rows client-side. On web, the literal `pending_sync` and `failed` values reach the existing list endpoint; which stores no such status, so those views are empty and show no sync-error card.
 
 ### 2.3 Web and desktop surfaces
 
-The same component, ids, copy, and role gates serve both builds; the branch is the existing `#[cfg(feature = "desktop")]` code and the `desktop_local` cache.
+Web stays online-only. Desktop uses the authorized local cache for supported drafts and previously synced issued records. Both builds honor the same role gates and lifecycle vocabulary.
 
 - **Web:** every filter change calls `api::fetch_prescriptions`; the server response is the only row source. PDF and print are ordinary links to `GET /api/prescriptions/:id/pdf`, and the browser streams the response. No cache fallback runs; this screen writes nothing locally.
-- **Desktop online:** the local pending and failed reads win for those two filters because neither status exists on the server. The other filters call the same API. PDF and print regenerate on demand from the pinned final version; no file is stored.
-- **Desktop network failure:** the API error remains visible while the local list returns only rows authorized for the current identity and role. A server refusal does not trigger this fallback. Legacy rows without authorization provenance remain hidden; unsynced rows and outbox operations remain intact.
-- **Offline desktop:** filters and rows remain usable; opening a row is a route change. The cache is the only source, so rows outside the local window are absent rather than greyed. A row older than the window that is still in memory has its PDF actions disabled with the connection hint. This screen performs no local insert, update, delete, or outbox write.
-- **Retention:** only server-backed prescriptions created within `clinic.retention_days` (default 30) stay local (FR-042). Rows with no server copy — created offline, still in the outbox, or never synced — are never evicted and are never treated as expired. The cache relies on OS disk encryption; no app-level database encryption is added here (D-07).
-- **Renderer:** download and print regenerate the same content from the pinned final version through the one `printpdf` renderer. Web streams it; desktop calls the same renderer in-process. The content is the same and not promised byte-identical across renderer versions. No PDF is stored (D-01, FR-030, FR-031).
+- **Desktop online:** use local sync views for pending and failed draft changes and the server for ordinary history. Sync downloads authorized issued records and the data needed for detail, A4 preview, and cached issued PDF behavior.
+- **Desktop transport failure:** use only data authorized for the current identity and role. Keep the API error visible. A server refusal never falls back to cached rows.
+- **Offline desktop:** cached issued records open read-only with original metadata, pinned content, QR and available pinned images. Use existing desktop PDF actions when the authorized cached inputs are present; otherwise reconnect. Drafts open for permitted draft work; the separate draft preview owns draft-only open/print.
+- **Retention:** preserve `clinic.retention_days` (default 30) for server-backed cache data. Missing or expired issued data requires reconnecting; do not evict unacknowledged draft changes. The cache still relies on OS disk encryption (D-07).
+- **Renderer:** existing web issued endpoint and desktop viewer, save and native print actions render the pinned issued snapshot on demand. Same content does not promise byte-identical bytes across renderer versions.
 
 ### 2.4 Empty, denied, and error surfaces
 
@@ -99,9 +99,9 @@ The denial region replaces everything below the page shell with a denial `PageHe
 
 ### 2.5 Row composition and long content
 
-Each `ListRow` carries the authorized `patient_name` as its full title, never truncated with an ellipsis; up to three meta strings in fixed order: the localized status, `format_date(created_at)`, and `No. {rx_number}` only when a number exists; the `PrescriptionStatusBadge` for the stored status; the Cream provisional badge on the pending view; and trailing actions in the order `Abrir`, `Descargar PDF`, `Imprimir`.
+Each `ListRow` shows the full authorized patient name, lifecycle label, creation date, and number only when server-issued. Show draft pending/failed feedback separately. `Abrir` leads to detail, followed by eligible issued PDF actions.
 
-A long patient name wraps within the title column while the action group keeps its intrinsic width and stays top-aligned, so no action label is squeezed or hidden. Below 640px the row becomes a column and the actions wrap to the inline start. The title is never truncated, the whole row is never a link, and `Abrir` remains a visible, separately focusable link. Draft rows show `Abrir` alone. Pending and failed-view rows show `Abrir` alone. A signed-family row that is expired and offline shows `Abrir`, the two disabled PDF actions, and one hint line.
+A long name wraps without hiding the actions; below 640px the row stacks. `Abrir` is separately focusable. Draft rows (including pending and failed sync views) show only `Abrir`; draft-only output belongs in preview. Issued copies use the existing web or desktop actions; when unavailable offline, show the reconnect hint.
 
 ## 3. Copy text
 
@@ -146,14 +146,15 @@ No submit button, result counter, sort control, page-size control, or saved filt
 | Signed status | `Firmada` | — |
 | Superseded status | `Reemplazada` | — |
 | Voided status | `Anulada` | — |
-| Provisional badge | `Provisional · PENDIENTE DE SINCRONIZACIÓN` | — |
+| Pending draft sync badge | `Pendiente de sincronización` | Separately from `Borrador` |
 | Unknown status | `Desconocido` | — |
 | Open action, Secondary | `Abrir` | `/prescriptions/{id}` (`Route::PrescriptionDetail { id }`) |
-| Download action, Secondary | `Descargar PDF` | `/api/prescriptions/{id}/pdf` |
-| Print action, Secondary | `Imprimir` | same PDF URL, new browsing context, `noopener noreferrer` |
+| Download action, Secondary | `Descargar PDF` | Issued PDF endpoint on web; native save chooser on desktop |
+| Print action, Secondary | `Imprimir` | New browsing context with `noopener noreferrer` on web; native print on desktop |
+| Open PDF, Secondary desktop | `Abrir PDF` | App-managed viewer for issued copies |
 | Evicted/offline hint | `Requiere conexión para regenerar esta receta.` | `HintText` under the actions |
 
-`Descargar PDF` and `Imprimir` render only on a server-backed final row: `signed`, `superseded`, or `voided`, never on a draft, a provisional `pending_sync` row, a failed row, or an unknown status. The final filename is the server's `Content-Disposition` value (`{PatientName}-receta-{DD-MM-AAAA}-{DoctorName}.pdf`, FR-032); this page never builds it or shows it as a URL.
+Issued PDF actions are for `signed`, `superseded`, and `voided` only. Web uses the issued endpoint and `Content-Disposition` filename; desktop uses existing native actions, including when authorized cached data is available. No issued PDF action for a draft or unknown status.
 
 ### 3.4 Empty, loading, error, denial
 
@@ -193,14 +194,14 @@ The card has no retry, discard, or "sync now" action.
 | State filter | `status: Signal<String>`, seeded once from route `?status` when present | one of the §3.2 values; sent to the API for stored-status filters; selects the local views for pending/failed on desktop |
 | Date filter | `date: Signal<String>` from the date input | `YYYY-MM-DD` in the control; sent as the API `date` parameter; no time zone conversion, no invented range |
 | Rows (web/online desktop) | `api::fetch_prescriptions("", selected_status, selected_date)` (`api.rs:204-228`) to `api::Prescription` | `patient_name`, `status`, `created_at`, `rx_number`, and opaque `id`; server scope and order preserved |
-| Rows (desktop pending) | `desktop_local::list_prescriptions(&mut conn, "pending_sync")` | cached provisional rows; stored status may still be `signed`; the view badge says provisional |
-| Rows (desktop failed) | `desktop_local::list_prescriptions(&mut conn, "failed")` plus `outbox_rows()` filtered to `status == "failed"` | local failed prescriptions plus `(operation, lastError)` pairs |
-| Desktop fetch fallback | `desktop_local::list_prescriptions(&mut conn, "")` | all cached prescriptions, regardless of the selected status/date; decode failures skipped |
+| Rows (desktop pending) | Authorized local draft sync view | Drafts with pending changes; lifecycle stays `Borrador` |
+| Rows (desktop failed) | Authorized local draft sync view and failed entries | Drafts with failed/conflicting sync and operation/error detail |
+| Desktop fetch fallback | Authorized local prescription cache on transport loss only | Cached draft and issued rows within the applicable authorization and retention boundaries |
 | Row status badge | `PrescriptionStatusBadge(row.status)` | localized lifecycle label; never a raw enum |
-| Provisional badge | static, only when the selected view is `pending_sync` | `Provisional · PENDIENTE DE SINCRONIZACIÓN`; Cream badge |
+| Draft sync badge | Pending local draft changes | `Pendiente de sincronización`; Cream badge, not a lifecycle label |
 | Dates | `format_date(row.created_at)` (`main.rs:4321`) | `DD-MM-AAAA`; malformed values paint as stored |
-| PDF actions | `row.id`, `row.status` | rendered only for `signed`/`superseded`/`voided`; the endpoint regenerates from the pinned version |
-| Expiry hint | a stored final status, desktop offline, and no cached PDF can be confirmed | `Requiere conexión para regenerar esta receta.`; PDF actions disabled, `Abrir` stays enabled |
+| PDF actions | Authorized issued record and available issued PDF inputs | Web endpoint or desktop native actions; no action for drafts |
+| Reconnect hint | Issued PDF data missing or expired offline | `Requiere conexión para regenerar esta receta.` |
 | Error line | `message: Signal<String>` | the returned message or the §3.4 fallback; stays above any cached rows |
 | Denial | `actor` role missing | denial title and body instead of header actions, filters, and rows |
 
@@ -208,7 +209,7 @@ The list endpoint caps at 200 rows (`service::list_prescriptions`). This page ad
 
 ### 4.2 Hard rules
 
-- Read-only in every role. The page never creates, edits, signs, voids, supersedes, deletes, uploads, or publishes. `Nueva receta` and `Abrir` are navigation; download and print are GET links.
+- Read-only in every role. The page never creates, edits, signs, voids or supersedes. `Nueva receta` and `Abrir` navigate; PDF actions open or produce copies explicitly.
 - The server is the authorization and scope boundary. The client role gate only decides which controls paint; it never widens the result set, and it sends no clinic, doctor, owner, or role parameter.
 - The service applies doctor ownership and unassigned-draft access before the history limit. Nursing reads clinic prescriptions, secretaries read issued prescriptions, and administrators read clinic-wide.
 - Detail, preview, and PDF enforce the same prescription read policy; a client filter is not an authorization boundary.
@@ -217,8 +218,8 @@ The list endpoint caps at 200 rows (`service::list_prescriptions`). This page ad
 - Signed documents are immutable everywhere. This page has no edit, sign, void, or supersede control, including for the owner doctor; those live on the detail route.
 - No billing, price, trial, plan, entitlement, invoice, or `sync_locked` copy or state (D-04). No image quota, no upgrade prompt.
 - No signature or stamp image, slot, or placeholder (D-06). No rich text, formatting toolbar, `contenteditable`, or formatted clinical value (D-21).
-- The PDF is regenerated on demand from the pinned version; no PDF is stored on the server or in this screen, and "same content" does not promise byte-identical bytes across renderer versions (D-01, FR-030).
-- The desktop cache covers only server-backed rows within `retention_days` (default 30); unsynced rows are never evicted and never treated as expired. The cache is not app-encrypted (D-07).
+- The PDF is rendered on demand from the pinned issued snapshot, reusing authorized desktop cache data where available. No additional stored PDF or renderer is introduced.
+- Preserve existing retention for server-backed records, without evicting unacknowledged draft changes. The cache is not app-encrypted (D-07).
 - A desktop fallback never hides loss: the API error stays visible above cached rows. A cache read is not a successful fetch and is not announced as fresh data.
 - No sorting, pagination, result count, bulk action, select-all, saved filter, infinite scroll, or silent background refresh is added.
 - One `h1` and at most one filled Primary (`Nueva receta`). Row actions are Secondary; no chromatic border; flat elevation.
@@ -240,17 +241,17 @@ The list endpoint caps at 200 rows (`service::list_prescriptions`). This page ad
 | Patient term typed | No request; the visible set narrows client-side, `loaded` stays true, caret stays in the field |
 | Status/date changed | New request; `loaded` stays true so the slot does not flash a first-load spinner; prior rows stay until the result replaces them |
 | Fetch error, web | `ErrorText` with the returned message or the §3.4 fallback; filters stay; no rows below it |
-| Fetch error, desktop with cache | `ErrorText` stays above the cached rows; the cache view ignores status and date; undecodable rows are skipped |
-| Fetch error, desktop without cache | `ErrorText` only; no false empty state |
-| Selected `pending_sync`, desktop | Local provisional rows; Cream provisional badge per row; no PDF/print actions; `Abrir` enabled |
-| Selected `pending_sync`, web | Empty view; no provisional badge is fabricated and no sync-error card renders |
+| Transport error, desktop with authorized cache | Keep feedback above available cached rows; no unauthorized or undecodable data is displayed |
+| Transport error, desktop cache miss or expiry | Show the error and reconnect guidance; never claim a fresh empty list |
+| Selected `pending_sync`, desktop | Local drafts with pending edits; `Borrador` and separate pending badge; `Abrir` only |
+| Selected `pending_sync`, web | Empty local view; no badge or sync-error card |
 | Selected `failed`, desktop | Local failed rows plus `Errores de sincronización` card; no PDF/print; `Abrir` only when a local row exists |
 | Selected `failed`, web | Empty view; no failed-row card is fabricated |
 | Row is draft | Badge `Borrador`; `Abrir` only |
-| Row is signed/superseded/voided | Badge and meta; `Abrir`, `Descargar PDF`, `Imprimir` |
-| Row older than local retention, desktop offline | `Abrir` remains if a local row exists; PDF/print disabled; hint `Requiere conexión para regenerar esta receta.` |
-| Row older than local retention, online | Cache absence is not shown; download/print fetch and regenerate on demand |
-| Row has no server copy, ever | Provisional badge; no PDF/print; never described as expired |
+| Row is signed/superseded/voided | Lifecycle badge and issued number; `Abrir` and existing platform PDF actions if available |
+| Issued row missing/expired offline | Reconnect required; no fake cached row or stale PDF |
+| Issued row older than local retention, online | Server can render the authorized issued copy on demand |
+| Draft without a server copy | `Borrador`; pending or failed sync feedback as applicable; never expired by issued retention |
 | Long patient name | Title wraps, actions keep intrinsic width and remain visible; below 640px the row stacks and actions wrap |
 | Return from detail after sign/void/supersede | The effect re-fetches on mount; the row paints the new status and number on the next result. No local mutation is applied |
 | Session expires mid-view | The next request returns unauthorized; `ErrorText` paints; navigating away returns to `/login`; stale rows are not kept forever |
@@ -269,7 +270,7 @@ Every value is a `context/Design.md` token declared in `persona-sanus/assets/mai
 | Row, filter, and empty hairlines | `#e5e7eb` | `--color-hairline` |
 | Primary fill and focus ring | `#006e75` | `--color-deep-teal` |
 | Primary hover | `#0b978e` | `--color-bright-teal` |
-| Empty and provisional surfaces | `#fffded` | `--color-cream` |
+| Empty and pending sync surfaces | `#fffded` | `--color-cream` |
 | Failed surface and danger wash | `#ffc3e6` | `--color-blossom` |
 | Failed text and Alert glyph | `#4d0037` | `--color-plum` |
 | Focus halo | `rgba(185,255,232,0.55)` | `--color-mint-glass` |
@@ -287,7 +288,7 @@ Never `#000000`. Never a chromatic border: every border is the hairline; status 
 | Primary and Secondary actions | `--font-mint` | 500 | 16px / 1.22 |
 | Row title | `--font-mint` | 500 | 18px / 1.25 Ink |
 | Row meta | `--font-mint` | 400 | 14px / 1.5 Mist |
-| Status and provisional badge | `--font-mint` | 500 | 13px / 1.22 |
+| Lifecycle and draft-sync badges | `--font-mint` | 500 | 13px / 1.22 |
 | Empty title / description | `--font-mint` | 500 / 400 | 18px / 1.25 Ink; 14px / 1.5 Mist |
 | Hint / error | `--font-mint` | 400 | 14px / 1.5 Mist / Plum |
 
@@ -301,7 +302,7 @@ No `--font-grenette`: application chrome, not a 46px+ editorial opener.
 - `ListRow`: 24px radius, 1px hairline, `16px 24px` padding; list gap 8px; title/meta group `min-width: 0`, 2px title/meta gap; trailing actions `display:flex`, 12px gap, wrap, top-aligned. Below 640px the row becomes a column and actions move to the inline start.
 - `SectionCard` sync errors: 24px radius, 1px hairline, 24px padding, 16px below the record slot; rows inside are actionless and separated by 8px hairlines.
 - `EmptyState`: Cream, 24px radius, 1px hairline, 32px padding, centered; description max 48ch, 8px under the title.
-- `Badge`: 9999px radius, `4px 12px`, 13px / 1.22; provisional Cream with Ink; lifecycle badge uses the shared `BadgeTone` mapping, never a new color.
+- `Badge`: 9999px radius, `4px 12px`, 13px / 1.22; pending sync uses Cream with Ink, and the lifecycle badge uses shared tones.
 - Elevation: flat. No shadow on filters, rows, badges, or the sync card; the only ring is the focus halo. No horizontal scroll; actions wrap instead of clipping.
 
 ### 5.4 Iconography and imagery
@@ -315,7 +316,7 @@ Line icons only, 1.5px stroke, 20px default, Ink or Plum: the Alert glyph in `Er
 - Tab order: `Nueva receta` when present, then `Paciente` search, `Estado` select, `Fecha` input, then each row's `Abrir`, `Descargar PDF`, `Imprimir`, in row order. Disabled PDF actions are skipped by Tab; the hint is not focusable; `Abrir` always remains reachable. The sync-error card has no actions, so it adds no stops.
 - Focus: `outline: 1px solid var(--color-deep-teal); outline-offset: 2px; box-shadow: 0 0 0 3px rgba(185,255,232,0.55)` on every control and link, visible on Paper and Cream. Disabled actions keep a readable label and must not receive focus.
 - Labels: the search label is visible to assistive tech and is the accessible name; the placeholder `Nombre del paciente` is supplementary. `Estado` and `Fecha` are visible wrapping labels. Each row action is named by its visible text; if `ListRow` names the group by the patient, the action's accessible name remains `Abrir` plus the row context, not `Abrir` alone in an ambiguous list.
-- Status: badges are text, never color alone. The provisional badge carries the full word; the failed surface carries a sentence and an Alert icon. Disabled PDF actions expose `aria-disabled="true"` and are still identified by text; the reason is the adjacent hint, not a hover-only tooltip.
+- Status: badges name the lifecycle and pending draft sync separately. The failed surface pairs text with an icon. Disabled PDF actions keep labels and an adjacent reconnect hint.
 - Errors and loading: `ErrorText` is `role="alert"`; `LoadingState` is `role="status"` with `aria-live="polite"`; the spinner is `aria-hidden`. The error does not move focus; cached rows are not announced as a fresh successful load.
 - Keyboard and touch: filters are native controls; rows are links/buttons, never a click-only `<tr>` or `<div>`; no drag, no hover menu, no select-all. Actions keep a 44px target; the row action gap is 12px.
 - Reduced motion: the spinner stops under `prefers-reduced-motion: reduce`; no other animation is introduced.
@@ -323,38 +324,11 @@ Line icons only, 1.5px stroke, 20px default, Ink or Plum: the Alert glyph in `Er
 
 ## 7. Implementation notes
 
-The shipped component is `fn Prescriptions(status: Option<String>)` at `persona-sanus/src/main.rs:5349`, `#[component]` at `:5348`, closing at `:5694` before `PrescriptionNew` at `:5697`. It composes the adopted `ui/` primitives: `PageShell` (`id="prescriptions-page"`), `PageHeader`, `FilterBar`, `SearchField`, `SelectField`, `TextField`, `ListRow`, `Badge`, `SectionCard`, `EmptyState`, `LoadingState`, `ErrorText`, `HintText`, `LinkAction`, and `PrescriptionStatusBadge` (`persona-sanus/src/ui/`).
+History separates lifecycle from draft sync. Authorized cached issued records remain read-only offline within the retention window.
 
-Shipped state (present tense):
+Use `specs/done/68-BP-online-first-prescriptions.md` §3 to validate desktop pending/failure states, reconnect without auto-issuance, and authorized offline opening of server-issued history, including retention and refusal boundaries.
 
-- Signals: `rows`, `query`, `status` (seeded once from the route `status` argument, default `""`), `date` (empty), `message`, `failed_rows: Vec<(String, String)>`, `loading` (starts true), and `loaded` (starts false, `main.rs:5364`). The `loaded` gate is shipped: the record slot shows `LoadingState` `Cargando recetas...` (`main.rs:5596`) until the first request settles, and rows stay mounted while later requests are in flight.
-- Session gates: signed-out replaces the route with `Route::AuthPage {}`; the read gate is `Me::can_read_prescriptions()`; a checked-but-unresolved actor renders `LoadingState` `Redirigiendo...` inside `PageShell`.
-- Fetch: on mount and on signal change the effect calls `api::fetch_prescriptions("", selected_status, selected_date)` for normal views; the patient term never leaves the client. Desktop `pending_sync` reads `desktop_local::list_prescriptions(&mut conn, "pending_sync")` and returns; `failed` reads `"failed"` and then fills `failed_rows` from `desktop_local::outbox_rows()` filtered to `status == "failed"`, taking `operation` and `lastError`. Any other desktop error opens the local DB, lists `""`, replaces `rows` with decodable cached values (failures skipped), and keeps `message` visible.
-- Patient search is client-side only: `query().trim().to_lowercase()` matched against `patient_name.to_lowercase().contains(...)`; server/cache order is preserved, never re-sorted; typing fires no request.
-- Empty state is shipped per §3.4: a settled empty view renders `EmptyState` `Sin recetas` with `No hay recetas para estos filtros.` when the `filtered` flag (search, status, or date non-empty) holds and `Todavía no hay recetas en esta clínica.` otherwise. `message` renders as `ErrorText` above rows; a fetch error with no cached rows shows the error alone, never a false empty state.
-- Rows: `ListRow` with `PrescriptionStatusBadge { status }`, meta `{prescription_status_label} · {format_date(created_at)}` plus `No. {rx_number}` when present (`main.rs:5612-5623`). Status labels come from `ui/format.rs:97-106` (`Borrador`, `Firmada`, `Reemplazada`, `Anulada`, `Provisional`, `Desconocido` fallback). The `pending_sync` view adds a Cream `Badge` `Provisional · PENDIENTE DE SINCRONIZACIÓN`.
-- Actions: `Abrir` is a Secondary `ButtonLink` to `Route::PrescriptionDetail { id }` on every row. `Descargar PDF` and `Imprimir` are Secondary `LinkAction`s to `/api/prescriptions/{id}/pdf` (print with `target="_blank"`, `rel="noopener noreferrer"`) rendered only for `signed`/`superseded`/`voided`. The header Primary `Nueva receta` links to `Route::PrescriptionNew { patient_id: None, template_id: None }` and paints only when `profile.can_create_prescriptions()`.
-- Expired-offline guard is shipped: `is_expired` (`main.rs:5510-5532`) is true only for a server-backed final row older than `clinic.retention_days` while desktop is offline and not in a local view; expired rows render disabled PDF/print anchors (`aria-disabled`, `tabindex="-1"`) plus `HintText` `Requiere conexión para regenerar esta receta.`; `Abrir` stays enabled. Unsynced rows are never treated as expired.
-- Sync errors: a non-empty `failed_rows` renders `SectionCard` `Errores de sincronización` with one actionless `ListRow` per entry (`operation` title, `lastError` meta), independent of the record slot.
-
-Resolved gap:
-
-- Doctor-own scope is now enforced server-side: `service::list_prescriptions` (`persona-sanus/src/service.rs:3306-3320`) passes the actor's doctor id as `doctor_filter` for `Role::Doctor` and `None` otherwise, so a Doctor receives only their own clinic rows. The former §4.2 divergence is closed; no client-side filter is used or needed. The §4.2 bullet's shipped-divergence wording is historical and the code now matches the §2.1 matrix.
-
-Recorded as intended: the detail read stays clinic-wide (`service::get_prescription`) — the §2 matrix (`PrescriptionDetail.md` row 52) grants non-owner doctors a read view, so only signing and transitions are owner-scoped.
-
-Verification commands, from the repo root; none is recorded here as executed:
-
-```sh
-cd persona-sanus && cargo check
-dx build --release --fullstack
-caveman-blocks run persona-smoke --dir persona-sanus --port 8091
-python3 .blocks/markdown-table-check.py --path context/screens/done/Prescriptions.md --strict
-```
-
-The smoke script covers `/prescriptions` for an authenticated actor; the pending and failed desktop views need a browser or the desktop probe because they read the local cache. A doctor role pass must show the intended own-scope behavior only after the service gap above closes; today it shows the clinic-wide list, and this spec must not claim otherwise.
-
-- Do not add: a route or endpoint beyond `/prescriptions` and the existing `GET /api/prescriptions/:id/pdf`; any query parameter for patient, date, or the selected status; a sign, void, supersede, edit, delete, reorder, share, LLM, or template control; a second Primary; PDF/print for drafts, provisional rows, failed rows, or unknown statuses; a stored PDF, a PDF preview, an A4 sheet, a QR, a document thumbnail, a patient photo, or a signature/stamp asset; billing, price, trial, plan, entitlement, invoice, or `sync_locked` copy; rich text, a formatting toolbar, `contenteditable`, or a WYSIWYG editor; a sort, result count, pagination, infinite scroll, bulk action, or saved filter; a success toast; a doctor/owner filter or a client-side clinic filter; a synthetic row for an evicted cache entry; or a new field, table, column, role, permission, or API argument.
+- Do not add lifecycle mutations, draft PDF controls, a second primary, document thumbnails or QR, end-user billing, rich text, synthetic evicted rows, client-side clinic authorization, or new endpoints here.
 
 ## 8. Spec references
 
@@ -364,5 +338,6 @@ The smoke script covers `/prescriptions` for an authenticated actor; the pending
 | `specs/done/16-P-ui-forms-feedback-and-layout.md` | `16-P` supplies `PageShell`, `PageHeader`, `FilterBar`, `SearchField`, `SelectField`, `TextField`, `ListRow`, `Badge`, `SectionCard`, `LoadingState`, `EmptyState`, and `ErrorText`, the list filter and result surface. |
 | `specs/done/18-R-ui-domain-and-billing.md` | `18-R` builds `PrescriptionStatusBadge`, the badge each row renders. |
 | `specs/done/23-W-ui-prescriptions.md` | `23-W` adopts `Prescriptions`: `FilterBar` filters, the `loaded` gate, one Primary `Nueva receta`. |
+| `specs/done/68-BP-online-first-prescriptions.md` | Separates draft sync from lifecycle and retains read-only authorized issued history offline. |
 | `specs/done/25-Y-ui-legacy-css-cleanup-and-docs.md` | `25-Y` removes legacy page-ID selectors so the adopted list runs only on `.ui-*` classes. |
 

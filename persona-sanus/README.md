@@ -1,6 +1,6 @@
 # persona-sanus
 
-intermed.ec: Dioxus fullstack prescription app (Ecuador, `es-EC`) with app-owned email/password authentication in a single process, backed by a single SQLite database (`app.db`) through Diesel, plus a desktop offline client.
+intermed.ec: online-first Dioxus prescription app for Ecuador (`es-EC`). The fullstack server runs in one process with app-owned authentication and SQLite (`app.db`) through Diesel. Desktop supports offline drafts and viewing of synced issued prescriptions.
 
 The public product name is exactly `intermed.ec`; `persona-sanus` remains the project, crate, executable, directory, and deployment service name. Existing `PERSONA_*` environment variables, `persona_session` cookie, storage keys, device identity, and local data paths keep their names, including any existing `PersonaSanus` app-data directory. No cache, outbox, or authentication data migration is required by branding.
 
@@ -13,7 +13,7 @@ persona-sanus/
 ├─ src/
 │  ├─ main.rs          # Entry point: Dioxus UI + fullstack server `main`, routes
 │  ├─ api.rs           # Typed REST client for the app pages
-│  ├─ api_server.rs    # `/api/*` handlers (patients, templates, prescriptions, assets, clinic, settings, devices, audit, rx)
+│  ├─ api_server.rs    # `/api/*` handlers (patients, templates, prescriptions, assets, clinic, settings, devices, audit)
 │  ├─ assets.rs        # S3/MinIO client, image validation, signed URLs
 │  ├─ auth.rs          # Browser client for the auth API
 │  ├─ auth_server.rs   # Argon2 password hashing, opaque sessions, MFA, auth handlers
@@ -29,7 +29,7 @@ persona-sanus/
 │  ├─ schema.rs        # Diesel table definitions
 │  ├─ server.rs        # Server-only: axum router = Dioxus app + API routes, CORS, security headers
 │  ├─ service.rs       # Authorized service layer (roles, clinic scoping, audit)
-│  ├─ sync_server.rs   # `/api/sync/*`: outbox drain + SSE push
+│  ├─ sync_server.rs   # `/api/sync/*`: cursor and SSE change notifications
 │  ├─ ui/              # Shared design-token UI primitives
 │  ├─ update.rs        # Desktop update check, manifest verification, staged apply + rollback
 │  └─ verify_server.rs # Public `/api/verify/:code`, per-IP limiter
@@ -57,6 +57,8 @@ cargo run --no-default-features --features desktop
 ```
 
 Desktop embeds `assets/main.css` at compile time, using the same styling and responsive breakpoints as web without a separately staged CSS file. Rebuild the desktop client after changing the stylesheet. Set `PERSONA_SERVER_ORIGIN` when the API is not at `http://127.0.0.1:8080`.
+
+A doctor issues only while online. The server assigns the next clinic number and verification code without any setup. Desktop can edit eligible drafts offline and sync them without issuing. Offline draft preview and print show **BORRADOR — NO EMITIDO** and text-only QR, logo, and image placeholders. Synced issued records remain viewable offline within the cache window with frozen content and original verification data.
 
 ### Serve over the network
 
@@ -98,7 +100,7 @@ Product and operations documentation lives in the repository root: the runbook i
 - **`/dev/db`**: debug-only SQLite browser (see above); never shipped in release.
 - **Backups**: encrypted daily `VACUUM INTO` snapshot plus MinIO `mc mirror`, scheduled by `src/jobs.rs`; failures are recorded in `audit_log` (`backup_daily`). Restore, key custody, and known backup gaps: [context/runbook.md](../context/runbook.md) §2–§3.
 - **Retention**: export-first trim after `data_grace_ends_at` (on in v1, `RETENTION_TRIM_ENABLED=true`), export at `/settings/clinic`; prerequisites in [context/runbook.md](../context/runbook.md) §5.
-- **Sync**: `/api/sync/state` and `/api/sync/events` (SSE) drain the desktop outbox with idempotent `client_id`.
+- **Sync**: `/api/sync/state` and `/api/sync/events` (SSE) notify desktop of changes. Desktop replays eligible draft writes through authorized REST calls and downloads authorized issued records for offline viewing. Draft sync is not issuance.
 - **Public verification**: `/verify/:code` (UI) and `/api/verify/:code`, rate-limited per IP, no PHI.
 - **Auto-update**: desktop installs check the ed25519-signed manifest from `GET /api/updates/manifest` (`UPDATE_MANIFEST_URL`); staging, rollout, and rollback semantics in [context/runbook.md](../context/runbook.md) §6.
 
@@ -107,7 +109,7 @@ Environment variables (all optional in development; the full table with scopes a
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URL` | `sqlite://app.db` | SQLite database path |
-| `PERSONA_ENV` | unset (Compose: `development`) | Exact `staging` enables the shared synthetic administrator; all other values deny that reserved account |
+| `PERSONA_ENV` | unset (Compose: `development`) | Exact `development` or `staging` enables the shared synthetic administrator; all other values deny that reserved account |
 | `PERSONA_COOKIE_SECURE` | `false` | Set to `true` behind HTTPS so the session cookie gets `Secure` |
 | `IP` / `PORT` | `127.0.0.1` / `8080` | Bind address (Compose and the image set `IP=0.0.0.0`) |
 | `PUBLIC_BASE_URL` | `http://127.0.0.1:8080` fallback | Absolute base for QR/verification links; must be overridden in production |
@@ -127,11 +129,11 @@ Object storage (`ASSETS_*`) is required for image features (clinic library, temp
 
 ### Issued-document history and privacy
 
-Issued snapshots contain private clinical data: resolved patient, prescriber and clinic values, ordered medications, issue time and number, and pinned document, theme and asset identities. Treat server backups, desktop databases and queued sign operations as clinical records. Keep TLS, encrypted server volumes and desktop FileVault/BitLocker enabled. Snapshots are not public verification payloads; QR codes remain opaque and contain no patient data. Image bytes remain in private asset storage or the desktop asset cache, not in sign-operation payloads.
+Issued snapshots contain private clinical data: resolved patient, prescriber and clinic values, ordered medications, issue time and number, and pinned document, theme and asset identities. Protect server backups, desktop databases and draft outboxes as clinical records. Keep TLS, encrypted server volumes and desktop FileVault/BitLocker enabled. Snapshots are not public verification payloads; QR codes remain opaque and contain no patient data. Image bytes remain in private object storage or the desktop asset cache.
 
 Draft previews use current data. Issued reprints must use the frozen issuance inputs; voiding or superseding changes lifecycle status, not historical clinical content. Regeneration does not promise byte-identical PDFs or a digital signature. The doctor signs paper.
 
-Pre-snapshot issued records cannot be recovered faithfully from current patient, doctor, clinic or template values. Their record data and verification remain available, but faithful PDF regeneration is unavailable. Preserve any original paper or independently saved PDF through the clinic's authorized records process. Do not label a newly assembled document as the original. Pending legacy desktop work must remain stored for explicit resolution; do not delete the outbox, edit its clinical payload, or rebuild issuance inputs from today's cache.
+For the development-only 68-BP cutover, use an unused `DATABASE_URL` and a separate empty `PERSONA_LOCAL_DATA_DIR` with synthetic data. Pre-cutover prescriptions and pending issuance work are not inputs to the new model. Leave existing stores alone unless they have been explicitly identified as disposable; normal startup must not reset them. Never reconstruct an original issued document from current patient, doctor, clinic or template values.
 
 ## Run with Docker Compose
 
@@ -145,16 +147,16 @@ Starts the fullstack app on port 8080 with SQLite persisted in the `persona-data
 
 Production: copy the root `.env.example` to `.env`, set `PERSONA_ENV=production` with an HTTPS `PUBLIC_BASE_URL`, `PERSONA_COOKIE_SECURE=true`, and a browser-reachable `ASSETS_PUBLIC_ENDPOINT`, then terminate TLS in front of the app and route the public host through the proxy. The release server refuses to start when those values are missing, loopback, or insecure under `PERSONA_ENV=production`; the localhost defaults only apply to local development.
 
-Staging inspection: set `PERSONA_ENV=staging` in a separate, synthetic-data-only deployment. Startup provisions `admin@admin.com` / `admin` with full Administrator permissions in its own empty **Staging Demo Clinic**. This shared account alone uses password-only access; ordinary administrators and doctors still require MFA. Existing seed data and changed passwords survive restarts without resetting. An unrelated account using that email or a malformed reserved seed aborts startup with a conflict; resolve it operationally rather than overwriting the account. Unset, `development`, `production`, and unknown environment values deny the reserved account and its existing sessions. Never enable staging against production or patient data.
+Development and staging inspection: set `PERSONA_ENV=development` or `PERSONA_ENV=staging` in a separate, synthetic-data-only environment. Compose defaults to `development`. Startup provisions `admin@admin.com` / `admin` with full Administrator permissions in its own empty **Staging Demo Clinic**. This shared account alone uses password-only access; ordinary administrators and doctors still require MFA. Existing seed data and changed passwords survive restarts without resetting. An unrelated account using that email or a malformed reserved seed aborts startup with a conflict; resolve it operationally rather than overwriting the account. Unset, `production`, and unknown environment values deny the reserved account and its existing sessions. Never enable this account against production or patient data.
 
 ## Offline draft conflicts
 
-Draft edits use server-issued revisions. Desktop keeps the acknowledged base, ordered pending operations and local content across reconnects and restarts. An older client or legacy queue without a trustworthy base requires review rather than silently overwriting another version. Upgrade the server and clients together; older mutation requests without an expected revision are rejected.
+Draft edits use server-issued revisions. Desktop keeps the acknowledged base, ordered pending operations and local content across reconnects and restarts. If the server and desktop draft diverge, review the differences instead of overwriting either version. Test 68-BP with matching server and desktop builds and fresh development stores.
 
 If an older upload already created a different server identity before acknowledgment was lost, neither record is overwritten. Review both versions and use **Copiar cambios a un nuevo borrador** to recover intended changes under a fresh identity.
 
 Open **Recetas** and choose **Revisar conflicto**. Compare the complete local and server versions, including medication order and removed medications. **Aplicar versión local** submits the complete local draft against the displayed server revision. **Usar versión del servidor** requires confirmation before retiring superseded pending edits. **Cancelar** preserves both versions. If the server changes again, review the new conflict and choose again. A network interruption preserves the pending choice for a safe retry.
 
-An issued, voided or superseded server prescription always remains authoritative. Unsent edits and provisional issuance inputs remain a private, non-authoritative recovery copy, not an issued document or active QR. **Copiar cambios a un nuevo borrador** creates a fresh unsigned draft through the normal authorization rules. Review and sign explicitly; previous queued signatures are not automatically applied to a chosen version. Consumed provisional numbers are not reused.
+An issued, voided or superseded server prescription remains authoritative. Unsent draft changes stay private and unissued. **Copiar cambios a un nuevo borrador** creates a fresh unsigned draft through the normal authorization rules. Sync it, review it, then issue it explicitly online; there is no queued issuance.
 
 Conflict and recovery copies remain in private desktop storage and are not removed by normal cache retention. The existing FileVault/BitLocker and session requirements still apply. Do not delete the local database or outbox to resolve a conflict.

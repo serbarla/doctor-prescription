@@ -58,8 +58,6 @@ pub fn PrescriptionStatusBadge(status: String) -> Element {
         "signed" => (BadgeTone::Mint, "Firmada"),
         "superseded" => (BadgeTone::Cream, "Reemplazada"),
         "voided" => (BadgeTone::Blossom, "Anulada"),
-        "pending_sync" => (BadgeTone::Cream, "Provisional"),
-        "failed" => (BadgeTone::Blossom, "Error de sincronización"),
         _ => (BadgeTone::Neutral, "Desconocido"),
     };
     rsx! {
@@ -101,41 +99,6 @@ pub fn DeviceStatusBadge(revoked: bool) -> Element {
     } else {
         rsx! {
             Badge { tone: BadgeTone::Mint, "Activo" }
-        }
-    }
-}
-
-#[component]
-pub fn RxBlockIndicator(
-    status: Option<api::RxBlockStatus>,
-    #[props(default)] allocating: bool,
-    on_allocate: EventHandler<MouseEvent>,
-) -> Element {
-    let Some(status) = status else {
-        return rsx! {};
-    };
-    let can_reserve = !status.active || status.exhausted;
-    rsx! {
-        div { class: "ui-rx-block",
-            {match status.active {
-                false => rsx! {
-                    span { "Sin bloque de números activo." }
-                },
-                true => rsx! {
-                    span { "Números disponibles: {status.remaining} de {status.limit}" }
-                },
-            }}
-            if status.active && status.exhausted {
-                span { "Bloque agotado. Reserva otro antes de firmar." }
-            }
-            if can_reserve {
-                Button {
-                    variant: ButtonVariant::Secondary,
-                    disabled: allocating,
-                    onclick: move |event| on_allocate.call(event),
-                    "Reservar bloque"
-                }
-            }
         }
     }
 }

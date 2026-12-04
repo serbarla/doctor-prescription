@@ -20,8 +20,6 @@ pub struct ClinicSummary {
     #[serde(default)]
     pub llm_url_template: Option<String>,
     #[serde(default)]
-    pub rx_block_size: Option<i64>,
-    #[serde(default)]
     pub retention_days: Option<i64>,
 }
 
@@ -167,7 +165,6 @@ pub struct IssuedSnapshot {
     pub actor_id: String,
     pub device_id: String,
     pub template_version_id: String,
-    pub rx_block_id: String,
     pub rx_number: i32,
     pub issued_at: String,
     pub doc_json: String,
@@ -188,8 +185,9 @@ impl IssuedSnapshot {
         let hash = |value: &str| format!("{:x}", Sha256::digest(value.as_bytes()));
         if self.version != 1 || self.rx_number < 1
             || [&self.prescription_id, &self.client_id, &self.clinic_id, &self.patient_id,
-                &self.doctor_id, &self.actor_id, &self.device_id, &self.template_version_id, &self.rx_block_id]
+                &self.doctor_id, &self.actor_id, &self.template_version_id]
                 .iter().any(|value| value.trim().is_empty() || value.len() > 200)
+            || self.device_id.len() > 200
             || self.doc_sha256 != hash(&self.doc_json)
             || self.theme_sha256 != hash(self.theme.as_deref().unwrap_or(""))
             || self.variables.len() != crate::forms::TEMPLATE_VARIABLES.len()
@@ -248,7 +246,6 @@ pub struct Prescription {
     #[serde(default)]
     pub revision: Option<i64>,
     pub rx_number: Option<i32>,
-    pub rx_block_id: Option<String>,
     pub diagnosis: Option<String>,
     pub validity: Option<String>,
     pub recetario_type: Option<String>,
@@ -274,20 +271,6 @@ pub struct Prescription {
 #[derive(Debug, Deserialize)]
 struct PrescriptionsResponse {
     prescriptions: Vec<Prescription>,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RxBlockStatus {
-    pub active: bool,
-    pub block_id: Option<String>,
-    pub start_number: Option<i32>,
-    pub end_number: Option<i32>,
-    pub consumed: Option<i32>,
-    pub remaining: i32,
-    pub limit: i32,
-    pub exhausted: bool,
-    pub device_id: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -364,7 +347,6 @@ pub struct PrescriptionPreview {
     pub rx_number: Option<i32>,
     pub verification_code: Option<String>,
     pub issued_at: String,
-    pub provisional: bool,
     pub doc_json: String,
     pub margin_mm: u32,
     pub variables: Vec<PreviewVariable>,
@@ -491,13 +473,13 @@ pub async fn sign_prescription(
     id: &str,
     acknowledge_warnings: bool,
     expected_revision: Option<i64>,
-) -> Result<Prescription, String> {
-    let value = post_json(
+) -> Result<Prescription, crate::http::RequestError> {
+    let value = crate::http::post_json_typed(
         &format!("/api/prescriptions/{id}/sign"),
         json!({ "acknowledgeWarnings": acknowledge_warnings, "expectedRevision": expected_revision }),
     )
     .await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer la receta firmada.".to_owned())
+    decode_prescription(value)
 }
 
 
@@ -510,71 +492,24 @@ pub async fn void_prescription(id: &str, reason: &str) -> Result<Prescription, S
     serde_json::from_value(value).map_err(|_| "No se pudo leer la receta.".to_owned())
 }
 
-pub async fn supersede_prescription(id: &str) -> Result<Prescription, String> {
-    let value = post_json(
+pub async fn supersede_prescription(
+    id: &str,
+    client_id: &str,
+    acknowledge_warnings: bool,
+    expected_revision: Option<i64>,
+) -> Result<Prescription, crate::http::RequestError> {
+    let value = crate::http::post_json_typed(
         &format!("/api/prescriptions/{id}/supersede"),
-        json!({ "clientId": uuid_like() }),
+        json!({
+            "clientId": client_id,
+            "acknowledgeWarnings": acknowledge_warnings,
+            "expectedRevision": expected_revision,
+        }),
     )
     .await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer la corrección.".to_owned())
+    decode_prescription(value)
 }
 
-
-fn uuid_like() -> String {
-    format!(
-        "{}-{}-{}-{}",
-        timestamp_part(),
-        random_part(),
-        random_part(),
-        random_part()
-    )
-}
-
-fn timestamp_part() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_millis())
-        .unwrap_or(0);
-    format!("{millis:016x}")
-}
-
-fn random_part() -> String {
-    use std::cell::Cell;
-    thread_local! {
-        static SEED: Cell<u64> = const { Cell::new(0x9e3779b97f4a7c15) };
-    }
-    SEED.with(|seed| {
-        let mut value = seed.get();
-        value ^= value << 13;
-        value ^= value >> 7;
-        value ^= value << 17;
-        seed.set(value);
-        format!("{:08x}", value as u32)
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct RxBlockInfo {
-    pub id: String,
-    pub device_id: String,
-    pub start_number: i64,
-    pub end_number: i64,
-    pub consumed: i64,
-    pub status: String,
-    pub allocated_at: String,
-}
-
-pub async fn allocate_rx_block() -> Result<RxBlockInfo, String> {
-    let value = post_json("/api/rx/blocks", json!({})).await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer el bloque de números.".to_owned())
-}
-
-pub async fn fetch_rx_block_status() -> Result<RxBlockStatus, String> {
-    let value = get_json("/api/rx/block-status").await?;
-    serde_json::from_value(value).map_err(|_| "No se pudo leer el bloque de números.".to_owned())
-}
 #[cfg(feature = "desktop")]
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -594,8 +529,6 @@ pub struct SyncState {
     pub cursor: i64,
     #[serde(default)]
     pub events: Vec<SyncEvent>,
-    #[serde(default)]
-    pub rx_block: Option<RxBlockStatus>,
 }
 
 #[cfg(feature = "desktop")]

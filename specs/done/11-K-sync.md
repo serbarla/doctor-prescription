@@ -1,5 +1,7 @@
 # Spec 11 — Phase K: Sync
 
+> Historical spec. [68-BP](68-BP-online-first-prescriptions.md) supersedes offline signature replay, block reconciliation and provisional-to-final issuance on reconnect.
+
 - Source: `context/PRD.md` §5.5 (FR-041–043), §4 flow 2, D-11; `context/architecture.md` §9 (offline sync contract), §17 risk 5; `context/database-design.md` §6 (idempotency, block validation), §7.
 - Depends on: 03-C, 04-D, 05-E, 07-G, 10-J.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.

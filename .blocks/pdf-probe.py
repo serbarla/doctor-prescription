@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 # /// block
 # name = "pdf-probe"
-# summary = "Probe GET /api/prescriptions/:id/pdf: PDF magic, A4 MediaBox, filename, QR payload, draft 422; --hvq uses persona-probe --flow hvq and checks landscape MediaBox plus HVQ text."
+# summary = "Check issued A4 PDFs, filename, QR verification, draft refusal, and optional HVQ text."
 # effects = "network"
 # example = ["--base", "http://127.0.0.1:8080"]
-# matches = ['/api/prescriptions', '/api/prescriptions/:id/pdf', '/api/prescriptions/:id/preview']
+# matches = ['/api/prescriptions', '/api/prescriptions/:id/pdf', '/api/pdf/config', '/api/verify/:code']
 #
 # [returns]
 # keys = ["ok", "checks", "base", "prescription_id", "code", "qr_payload", "extracted_text"]
-# doc = "checks maps probe names to booleans; composes persona-probe --flow rx (or --flow hvq with --hvq) as a subprocess and reuses the doctor session. pdf checks: signed_pdf 200, application/pdf, %PDF- magic, A4 MediaBox floats within 1 pt of 595.28x841.89 (or landscape 841.89x595.28 with --hvq), RFC 5987 filename, and the embedded QR bitmap decodes to {base}/verify/{code}. draft_rejected expects 422 on the draft created for the probe. --hvq additionally checks hvq_landscape_media_box and hvq_text_* for MEDICACIÓN, INDICACIONES, CANTIDAD (EN, 40 (CUARENTA), Observación:, VIGENCIA, checkbox glyph, DATOS DEL PRESCRIPTOR, RECEPCIÓN via ToUnicode CMap text extraction."
+# doc = "Composes persona-probe --flow rx (or --flow hvq), then checks issued PDF headers, A4 MediaBox, filename and the independently decoded QR's exact public URL and verification result. A saved and replayed draft remains unissued and returns 422 from the issued PDF route. --hvq additionally checks the landscape MediaBox and extracts HVQ text via ToUnicode CMaps."
 #
 # [params]
 # base = { type = "str", required = true, help = "server origin, e.g. http://127.0.0.1:8080" }
 # email = { type = "str", default = "probe-rx-doctor@example.com", help = "doctor account created by persona-probe --flow rx" }
 # password = { type = "str", default = "ProbePass123!", help = "password shared by the probe accounts" }
 # hvq = { type = "bool", default = false, help = "HVQ mode: compose persona-probe --flow hvq and assert landscape MediaBox plus HVQ text" }
+# qr-attempts = { type = "int", default = 10, min = 1, max = 10, help = "maximum QR version tested by the independent decoder" }
 #
 # [provenance]
 # created = "2026-11-12"
@@ -23,6 +24,7 @@
 """Probe the prescription PDF route and print one small JSON verdict."""
 import argparse
 import http.cookiejar
+import importlib.util
 import json
 import re
 import subprocess
@@ -32,6 +34,7 @@ import urllib.parse
 import urllib.request
 import uuid
 import zlib
+from pathlib import Path
 
 A4_WIDTH = 595.28
 A4_HEIGHT = 841.89
@@ -112,50 +115,12 @@ def post_json(base, path, jar, payload):
     except OSError:
         return None, {}
 
-import base64
-import hashlib
-import hmac
-import time
-
-MFA_SECRETS_PATH = "/tmp/persona-probe-mfa-secrets.json"
-
-
-def totp_code(secret):
-    """Compute the current TOTP code for a base32 secret with stdlib only."""
-    key = base64.b32decode(secret.upper() + "=" * (-len(secret) % 8))
-    counter = int(time.time()) // 30
-    digest = hmac.new(key, counter.to_bytes(8, "big"), hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    value = int.from_bytes(digest[offset:offset + 4], "big") & 0x7FFFFFFF
-    return f"{value % 1000000:06d}"
-
-
-def complete_mfa(base, jar, email, ticket):
-    """Complete MFA with the secret persona-probe stored; True on a session."""
-    try:
-        with open(MFA_SECRETS_PATH) as handle:
-            secret = json.load(handle).get(email, "")
-    except (OSError, ValueError):
-        return False
-    if not secret or not ticket:
-        return False
-    status, _ = post_json(
-        base, "/api/auth/mfa/verify", jar,
-        {"ticket": ticket, "code": totp_code(secret)},
-    )
-    return status == 200
-
-
 def sign_in(base, email, password):
-    """Return a signed-in cookie jar for the doctor account, or None."""
+    spec = importlib.util.spec_from_file_location("persona_probe", Path(__file__).with_name("persona-probe.py"))
+    persona = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(persona)
     jar = http.cookiejar.CookieJar()
-    status, data = post_json(
-        base, "/api/auth/sign-in/email", jar,
-        {"email": email, "password": password, "rememberMe": True},
-    )
-    if status == 200 and data.get("mfaRequired"):
-        return jar if complete_mfa(base, jar, email, data.get("mfaTicket", "")) else None
-    return jar if status == 200 else None
+    return jar if persona.signin_with_mfa(base, jar, email, password) else None
 
 
 def header_value(headers, name):
@@ -659,23 +624,34 @@ def decode_qr(header, stream, expected, attempts):
     return ""
 
 
+def issued_qr_payload(pdf, expected, attempts):
+    for header, stream in image_objects(pdf):
+        payload = decode_qr(header, stream, expected, attempts)
+        if payload:
+            return payload
+    return ""
+
+
 def draft_status(base, jar, template_id, patient_id):
-    """Create a draft and return the PDF route status for it."""
     status, template = open_json(base, f"/api/templates/{template_id}", jar)
     version_id = template.get("currentVersionId")
     if not version_id or not patient_id or status != 200:
-        return None
-    status, draft = post_json(
-        base, "/api/prescriptions", jar,
-        {
-            "patientId": patient_id,
-            "templateVersionId": version_id,
-            "clientId": f"pdf-probe-{uuid.uuid4().hex}",
-        },
-    )
+        return False, None
+    payload = {
+        "patientId": patient_id,
+        "templateVersionId": version_id,
+        "clientId": f"pdf-probe-{uuid.uuid4().hex}",
+    }
+    status, draft = post_json(base, "/api/prescriptions", jar, payload)
     if status != 200 or not draft.get("id"):
-        return None
-    return open_url(base, f"/api/prescriptions/{draft['id']}/pdf", jar)[0]
+        return False, None
+    status, replay = post_json(base, "/api/prescriptions", jar, payload)
+    unissued = (
+        status == 200 and replay == draft and draft.get("status") == "draft"
+        and all(draft.get(field) is None for field in ("rxNumber", "signedAt", "verification"))
+    )
+    pdf_status, _, _ = open_url(base, f"/api/prescriptions/{draft['id']}/pdf", jar)
+    return unissued, pdf_status
 
 
 def open_json(base, path, jar):
@@ -747,20 +723,24 @@ def probe(base, email, password, attempts, hvq=False):
         and re.search(r"filename=\"[^\"]+\"", disposition)
         and re.search(r"-receta-\d{2}-\d{2}-\d{4}-[^/\"]+\.pdf", disposition)
     )
-    expected = f"{base}/verify/{code}"
-    payload = ""
-    for header, stream in image_objects(pdf):
-        payload = decode_qr(header, stream, expected, attempts)
-        if payload:
-            break
-    checks["qr_payload"] = bool(payload) and (
-        urllib.parse.urlsplit(payload).path == f"/verify/{code}"
+    config_status, config = open_json(base, "/api/pdf/config", jar)
+    public_base = config.get("publicBaseUrl")
+    expected = f"{public_base}/verify/{code}"
+    payload = issued_qr_payload(pdf, expected, attempts)
+    checks["qr_payload"] = config_status == 200 and bool(public_base) and payload == expected
+    status, verified = open_json(
+        base, f"/api/verify/{urllib.parse.quote(code, safe='')}", http.cookiejar.CookieJar()
+    )
+    checks["qr_verification"] = (
+        checks["qr_payload"] and status == 200
+        and verified.get("status") == ("valid" if hvq else "superseded")
+        and verified.get("rxNumber") == verdict.get("rx_number")
     )
 
-    draft = draft_status(
+    checks["draft_unissued_replay"], draft_pdf_status = draft_status(
         base, jar, verdict.get("template_id"), verdict.get("patient_id")
     )
-    checks["draft_rejected"] = draft == 422
+    checks["draft_rejected"] = draft_pdf_status == 422
 
     text = extract_pdf_text(pdf)
     if hvq:

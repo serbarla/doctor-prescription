@@ -60,6 +60,8 @@ Desktop embeds `assets/main.css` at compile time, using the same styling and res
 
 A doctor issues only while online. The server assigns the next clinic number and verification code without any setup. Desktop can edit eligible drafts offline and sync them without issuing. Offline draft preview and print show **BORRADOR — NO EMITIDO** and text-only QR, logo, and image placeholders. Synced issued records remain viewable offline within the cache window with frozen content and original verification data.
 
+**Known desktop build warning:** Dioxus desktop's Cocoa dependency pulls in `block 0.1.6`, which Cargo flags as future-incompatible. When updating Dioxus desktop, its Cocoa dependencies, or the Rust toolchain, rerun `cargo check --no-default-features --features desktop --tests` from `persona-sanus/`. If Cargo still reports the warning, inspect it with `cargo report future-incompatibilities` and adopt a reviewed upstream fix when available. See [closed spec 63-BK](../specs/closed/63-BK-compiler-warnings.md).
+
 ### Serve over the network
 
 Bind `dx serve` to a non-loopback address to reach it from another device (for example, a Tailscale interface):

@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 
 use super::*;
 use crate::api;
+use crate::brand_assets;
 use crate::Route;
 
 const SAMPLE_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
@@ -370,21 +371,21 @@ pub fn DevUiGallery() -> Element {
                     div { class: "ui-gallery-grid",
                         {frame("intermed.ec · color", rsx! {
                             div { class: "ui-brand-surface ui-brand-surface--cream",
-                                img { class: "ui-brand-artwork", src: asset!("/assets/logo-intermed-transparent-color.svg"), alt: "intermed.ec · versión a color" }
+                                img { class: "ui-brand-artwork", src: brand_assets::COLOR.as_str(), alt: "intermed.ec · versión a color" }
                             }
                         })}
                         {frame("intermed.ec · negro", rsx! {
                             div { class: "ui-brand-surface",
-                                img { class: "ui-brand-artwork", src: asset!("/assets/logo-intermed-transparent-black.svg"), alt: "intermed.ec · versión negra" }
+                                img { class: "ui-brand-artwork", src: brand_assets::BLACK.as_str(), alt: "intermed.ec · versión negra" }
                             }
                         })}
                         {frame("intermed.ec · blanco", rsx! {
                             div { class: "ui-brand-surface ui-brand-surface--dark",
-                                img { class: "ui-brand-artwork", src: asset!("/assets/logo-intermed-transparent-white.svg"), alt: "intermed.ec · versión blanca" }
+                                img { class: "ui-brand-artwork", src: brand_assets::WHITE.as_str(), alt: "intermed.ec · versión blanca" }
                             }
                         })}
                         {frame("intermed.ec · splash", rsx! {
-                            img { class: "ui-brand-splash", src: asset!("/assets/intermed-cream-splash-colored.svg"), alt: "intermed.ec · ilustración de bienvenida" }
+                            img { class: "ui-brand-splash", src: brand_assets::SPLASH.as_str(), alt: "intermed.ec · ilustración de bienvenida" }
                         })}
                     }
                     {frame("TrustLogoStrip", rsx! {

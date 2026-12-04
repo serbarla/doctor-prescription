@@ -41,12 +41,15 @@ fn page_image(bytes: &[u8], index: usize) -> Result<(String, usize), String> {
     Ok((format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(png)), pages.len()))
 }
 
-async fn acquire_using<L, R, F>(local: L, remote: R) -> Result<(Vec<u8>, String), String>
+async fn acquire_using<L, R, F>(online: bool, local: L, remote: R) -> Result<(Vec<u8>, String), String>
 where
     L: FnOnce() -> Result<(Vec<u8>, String), String>,
     R: FnOnce() -> F,
     F: Future<Output = Result<(Vec<u8>, String), crate::http::RequestError>>,
 {
+    if !online {
+        return local();
+    }
     match remote().await {
         Ok(document) => Ok(document),
         Err(crate::http::RequestError::Network(_)) => local(),
@@ -54,11 +57,11 @@ where
     }
 }
 
-async fn acquire(id: &str, draft: Option<&crate::pdf::PdfInput>) -> Result<(Vec<u8>, String), String> {
+async fn acquire(id: &str, draft: Option<&crate::pdf::PdfInput>, online: bool) -> Result<(Vec<u8>, String), String> {
     if let Some(input) = draft {
         return Ok((crate::pdf::render(input)?, "Borrador-receta.pdf".to_owned()));
     }
-    acquire_using(|| {
+    acquire_using(online, || {
         let mut conn = crate::desktop_local::open_local_db()?;
         let (input, filename) = crate::desktop_local::offline_pdf_action_input(&mut conn, id)?;
         Ok((crate::pdf::render(&input)?, filename))
@@ -111,6 +114,7 @@ fn native_print(bytes: &[u8]) -> Result<PrintOutcome, String> {
 
 #[component]
 pub(crate) fn DesktopPdfActions(id: String, #[props(default)] draft: Option<crate::pdf::PdfInput>) -> Element {
+    let sync = use_context::<Signal<crate::ui::SyncStatus>>();
     let mut message = use_signal(String::new);
     let mut hint = use_signal(String::new);
     let mut viewer = use_signal(|| None::<Viewer>);
@@ -118,10 +122,11 @@ pub(crate) fn DesktopPdfActions(id: String, #[props(default)] draft: Option<crat
     let dispatch = move |action: Action| {
         let id = id.clone();
         let draft = draft.clone();
+        let online = sync.peek().online;
         spawn(async move {
             message.set(String::new());
             hint.set(String::new());
-            let (bytes, filename) = match acquire(&id, draft.as_deref()).await {
+            let (bytes, filename) = match acquire(&id, draft.as_deref(), online).await {
                 Ok(document) => document,
                 Err(error) => { message.set(error); return; }
             };
@@ -190,20 +195,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn online_first_prescriptions_issued_pdf_cannot_bypass_server_refusal() {
+    async fn offline_pdf_actions_online_first_prescriptions_issued_pdf_cannot_bypass_server_refusal() {
         let local = || -> Result<(Vec<u8>, String), String> { panic!("authorization refusal must not open the cache") };
         let remote = || async { Err(crate::http::RequestError::Response("Acceso denegado".to_owned())) };
-        assert_eq!(acquire_using(local, remote).await.unwrap_err(), "Acceso denegado");
+        assert_eq!(acquire_using(true, local, remote).await.unwrap_err(), "Acceso denegado");
         let local = || -> Result<(Vec<u8>, String), String> { panic!("online regeneration must use the server") };
         let remote = || async { Ok((b"server PDF".to_vec(), "server.pdf".to_owned())) };
-        assert_eq!(acquire_using(local, remote).await.unwrap().0, b"server PDF");
+        assert_eq!(acquire_using(true, local, remote).await.unwrap().0, b"server PDF");
         let local = || Ok((b"cached PDF".to_vec(), "local.pdf".to_owned()));
         let remote = || async { Err(crate::http::RequestError::Network("disconnected".to_owned())) };
-        assert_eq!(acquire_using(local, remote).await.unwrap().0, b"cached PDF");
+        assert_eq!(acquire_using(true, local, remote).await.unwrap().0, b"cached PDF");
     }
 
     #[tokio::test]
-    async fn online_first_prescriptions_draft_action_renders_without_issued_cache_or_route() {
+    async fn offline_pdf_actions_known_offline_does_not_contact_server_on_hit_or_miss() {
+        let remote = || async { panic!("known offline actions must not contact the server") };
+        let cached = || Ok((b"cached PDF".to_vec(), "local.pdf".to_owned()));
+        assert_eq!(acquire_using(false, cached, remote).await.unwrap().0, b"cached PDF");
+        let expired = || Err("Conéctate para consultar esta receta.".to_owned());
+        assert_eq!(acquire_using(false, expired, remote).await.unwrap_err(), "Conéctate para consultar esta receta.");
+    }
+
+    #[tokio::test]
+    async fn offline_pdf_actions_online_first_prescriptions_draft_action_renders_without_issued_cache_or_route() {
         let input = crate::pdf::PdfInput {
             doc_json: crate::forms::default_document_json(),
             values: Vec::new(),
@@ -215,7 +229,7 @@ mod tests {
             mode: crate::pdf::RenderMode::Draft,
             title: "Synthetic".to_owned(),
         };
-        let (bytes, filename) = acquire("uncached-draft", Some(&input)).await.unwrap();
+        let (bytes, filename) = acquire("uncached-draft", Some(&input), false).await.unwrap();
         assert_eq!(filename, "Borrador-receta.pdf");
         let (image, count) = page_image(&bytes, 0).unwrap();
         assert!(image.starts_with("data:image/png;base64,iVBOR"));

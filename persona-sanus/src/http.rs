@@ -226,6 +226,27 @@ pub async fn sse_response(path: &str) -> Result<reqwest::Response, String> {
     Ok(response)
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) async fn save_patient_export(id: &str) -> Result<(), String> {
+    let response = with_credentials(client().post(url(&format!("/api/patients/{id}/export"))))
+        .send().await.map_err(|e| e.to_string())?
+        .error_for_status().map_err(|e| e.to_string())?;
+    let filename = response.headers().get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("attachment; filename=\""))
+        .and_then(|value| value.strip_suffix('"'))
+        .and_then(|value| value.strip_suffix(".json"))
+        .and_then(|value| uuid::Uuid::parse_str(value).ok())
+        .ok_or_else(|| "Nombre de archivo no válido.".to_owned())?;
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    if let Some(file) = rfd::AsyncFileDialog::new()
+        .set_file_name(format!("{filename}.json")).save_file().await
+    {
+        file.write(&bytes).await.map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 pub async fn post_json(path: &str, body: Value) -> Result<Value, String> {
     send(with_credentials(client().post(url(path)).json(&body))).await
 }

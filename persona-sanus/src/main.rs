@@ -44,6 +44,7 @@ mod server;
 mod service;
 #[cfg(feature = "server")]
 mod sync_server;
+mod brand_assets;
 mod ui;
 #[cfg(any(feature = "server", feature = "desktop"))]
 #[allow(dead_code)]
@@ -124,8 +125,6 @@ enum Route {
     PrescriptionPreview { id: String },
 }
 
-const FAVICON: Asset = asset!("/assets/intermed-favicon.ico");
-const FAVICON_SVG: Asset = asset!("/assets/intermed-favicon.svg");
 #[cfg(not(feature = "desktop"))]
 const MAIN_CSS: Asset = asset!("/assets/main.css");
 #[cfg(feature = "desktop")]
@@ -134,7 +133,18 @@ const MAIN_CSS: &str = include_str!("../assets/main.css");
 #[cfg(not(feature = "server"))]
 fn main() {
     #[cfg(feature = "desktop")]
-    std::thread::spawn(update::run_check);
+    {
+        use dioxus::desktop::{Config, WindowBuilder};
+
+        std::thread::spawn(update::run_check);
+        let window = WindowBuilder::new()
+            .with_title("intermed.ec")
+            .with_always_on_top(false);
+        dioxus::LaunchBuilder::desktop()
+            .with_cfg(Config::new().with_window(window))
+            .launch(App);
+    }
+    #[cfg(not(feature = "desktop"))]
     dioxus::launch(App);
 }
 
@@ -1447,15 +1457,15 @@ fn App() -> Element {
 
     #[cfg(not(feature = "desktop"))]
     let head = rsx! {
-        link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
-        link { rel: "icon", r#type: "image/svg+xml", href: FAVICON_SVG }
+        link { rel: "icon", r#type: "image/x-icon", href: brand_assets::FAVICON.as_str() }
+        link { rel: "icon", r#type: "image/svg+xml", href: brand_assets::FAVICON_SVG.as_str() }
         link { rel: "stylesheet", href: MAIN_CSS }
     };
     #[cfg(feature = "desktop")]
     let head = rsx! {
         document::Title { "intermed.ec" }
-        document::Link { rel: "icon", r#type: "image/x-icon", href: FAVICON }
-        document::Link { rel: "icon", r#type: "image/svg+xml", href: FAVICON_SVG }
+        document::Link { rel: "icon", r#type: "image/x-icon", href: brand_assets::FAVICON.as_str() }
+        document::Link { rel: "icon", r#type: "image/svg+xml", href: brand_assets::FAVICON_SVG.as_str() }
         document::Style { "{MAIN_CSS}" }
     };
 
@@ -1494,7 +1504,7 @@ fn Home() -> Element {
                 div {
                     img {
                         class: "ui-brand-splash",
-                        src: asset!("/assets/intermed-cream-splash-colored.svg"),
+                        src: brand_assets::SPLASH.as_str(),
                         alt: "intermed.ec",
                     }
                     ActionRow {
@@ -4317,6 +4327,91 @@ fn PatientNew() -> Element {
 }
 
 #[component]
+fn PatientExport(id: String) -> Element {
+    let sync = use_context::<Signal<SyncStatus>>();
+    let mut exporting = use_signal(|| false);
+    let mut failed = use_signal(|| false);
+    #[cfg(target_arch = "wasm32")]
+    let mut browser_online = use_signal(|| web_sys::window().is_some_and(|w| w.navigator().on_line()));
+    #[cfg(target_arch = "wasm32")]
+    use_future(move || async move {
+        let mut events = document::eval(
+            "const report = () => dioxus.send(navigator.onLine);
+             const controller = new AbortController();
+             try {
+                 for (const event of ['online', 'offline']) {
+                     window.addEventListener(event, report, { signal: controller.signal });
+                 }
+                 report();
+                 await dioxus.recv();
+             } finally { controller.abort(); }",
+        );
+        while let Ok(online) = events.recv::<bool>().await {
+            browser_online.set(online);
+        }
+    });
+    #[cfg(target_arch = "wasm32")]
+    let online = browser_online();
+    #[cfg(not(target_arch = "wasm32"))]
+    let online = sync().online;
+    #[cfg(target_arch = "wasm32")]
+    let _ = sync;
+
+    rsx! {
+        SectionCard {
+            title: "Exportación de datos del paciente".to_owned(),
+            description: Some("Contiene datos confidenciales. Incluye solo datos conservados en el servidor. Sincroniza primero los cambios pendientes; los datos eliminados no se incluyen. Comparte el archivo por un medio seguro.".to_owned()),
+            if !online {
+                ErrorText { text: "Conéctate al servidor y sincroniza los cambios para exportar.".to_owned() }
+            } else if failed() {
+                ErrorText { text: "No se pudo descargar el archivo. Comprueba la conexión y tu sesión antes de volver a intentar.".to_owned() }
+            }
+            if exporting() {
+                LoadingState { label: "Preparando exportación...".to_owned() }
+            }
+            Button {
+                variant: ButtonVariant::Secondary,
+                disabled: !online || exporting(),
+                onclick: move |_| {
+                    if exporting() || !online {
+                        return;
+                    }
+                    exporting.set(true);
+                    failed.set(false);
+                    let id = id.clone();
+                    spawn(async move {
+                        #[cfg(feature = "desktop")]
+                        let success = http::save_patient_export(&id).await.is_ok();
+                        #[cfg(not(feature = "desktop"))]
+                        let success = {
+                            let eval = document::eval(
+                                "try {
+                                    const id = await dioxus.recv();
+                                    const response = await fetch('/api/patients/' + encodeURIComponent(id) + '/export', {method: 'POST'});
+                                    const filename = response.headers.get('Content-Disposition')?.split('\"')[1];
+                                    if (!response.ok || !filename) return false;
+                                    const url = URL.createObjectURL(await response.blob());
+                                    const link = document.createElement('a');
+                                    link.href = url;
+                                    link.download = filename;
+                                    link.click();
+                                    setTimeout(() => URL.revokeObjectURL(url), 0);
+                                    return true;
+                                } catch { return false; }",
+                            );
+                            eval.send(id).is_ok() && eval.join::<bool>().await.unwrap_or(false)
+                        };
+                        failed.set(!success);
+                        exporting.set(false);
+                    });
+                },
+                "Descargar datos del paciente (JSON)"
+            }
+        }
+    }
+}
+
+#[component]
 fn PatientDetail(id: String) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
@@ -4491,6 +4586,9 @@ fn PatientDetail(id: String) -> Element {
                         "{patient.notes.clone().unwrap_or_else(|| \"—\".to_owned())}"
                     }
                 }
+            }
+            if profile.is_administrator() {
+                PatientExport { key: "{patient.id}", id: patient.id.clone() }
             }
             SectionCard { title: "Historial de recetas".to_owned(), description: None,
                 if !history_loaded() {

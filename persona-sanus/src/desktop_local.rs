@@ -2597,7 +2597,7 @@ pub(crate) mod issued_snapshot_tests {
     }
 
     #[test]
-    fn online_first_prescriptions_cached_issued_document_survives_restart_and_expires() {
+    fn offline_pdf_actions_online_first_prescriptions_cached_issued_document_survives_restart_and_expires() {
         let path = std::env::temp_dir().join(format!("issued-snapshot-{}.sqlite", Uuid::now_v7()));
         let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
         initialize_test_db(&mut conn);

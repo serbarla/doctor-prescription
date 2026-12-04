@@ -57,6 +57,15 @@ The trim job runs in v1 by default (D-12): a clinic loses server records created
 
 Production prerequisite: counsel sign-off on prescription retention under MSP/ACESS rules and the Ley Orgánica de Protección de Datos Personales. The 5-year audit window is never trimmed. If counsel requires an encrypted archive of trimmed rows, that is a deliberate product decision, not an ops workaround; nothing is archived today.
 
+### Patient ARCO export
+
+1. Verify the requester's identity and authority outside the application under the clinic's approved procedure. Confirm the correct patient and request scope. The app does not verify the requester or fulfill a legal request.
+2. Reconcile pending or conflicting desktop changes and confirm server acknowledgment before exporting. Open the patient's record as an administrator and choose “Descargar datos del paciente (JSON)”. This is separate from the clinic-wide export.
+3. Check the file against the approved scope before release. Schema version 1 contains the selected patient and retained server prescriptions, including acknowledged drafts. An `issuedSnapshot` of `null` means no issued snapshot was retained; the JSON is not a copy of the original PDF. Offline-only changes, deleted records and trimmed data are excluded. Record any gap and escalate it under the clinic's approved procedure; do not reconstruct missing clinical data.
+4. Keep the file in approved protected storage and transfer it only to the verified recipient using the clinic's approved secure channel. Track delivery separately. `patient_export` records authorized server release, not a saved file or delivery.
+
+Before production, obtain local counsel sign-off on requester identity and authority, export scope and delivery, and how the existing retention and deletion policy applies. Technical verification does not replace that sign-off.
+
 ## 6. Updates
 
 Desktop installs check `UPDATE_MANIFEST_URL` at launch. The manifest (`version`, `rolloutPercent`, `url`, `sha256`, `signature`) is served by `GET /api/updates/manifest` and signed with the server-side ed25519 key over `version|rolloutPercent|url|sha256`. The client verifies signature and version before staging, honors the staged rollout bucket, and keeps the previous binary (`.prev`) for rollback. A bad signature is refused and the running version is untouched. Updates never carry clinical data.
@@ -75,9 +84,9 @@ Use FileVault on macOS or BitLocker on Windows before storing clinical data on a
 
 From a signed prescription in the list or A4 preview, choose **Guardar como PDF**, **Abrir PDF**, or **Imprimir**. Save uses the system destination chooser; cancelling does not select a file. Choose a new filename: the app refuses to overwrite an existing file, even if the system chooser offers to replace it. The managed viewer holds the document in memory until it is closed. Printing opens the native print dialog; choose A4 paper. A submitted job is not proof that physical pages printed. The app does not create a temporary PDF for these actions; files explicitly saved by the user remain under the user's control. This is not a claim of secure erasure.
 
-Issue prescriptions online only. If an issue response is lost, reconnect and check the authoritative record or retry the same request. Offline desktop drafts can be edited and synced; draft preview/print shows `BORRADOR — NO EMITIDO`, text-only QR and image labels, and no issued number or verification code. Reconnecting uploads the draft; the doctor must still issue it online.
+Issue prescriptions online only. If an issue response is lost, reconnect and check the authoritative record or retry the same request. Offline drafts offer the same three actions from A4 preview, not the list. Draft output shows `BORRADOR — NO EMITIDO` and text-only QR and image labels. It has no issued number, issue time, or verification code. Reconnecting uploads the draft; the doctor must still issue it online.
 
-Authorized synced issued records remain available to view offline within the cache window. Reconnect for expired records or missing issued-document inputs. A server authorization refusal is not an invitation to use a stale cache: contact the clinic administrator. If printing fails, check the configured printer and retry. Native PDF and print verification on supported desktops is tracked in 50-AX and 68-BP.
+Authorized synced issued records remain available offline within the cache window. When the desktop shows offline, PDF actions use only local inputs. Reconnect for expired records or missing issued-document inputs. A server authorization refusal does not fall back to cached data; contact the clinic administrator. If printing fails, check the configured printer and retry. Native PDF and print verification on supported desktops is tracked in 50-AX and 68-BP.
 
 ### 68-BP development cutover
 

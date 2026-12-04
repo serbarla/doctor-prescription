@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets() {
+    fn offline_pdf_actions_online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets() {
         use crate::forms::{Orientation, Panel, Section};
 
         let mut document = TemplateDocument::default();

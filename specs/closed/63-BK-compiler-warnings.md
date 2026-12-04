@@ -1,9 +1,12 @@
 # Spec 63-BK — Compiler warning remediation
 
+Status: closed without completion by the requesting user. The upstream fix and post-cutover gate were not verified. Revisit the warning during a relevant dependency or Rust toolchain update, as documented in the [project README](../../persona-sanus/README.md#desktop).
+
 - Source: default and desktop test build warnings reported by the user.
-- Depends on: 62-BJ (complete).
+- Depends on: 62-BJ (complete), 68-BP (complete).
+- Cutover baseline: verify shared files after [68-BP](../done/68-BP-online-first-prescriptions.md).
 - Project root: repository root.
-- Owned files: `persona-sanus/src/main.rs`, `persona-sanus/src/forms.rs`, `persona-sanus/src/http.rs`, `persona-sanus/src/api.rs`, `persona-sanus/src/db.rs`, `persona-sanus/src/desktop_local.rs`, `specs/63-BK-compiler-warnings.md`, `specs/done/63-BK-compiler-warnings.md`.
+- Owned files: `persona-sanus/src/main.rs`, `persona-sanus/src/forms.rs`, `persona-sanus/src/http.rs`, `persona-sanus/src/api.rs`, `persona-sanus/src/db.rs`, `persona-sanus/src/desktop_local.rs`, `specs/63-BK-compiler-warnings.md`, `specs/closed/63-BK-compiler-warnings.md`, `persona-sanus/README.md`.
 - Gate: `cargo check --manifest-path persona-sanus/Cargo.toml --tests` and `cargo check --manifest-path persona-sanus/Cargo.toml --no-default-features --features desktop --tests`; project compiler warnings must be absent.
 - Desktop-verify: no
 - User-interface verification: not applicable — behavior-preserving compilation and dead-code cleanup only.
@@ -16,7 +19,7 @@
 
 ### Out of scope / no-go
 
-- No broad lint suppression, schema changes, authorization changes, or deletion of behavior used in another feature configuration.
+- No broad lint suppression, schema or authorization changes, or deletion of behavior used in another feature configuration. Preserve online-only issuance, desktop draft replay, and authorized read-only issued caching; do not restore removed number-block or offline-signing code.
 
 ## 2. Problem and decision
 
@@ -26,9 +29,9 @@
 
 ## 3. Acceptance and verification
 
-- [x] Default and desktop project test builds have no project compiler warnings — both gate commands passed.
+- [x] Historical project-warning cleanup: default and desktop test builds passed with no project compiler warnings before the cutover.
 - [ ] Upstream future-incompatibility warning resolved — blocked by divergence 1.
-- [x] Gate: both commands exited 0.
+- [ ] Current gate: both commands exit 0 with no project warnings on the post-68-BP checkout; pre-cutover runs do not establish this result.
 - [x] User-interface verification: not applicable; no UI behavior changes.
 - [ ] Every objective in section 1 is checked.
 

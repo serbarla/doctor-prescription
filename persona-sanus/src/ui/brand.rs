@@ -1,6 +1,7 @@
 use dioxus::prelude::*;
 
 use super::{Icon, IconName};
+use crate::brand_assets;
 use crate::Route;
 
 #[derive(Clone, PartialEq)]
@@ -11,16 +12,12 @@ pub struct TrustLogo {
 
 #[component]
 pub fn LogoLockup() -> Element {
-    let wordmark = format!(
-        "{}#svgView(viewBox(224,640,1100,180))",
-        asset!("/assets/logo-intermed-transparent-color.svg")
-    );
     rsx! {
         Link {
             class: "ui-logo",
             to: Route::Home {},
             aria_label: "intermed.ec — inicio",
-            img { class: "ui-logo-image", src: "{wordmark}", alt: "" }
+            img { class: "ui-logo-image", src: brand_assets::WORDMARK.as_str(), alt: "" }
         }
     }
 }

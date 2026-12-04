@@ -1306,6 +1306,25 @@ pub async fn export_clinic(
     Ok(Json(data).into_response())
 }
 
+async fn export_patient(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AuthError> {
+    let actor = require_actor(&state, &headers).await?;
+    actor.require_administrator()?;
+    let id = uuid::Uuid::parse_str(&id)
+        .map_err(|_| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
+    let filename = format!("attachment; filename=\"{}.json\"", uuid::Uuid::new_v4());
+    let bytes = service::export_patient_data(&state.pool, &actor, id.to_string()).await?;
+    use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
+    Ok(([
+        (CONTENT_TYPE, "application/json; charset=utf-8"),
+        (CACHE_CONTROL, "no-store"),
+        (CONTENT_DISPOSITION, filename.as_str()),
+    ], bytes).into_response())
+}
+
 pub async fn update_clinic(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1354,6 +1373,7 @@ pub fn router(state: AppState) -> Router {
             "/api/patients/{id}",
             get(get_patient).put(update_patient).delete(delete_patient),
         )
+        .route("/api/patients/{id}/export", post(export_patient))
         .route("/api/templates", get(list_templates).post(create_template))
         .route("/api/templates/{id}", get(get_template))
         .route(

@@ -2269,6 +2269,91 @@ pub async fn update_clinic_settings(
     .await
 }
 
+pub(crate) async fn export_patient_data(
+    pool: &DbPool,
+    actor: &ActorContext,
+    patient_id: String,
+) -> Result<Vec<u8>, AuthError> {
+    use crate::schema::prescriptions as rx;
+
+    actor.require_administrator()?;
+    let clinic_id = actor.clinic_id()?.to_owned();
+    let actor_id = actor.profile.id.clone();
+    auth_server::with_conn(pool, move |connection| {
+        db::immediate_transaction(connection, |connection| {
+            let member = db::find_membership_by_profile(connection, &actor_id)?;
+            if !member.is_some_and(|m| m.clinic_id == clinic_id && m.role == "administrator") {
+                return Err(AuthError::Forbidden("Se requiere el rol de administrador.".to_owned()));
+            }
+            let patient = db::find_patient_by_id(connection, &clinic_id, &patient_id)?
+                .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
+            let records = rx::table
+                .filter(rx::clinic_id.eq(&clinic_id))
+                .filter(rx::patient_id.eq(&patient.id))
+                .order((rx::created_at.asc(), rx::id.asc()))
+                .select(db::Prescription::as_select())
+                .load(connection)?;
+            let ids: std::collections::HashSet<_> = records.iter().map(|r| r.id.as_str()).collect();
+            let mut prescriptions = Vec::with_capacity(records.len());
+            let mut item_count = 0;
+            for record in &records {
+                if record.supersedes_id.as_deref().is_some_and(|id| !ids.contains(id)) {
+                    return Err(AuthError::Internal);
+                }
+                let snapshot = record.issued_snapshot.as_ref().map(|_| read_issued_snapshot(record)).transpose()?;
+                let verification = db::find_verification_code_by_prescription(connection, &record.id)?;
+                if record.status == "draft" {
+                    if record.rx_number.is_some() || record.signed_at.is_some() || verification.is_some() || snapshot.is_some() {
+                        return Err(AuthError::Internal);
+                    }
+                } else if verification.is_none() {
+                    return Err(AuthError::Internal);
+                }
+                let items = db::list_prescription_items(connection, &record.id)?;
+                item_count += items.len();
+                prescriptions.push(json!({
+                    "id": record.id, "doctorId": record.doctor_id, "status": record.status,
+                    "rxNumber": record.rx_number, "diagnosis": record.diagnosis,
+                    "validity": record.validity, "validityDays": record.validity_days,
+                    "recetarioType": record.recetario_type, "warningSigns": record.warning_signs,
+                    "instructions": record.instructions, "signedAt": record.signed_at,
+                    "voidedAt": record.voided_at, "voidReason": record.void_reason,
+                    "supersedesId": record.supersedes_id, "revision": record.revision,
+                    "createdAt": record.created_at, "updatedAt": record.updated_at,
+                    "syncedAt": record.synced_at, "createdBy": record.created_by,
+                    "templateVersionId": record.template_version_id,
+                    "issuedSnapshot": snapshot,
+                    "verification": verification.map(|v| json!({
+                        "code": v.code, "status": v.status, "createdAt": v.created_at, "updatedAt": v.updated_at,
+                    })),
+                    "items": items.iter().map(|i| json!({
+                        "id": i.id, "position": i.position, "medName": i.med_name,
+                        "dose": i.dose, "route": i.route, "frequency": i.frequency,
+                        "duration": i.duration, "quantity": i.quantity, "quantityNumber": i.quantity_number,
+                        "notes": i.notes, "createdAt": i.created_at, "updatedAt": i.updated_at,
+                        "createdBy": i.created_by,
+                    })).collect::<Vec<_>>(),
+                }));
+            }
+            let at = auth_server::now();
+            let bytes = serde_json::to_vec(&json!({
+                "schemaVersion": 1, "exportedAt": at,
+                "patient": {
+                    "id": patient.id, "fullName": patient.full_name, "nationalId": patient.national_id,
+                    "birthDate": patient.birth_date, "sex": patient.sex, "phone": patient.phone,
+                    "medicalRecordNo": patient.medical_record_no, "allergies": patient.allergies,
+                    "notes": patient.notes, "createdAt": patient.created_at, "updatedAt": patient.updated_at,
+                    "createdBy": patient.created_by,
+                },
+                "prescriptions": prescriptions,
+            })).map_err(|_| AuthError::Internal)?;
+            record_audit(connection, Some(&actor_id), "patient_export", "patient", &patient.id,
+                Some(json!({ "prescriptions": records.len(), "items": item_count })), &at)?;
+            Ok(bytes)
+        })
+    }).await
+}
+
 pub async fn export_clinic_data(
     pool: &DbPool,
     actor: &ActorContext,
@@ -4229,6 +4314,177 @@ pub async fn supersede_prescription(
 
 #[cfg(test)]
 mod issued_snapshot_tests {
+    #[tokio::test]
+    async fn patient_arco_export_route() {
+        use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
+        use tower::ServiceExt;
+
+        const ID: &str = "00000000-0000-7000-8000-000000000001";
+        const FOREIGN: &str = "00000000-0000-7000-8000-000000000002";
+        const DELETED: &str = "00000000-0000-7000-8000-000000000003";
+        const MISSING: &str = "00000000-0000-7000-8000-000000000004";
+        let fixture = fixture();
+        let pool = &fixture.pool;
+        {
+            let mut conn = pool.get().unwrap();
+            conn.batch_execute(&format!("
+                UPDATE clinic_members SET role='administrator' WHERE profile_id='other';
+                INSERT INTO patients(id,clinic_id,full_name,medical_record_no,allergies,deleted_at,created_at,updated_at) VALUES
+                    ('{ID}','clinic','Synthetic Subject','HCL-123','Synthetic allergy',NULL,'2026','2026'),
+                    ('{FOREIGN}','foreign-clinic','Foreign Subject',NULL,NULL,NULL,'2026','2026'),
+                    ('{DELETED}','clinic','Deleted Subject',NULL,NULL,'2026','2026','2026');
+                UPDATE prescriptions SET patient_id='{ID}' WHERE id='rx';
+                WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<201)
+                INSERT INTO prescriptions(id,patient_id,clinic_id,status,client_id,created_at,updated_at)
+                    SELECT 'draft-'||n,'{ID}','clinic','draft','client-'||n,'2026','2026' FROM numbers;
+                UPDATE prescriptions SET doctor_id='doctor', template_version_id='version' WHERE id='draft-1';
+                UPDATE templates SET current_version_id='version' WHERE id='template';
+                UPDATE template_versions SET variables_spec='[]' WHERE id='version';
+                INSERT INTO prescriptions(id,patient_id,clinic_id,doctor_id,status,rx_number,signed_at,client_id,created_at,updated_at)
+                    VALUES ('legacy','{ID}','clinic','doctor','signed',99,'2026-11-26T00:00:00Z','legacy','2026','2026');
+                INSERT INTO verification_codes(id,prescription_id,code,code_hash,status,created_at,updated_at)
+                    VALUES ('legacy-code','legacy','legacy-code','legacy-hash','valid','2026','2026');
+                INSERT INTO prescriptions(id,patient_id,clinic_id,status,diagnosis,client_id,created_at,updated_at) VALUES
+                    ('foreign-rx','{FOREIGN}','foreign-clinic','draft','Foreign diagnosis','foreign-client','2026','2026'),
+                    ('unrelated','patient','clinic','draft','Unrelated diagnosis','unrelated-client','2026','2026');
+                INSERT INTO user_mfa(user_id,secret,enabled,created_at,updated_at,last_step)
+                    SELECT id,'JBSWY3DPEHPK3PXP',1,'2026','2026',0 FROM users;
+                INSERT INTO devices(id,profile_id,platform,revoked_at,created_at,updated_at)
+                    VALUES ('revoked-device','other','web','2026','2026','2026');
+            ")).unwrap();
+            for (token, user, expires, device) in [
+                ("admin", "other", "2099", None),
+                ("doctor", "actor", "2099", Some("device")),
+                ("expired", "other", "2000", None),
+                ("revoked", "other", "2099", Some("revoked-device")),
+            ] {
+                diesel::sql_query("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,device_id,mfa_pending,mfa_verified) VALUES (?,?,?,?,'2026',?,0,1)")
+                    .bind::<diesel::sql_types::Text,_>(token)
+                    .bind::<diesel::sql_types::Text,_>(auth_server::hash_token(token))
+                    .bind::<diesel::sql_types::Text,_>(user)
+                    .bind::<diesel::sql_types::Text,_>(expires)
+                    .bind::<diesel::sql_types::Nullable<diesel::sql_types::Text>,_>(device)
+                    .execute(&mut *conn).unwrap();
+            }
+        }
+        let author = actor(pool, "actor");
+        sign_prescription(pool, &author, "rx".to_owned(), online_input()).await.unwrap();
+        let app = crate::api_server::router(auth_server::AppState {
+            pool: pool.clone(), cookie_secure: false, assets: None,
+        });
+        let request = |method: &str, path: String, token: &str, body: Body| {
+            let app = app.clone();
+            let request = Request::builder().method(method).uri(path)
+                .header("content-type", "application/json")
+                .header("cookie", format!("persona_session={token}"))
+                .body(body).unwrap();
+            async move {
+                let response = app.oneshot(request).await.unwrap();
+                let (parts, body) = response.into_parts();
+                let body: Value = serde_json::from_slice(&to_bytes(body, 2_000_000).await.unwrap()).unwrap();
+                (parts, body)
+            }
+        };
+        let export = |id, token| request("POST", format!("/api/patients/{id}/export"), token, Body::empty());
+        for (token, status) in [("", 401), ("expired", 401), ("revoked", 401), ("doctor", 403)] {
+            let (parts, body) = export(ID, token).await;
+            assert_eq!(parts.status.as_u16(), status);
+            assert!(body.get("patient").is_none());
+        }
+        let (_, missing) = export(MISSING, "admin").await;
+        for id in [MISSING, FOREIGN, DELETED] {
+            let (parts, body) = export(id, "admin").await;
+            assert_eq!(parts.status, StatusCode::NOT_FOUND);
+            assert_eq!(body, missing);
+        }
+        let (parts, before) = export(ID, "admin").await;
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(parts.headers["cache-control"], "no-store");
+        assert_eq!(parts.headers["content-type"], "application/json; charset=utf-8");
+        let filename = parts.headers["content-disposition"].to_str().unwrap()
+            .strip_prefix("attachment; filename=\"").unwrap().strip_suffix(".json\"").unwrap();
+        assert_ne!(filename, ID);
+        assert!(Uuid::parse_str(filename).is_ok());
+        assert_eq!(before["schemaVersion"], 1);
+        assert_eq!(before["patient"]["medicalRecordNo"], "HCL-123");
+        assert!(before["patient"]["phone"].is_null());
+        let rows = before["prescriptions"].as_array().unwrap();
+        assert_eq!(rows.len(), 203);
+        let legacy = rows.iter().find(|r| r["id"] == "legacy").unwrap();
+        assert_eq!(legacy.get("issuedSnapshot"), Some(&Value::Null));
+        assert_eq!(legacy["verification"]["code"], "legacy-code");
+        let issued = rows.iter().find(|r| r["id"] == "rx").unwrap();
+        assert_eq!(issued["issuedSnapshot"]["patientId"], ID);
+        assert_eq!(issued["verification"]["status"], "valid");
+        assert_eq!(issued["items"][0]["quantityNumber"], 7);
+        assert_eq!(issued["items"][1]["medName"], "Second medication");
+        assert!(!before.to_string().contains("Foreign diagnosis"));
+        assert!(!before.to_string().contains("Unrelated diagnosis"));
+
+        for (method, path, body) in [
+            ("POST", "/api/prescriptions", json!({"patientId": ID, "templateVersionId": "version",
+                "clientId": "local-draft", "diagnosis": "New acknowledged draft"})),
+            ("PUT", "/api/prescriptions/draft-1", json!({"expectedRevision": 0,
+                "operationId": "draft-edit", "diagnosis": "Acknowledged edit"})),
+        ] {
+            let (parts, body) = request(method, path.to_owned(), "doctor", Body::from(body.to_string())).await;
+            assert!(parts.status.is_success(), "{}: {body}", parts.status);
+        }
+        let replacement = supersede_prescription(pool, &author, "rx".to_owned(), PrescriptionSupersedeInput {
+            client_id: "replacement-client".to_owned(), expected_revision: 0,
+            diagnosis: Some("Corrected diagnosis".to_owned()),
+            validity: None, instructions: None, acknowledge_warnings: true,
+        }).await.unwrap();
+        let replacement_id = replacement.prescription.id;
+        void_prescription(pool, &author, replacement_id.clone(), "Synthetic reason".to_owned()).await.unwrap();
+        let (_, after) = export(ID, "admin").await;
+        let rows = after["prescriptions"].as_array().unwrap();
+        assert_eq!(rows.len(), 205);
+        assert!(before["prescriptions"].as_array().unwrap().iter().find(|r| r["id"] == "draft-1").unwrap()["diagnosis"].is_null());
+        for diagnosis in ["New acknowledged draft", "Acknowledged edit"] {
+            let draft = rows.iter().find(|r| r["diagnosis"] == diagnosis).unwrap();
+            assert_eq!(draft["status"], "draft");
+            for key in ["issuedSnapshot", "rxNumber", "signedAt", "verification"] {
+                assert_eq!(draft.get(key), Some(&Value::Null));
+            }
+        }
+        let superseded = rows.iter().find(|r| r["id"] == "rx").unwrap();
+        assert_eq!(superseded["status"], "superseded");
+        assert_eq!(superseded["verification"]["status"], "superseded");
+        assert_eq!(superseded["rxNumber"], issued["rxNumber"]);
+        let voided = rows.iter().find(|r| r["id"] == replacement_id).unwrap();
+        assert_eq!(voided["supersedesId"], "rx");
+        assert_eq!(voided["voidReason"], "Synthetic reason");
+        assert_eq!(voided["verification"]["status"], "voided");
+        let (parts, _) = request("GET", "/api/clinic/export".to_owned(), "doctor", Body::empty()).await;
+        assert_eq!(parts.status, StatusCode::FORBIDDEN);
+        let (parts, clinic) = request("GET", "/api/clinic/export".to_owned(), "admin", Body::empty()).await;
+        assert!(parts.status.is_success());
+        assert!(clinic["patients"].as_array().unwrap().iter().any(|p| p["id"] == "patient"));
+        assert!(clinic.get("schemaVersion").is_none());
+        pool.get().unwrap().batch_execute("CREATE TRIGGER fail_patient_export BEFORE INSERT ON audit_log WHEN NEW.action='patient_export' BEGIN SELECT RAISE(ABORT,'audit failure'); END;").unwrap();
+        let (parts, body) = export(ID, "admin").await;
+        assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!parts.headers.contains_key("content-disposition"));
+        assert!(body.get("patient").is_none());
+        use crate::schema::audit_log::dsl::{action, actor_id, at, audit_log, entity_id, metadata_json};
+        let events = audit_log.filter(action.eq("patient_export")).select((actor_id, entity_id, metadata_json, at))
+            .load::<(Option<String>, String, Option<String>, String)>(&mut *pool.get().unwrap()).unwrap();
+        assert_eq!(events.len(), 2);
+        for (actor, entity, metadata, timestamp) in events {
+            assert_eq!(actor.as_deref(), Some("other"));
+            assert_eq!(entity, ID);
+            let metadata: Value = serde_json::from_str(&metadata.unwrap()).unwrap();
+            assert_eq!(metadata.as_object().unwrap().len(), 2);
+            match metadata["prescriptions"].as_u64().unwrap() {
+                203 => assert_eq!(metadata["items"], 2),
+                205 => assert_eq!(metadata["items"], 4),
+                count => panic!("Unexpected history count: {count}"),
+            }
+            assert!(chrono::DateTime::parse_from_rfc3339(&timestamp).is_ok());
+        }
+    }
+
     use super::*;
     use diesel::connection::SimpleConnection;
     use diesel::r2d2::{ConnectionManager, Pool};

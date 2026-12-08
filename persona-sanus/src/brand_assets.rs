@@ -24,9 +24,39 @@ macro_rules! brand_asset {
 }
 
 brand_asset!(FAVICON, "/assets/intermed-favicon.ico", "image/x-icon", "");
-brand_asset!(FAVICON_SVG, "/assets/intermed-favicon.svg", "image/svg+xml", "");
-brand_asset!(SPLASH, "/assets/intermed-cream-splash-colored.svg", "image/svg+xml", "");
-brand_asset!(WORDMARK, "/assets/logo-intermed-transparent-color.svg", "image/svg+xml", "#svgView(viewBox(224,640,1100,180))");
-brand_asset!(COLOR, "/assets/logo-intermed-transparent-color.svg", "image/svg+xml", "");
-brand_asset!(BLACK, "/assets/logo-intermed-transparent-black.svg", "image/svg+xml", "");
-brand_asset!(WHITE, "/assets/logo-intermed-transparent-white.svg", "image/svg+xml", "");
+brand_asset!(
+    FAVICON_SVG,
+    "/assets/intermed-favicon.svg",
+    "image/svg+xml",
+    ""
+);
+brand_asset!(
+    SPLASH,
+    "/assets/intermed-cream-splash-colored.svg",
+    "image/svg+xml",
+    ""
+);
+brand_asset!(
+    WORDMARK,
+    "/assets/logo-intermed-transparent-color.svg",
+    "image/svg+xml",
+    "#svgView(viewBox(224,640,1100,180))"
+);
+brand_asset!(
+    COLOR,
+    "/assets/logo-intermed-transparent-color.svg",
+    "image/svg+xml",
+    ""
+);
+brand_asset!(
+    BLACK,
+    "/assets/logo-intermed-transparent-black.svg",
+    "image/svg+xml",
+    ""
+);
+brand_asset!(
+    WHITE,
+    "/assets/logo-intermed-transparent-white.svg",
+    "image/svg+xml",
+    ""
+);

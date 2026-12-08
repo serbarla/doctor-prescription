@@ -392,14 +392,12 @@ pub async fn resolve_actor(
             return Err(AuthError::Forbidden("Perfil deshabilitado.".to_owned()));
         }
         let member = db::find_membership_by_profile(connection, &profile.id)?;
-        let role = member
-            .as_ref()
-            .and_then(|member| Role::parse(&member.role));
+        let role = member.as_ref().and_then(|member| Role::parse(&member.role));
         if matches!(role, Some(Role::Administrator | Role::Doctor))
             && !(auth_server::staging_admin_enabled() && auth_server::is_staging_admin(&user))
         {
-            let enrolled = db::find_user_mfa(connection, &user.id)?
-                .is_some_and(|mfa| mfa.enabled == 1);
+            let enrolled =
+                db::find_user_mfa(connection, &user.id)?.is_some_and(|mfa| mfa.enabled == 1);
             if !enrolled || session.mfa_verified != 1 {
                 db::delete_session_by_token_hash(connection, &token_hash)?;
                 return Ok(None);
@@ -611,12 +609,9 @@ pub async fn list_users(pool: &DbPool, actor: &ActorContext) -> Result<Vec<UserR
     .await
 }
 
-fn revoke_auth_state(
-    connection: &mut SqliteConnection,
-    profile_id: &str,
-) -> Result<(), AuthError> {
-    let Some(user_id) = db::find_profile_by_id(connection, profile_id)?
-        .map(|profile| profile.auth_user_id)
+fn revoke_auth_state(connection: &mut SqliteConnection, profile_id: &str) -> Result<(), AuthError> {
+    let Some(user_id) =
+        db::find_profile_by_id(connection, profile_id)?.map(|profile| profile.auth_user_id)
     else {
         return Ok(());
     };
@@ -1541,9 +1536,7 @@ fn validated_template_assets(
         .chain(document.letterhead.logo_asset_id.as_deref())
     {
         db::find_asset_by_id(connection, asset_id)?
-            .filter(|asset| {
-                clinic_id == Some(asset.clinic_id.as_str()) && asset.status == "ready"
-            })
+            .filter(|asset| clinic_id == Some(asset.clinic_id.as_str()) && asset.status == "ready")
             .ok_or_else(|| {
                 AuthError::BadRequest(
                     "La plantilla referencia una imagen que no está disponible.".to_owned(),
@@ -1880,7 +1873,9 @@ pub async fn authorize_template_image_upload(
             true,
         )?;
         if template.status == "archived" {
-            return Err(AuthError::Conflict("La plantilla está archivada.".to_owned()));
+            return Err(AuthError::Conflict(
+                "La plantilla está archivada.".to_owned(),
+            ));
         }
         Ok(())
     })
@@ -2546,19 +2541,30 @@ fn validate_quantity_number(value: Option<i32>) -> Result<Option<i32>, AuthError
     }
 }
 
-fn prescription_read_allowed(role: Option<Role>, doctor_id: Option<&str>, prescription: &db::Prescription) -> bool {
+fn prescription_read_allowed(
+    role: Option<Role>,
+    doctor_id: Option<&str>,
+    prescription: &db::Prescription,
+) -> bool {
     match role {
         Some(Role::Doctor) => doctor_id.is_some_and(|id| {
             prescription.doctor_id.as_deref() == Some(id)
                 || (prescription.doctor_id.is_none() && prescription.status == "draft")
         }),
         Some(Role::Nursing | Role::Administrator) => true,
-        Some(Role::Secretary) => matches!(prescription.status.as_str(), "signed" | "voided" | "superseded"),
+        Some(Role::Secretary) => matches!(
+            prescription.status.as_str(),
+            "signed" | "voided" | "superseded"
+        ),
         None => false,
     }
 }
 
-fn require_prescription_read(role: Option<Role>, doctor_id: Option<&str>, prescription: &db::Prescription) -> Result<(), AuthError> {
+fn require_prescription_read(
+    role: Option<Role>,
+    doctor_id: Option<&str>,
+    prescription: &db::Prescription,
+) -> Result<(), AuthError> {
     if prescription_read_allowed(role, doctor_id, prescription) {
         Ok(())
     } else {
@@ -2572,10 +2578,19 @@ fn prescription_detail_locked(
 ) -> Result<PrescriptionDetail, AuthError> {
     let items = db::list_prescription_items(connection, &prescription.id)?;
     let verification = db::find_verification_code_by_prescription(connection, &prescription.id)?;
-    let patient_name = db::find_patient_any(connection, &prescription.clinic_id, &prescription.patient_id)?
-        .map(|patient| patient.full_name)
-        .unwrap_or_else(|| "Paciente eliminado".to_owned());
-    Ok(PrescriptionDetail { prescription, items, verification, patient_name })
+    let patient_name = db::find_patient_any(
+        connection,
+        &prescription.clinic_id,
+        &prescription.patient_id,
+    )?
+    .map(|patient| patient.full_name)
+    .unwrap_or_else(|| "Paciente eliminado".to_owned());
+    Ok(PrescriptionDetail {
+        prescription,
+        items,
+        verification,
+        patient_name,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2592,28 +2607,50 @@ fn begin_draft_mutation(
 ) -> Result<Option<PrescriptionDetail>, AuthError> {
     require_prescription_read(role, doctor_id, prescription)?;
     if !matches!(role, Some(Role::Doctor | Role::Nursing)) {
-        return Err(AuthError::Forbidden("La receta no se puede editar.".to_owned()));
+        return Err(AuthError::Forbidden(
+            "La receta no se puede editar.".to_owned(),
+        ));
     }
     if let Some(operation_id) = operation_id {
         if operation_id.trim().is_empty() || operation_id.len() > 200 {
-            return Err(AuthError::BadRequest("Identidad de operación no válida.".to_owned()));
+            return Err(AuthError::BadRequest(
+                "Identidad de operación no válida.".to_owned(),
+            ));
         }
         if let Some((saved_request, saved_response)) = db::find_prescription_draft_operation(
-            connection, &prescription.id, actor_id, operation_id,
+            connection,
+            &prescription.id,
+            actor_id,
+            operation_id,
         )? {
             if saved_request != request_json {
-                return Err(AuthError::Conflict("La operación ya se usó con otros datos.".to_owned()));
+                return Err(AuthError::Conflict(
+                    "La operación ya se usó con otros datos.".to_owned(),
+                ));
             }
-            return serde_json::from_str(&saved_response).map(Some).map_err(|_| AuthError::Internal);
+            return serde_json::from_str(&saved_response)
+                .map(Some)
+                .map_err(|_| AuthError::Internal);
         }
     }
     if prescription.status != "draft" || prescription.revision != expected_revision {
-        return Err(AuthError::DraftConflict(Box::new(prescription_detail_locked(connection, prescription.clone())?)));
+        return Err(AuthError::DraftConflict(Box::new(
+            prescription_detail_locked(connection, prescription.clone())?,
+        )));
     }
     if expected_revision == i64::MAX {
-        return Err(AuthError::Unprocessable("La revisión de la receta está agotada.".to_owned()));
+        return Err(AuthError::Unprocessable(
+            "La revisión de la receta está agotada.".to_owned(),
+        ));
     }
-    if db::advance_prescription_revision(connection, &prescription.clinic_id, &prescription.id, expected_revision, at)? != 1 {
+    if db::advance_prescription_revision(
+        connection,
+        &prescription.clinic_id,
+        &prescription.id,
+        expected_revision,
+        at,
+    )? != 1
+    {
         return Err(AuthError::Internal);
     }
     Ok(None)
@@ -2632,7 +2669,14 @@ fn finish_draft_mutation(
     let detail = prescription_detail_locked(connection, prescription)?;
     if let Some(operation_id) = operation_id {
         let response_json = serde_json::to_string(&detail).map_err(|_| AuthError::Internal)?;
-        db::insert_prescription_draft_operation(connection, prescription_id, actor_id, operation_id, request_json, &response_json)?;
+        db::insert_prescription_draft_operation(
+            connection,
+            prescription_id,
+            actor_id,
+            operation_id,
+            request_json,
+            &response_json,
+        )?;
     }
     Ok(detail)
 }
@@ -2752,8 +2796,9 @@ fn new_verification_code() -> (String, String) {
 
 fn next_rx_number(connection: &mut SqliteConnection, clinic_id: &str) -> Result<i32, AuthError> {
     if let Some(counter) = db::find_rx_counter(connection, clinic_id)? {
-        let number = counter.last_rx_number.checked_add(1)
-            .ok_or_else(|| AuthError::Unprocessable("La numeración de la clínica está agotada.".to_owned()))?;
+        let number = counter.last_rx_number.checked_add(1).ok_or_else(|| {
+            AuthError::Unprocessable("La numeración de la clínica está agotada.".to_owned())
+        })?;
         db::set_rx_counter(connection, clinic_id, number)?;
         Ok(number)
     } else {
@@ -2791,13 +2836,20 @@ pub async fn create_prescription(
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| Uuid::now_v7().to_string());
-    let prescription_id = input.prescription_id.map(|value| {
-        Uuid::parse_str(value.trim())
-            .ok()
-            .filter(|id| id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122)
-            .map(|id| id.to_string())
-            .ok_or_else(|| AuthError::BadRequest("La identidad de la receta debe ser UUID v7.".to_owned()))
-    }).transpose()?;
+    let prescription_id = input
+        .prescription_id
+        .map(|value| {
+            Uuid::parse_str(value.trim())
+                .ok()
+                .filter(|id| {
+                    id.get_version_num() == 7 && id.get_variant() == uuid::Variant::RFC4122
+                })
+                .map(|id| id.to_string())
+                .ok_or_else(|| {
+                    AuthError::BadRequest("La identidad de la receta debe ser UUID v7.".to_owned())
+                })
+        })
+        .transpose()?;
     let diagnosis = input
         .diagnosis
         .map(|value| value.trim().chars().take(2000).collect::<String>());
@@ -2808,9 +2860,15 @@ pub async fn create_prescription(
     let instructions = clean_rx_text(input.instructions, 8000);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     if role == Role::Doctor && doctor_id.is_none() {
-        return Err(AuthError::Forbidden("El perfil no tiene ficha de médico.".to_owned()));
+        return Err(AuthError::Forbidden(
+            "El perfil no tiene ficha de médico.".to_owned(),
+        ));
     }
-    let doctor_id = if role == Role::Doctor { doctor_id } else { None };
+    let doctor_id = if role == Role::Doctor {
+        doctor_id
+    } else {
+        None
+    };
     let actor_id = actor.profile.id.clone();
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
@@ -2819,20 +2877,29 @@ pub async fn create_prescription(
                 db::find_prescription_by_client_id(connection, &clinic_id, &client_id)?
             {
                 require_prescription_read(Some(role), doctor_id.as_deref(), &existing)?;
-                if prescription_id.as_ref().is_some_and(|id| id != &existing.id) {
-                    return Err(AuthError::DraftConflict(Box::new(prescription_detail_locked(connection, existing)?)));
+                if prescription_id
+                    .as_ref()
+                    .is_some_and(|id| id != &existing.id)
+                {
+                    return Err(AuthError::DraftConflict(Box::new(
+                        prescription_detail_locked(connection, existing)?,
+                    )));
                 }
                 return Ok(existing);
             }
             if let Some(id) = &prescription_id {
                 if db::find_prescription_any(connection, id)?.is_some() {
-                    return Err(AuthError::Conflict("La identidad solicitada no está disponible.".to_owned()));
+                    return Err(AuthError::Conflict(
+                        "La identidad solicitada no está disponible.".to_owned(),
+                    ));
                 }
             }
             let patient = db::find_patient_by_id(connection, &clinic_id, &patient_id)?
                 .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
             let version = db::find_template_version_by_id(connection, &template_version_id)?
-                .ok_or_else(|| AuthError::NotFound("Versión de plantilla no encontrada.".to_owned()))?;
+                .ok_or_else(|| {
+                    AuthError::NotFound("Versión de plantilla no encontrada.".to_owned())
+                })?;
             let template = db::find_template_by_id(connection, &version.template_id)?
                 .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
             template_access(
@@ -2848,18 +2915,25 @@ pub async fn create_prescription(
                 || template.current_version_id.as_deref() != Some(version.id.as_str())
             {
                 return Err(AuthError::BadRequest(
-                    "Selecciona la versión publicada vigente de una plantilla no archivada.".to_owned(),
+                    "Selecciona la versión publicada vigente de una plantilla no archivada."
+                        .to_owned(),
                 ));
             }
-            let variables_spec = serde_json::from_str::<Value>(&version.variables_spec)
-                .map_err(|_| AuthError::BadRequest("Las variables de la plantilla no son válidas.".to_owned()))?;
+            let variables_spec =
+                serde_json::from_str::<Value>(&version.variables_spec).map_err(|_| {
+                    AuthError::BadRequest(
+                        "Las variables de la plantilla no son válidas.".to_owned(),
+                    )
+                })?;
             let document = crate::forms::prescription_prefill(&version.doc_json, &variables_spec)
                 .map_err(AuthError::BadRequest)?;
             let diagnosis = match diagnosis.clone() {
                 Some(diagnosis) => Some(diagnosis),
                 None => clean_rx_text(Some(document.diagnosis.clone()), 2000),
             };
-            let id = prescription_id.clone().unwrap_or_else(|| Uuid::now_v7().to_string());
+            let id = prescription_id
+                .clone()
+                .unwrap_or_else(|| Uuid::now_v7().to_string());
             db::insert_prescription(
                 connection,
                 &db::NewPrescription {
@@ -2888,40 +2962,40 @@ pub async fn create_prescription(
                 },
             )?;
             if input.seed_template_medications != Some(false) {
-            for (index, medication) in document.medications.iter().enumerate() {
-                let med_name = medication.name.trim().to_owned();
-                if med_name.is_empty() {
-                    continue;
+                for (index, medication) in document.medications.iter().enumerate() {
+                    let med_name = medication.name.trim().to_owned();
+                    if med_name.is_empty() {
+                        continue;
+                    }
+                    let med_name = med_name.chars().take(500).collect::<String>();
+                    let dose = clean_rx_text(Some(medication.dose.clone()), 500);
+                    let route = clean_rx_text(Some(medication.route.clone()), 500);
+                    let frequency = clean_rx_text(Some(medication.frequency.clone()), 500);
+                    let duration = clean_rx_text(Some(medication.duration.clone()), 500);
+                    let quantity = clean_rx_text(Some(medication.quantity.clone()), 500);
+                    let quantity_number = validate_quantity_number(medication.quantity_number)?;
+                    let notes = clean_rx_text(Some(medication.notes.clone()), 1000);
+                    let item_id = Uuid::now_v7().to_string();
+                    db::insert_prescription_item(
+                        connection,
+                        &db::NewPrescriptionItem {
+                            id: &item_id,
+                            prescription_id: &id,
+                            position: (index + 1) as i32,
+                            med_name: &med_name,
+                            dose: dose.as_deref(),
+                            route: route.as_deref(),
+                            frequency: frequency.as_deref(),
+                            duration: duration.as_deref(),
+                            quantity: quantity.as_deref(),
+                            quantity_number,
+                            notes: notes.as_deref(),
+                            created_at: &at,
+                            updated_at: &at,
+                            created_by: Some(&actor_id),
+                        },
+                    )?;
                 }
-                let med_name = med_name.chars().take(500).collect::<String>();
-                let dose = clean_rx_text(Some(medication.dose.clone()), 500);
-                let route = clean_rx_text(Some(medication.route.clone()), 500);
-                let frequency = clean_rx_text(Some(medication.frequency.clone()), 500);
-                let duration = clean_rx_text(Some(medication.duration.clone()), 500);
-                let quantity = clean_rx_text(Some(medication.quantity.clone()), 500);
-                let quantity_number = validate_quantity_number(medication.quantity_number)?;
-                let notes = clean_rx_text(Some(medication.notes.clone()), 1000);
-                let item_id = Uuid::now_v7().to_string();
-                db::insert_prescription_item(
-                    connection,
-                    &db::NewPrescriptionItem {
-                        id: &item_id,
-                        prescription_id: &id,
-                        position: (index + 1) as i32,
-                        med_name: &med_name,
-                        dose: dose.as_deref(),
-                        route: route.as_deref(),
-                        frequency: frequency.as_deref(),
-                        duration: duration.as_deref(),
-                        quantity: quantity.as_deref(),
-                        quantity_number,
-                        notes: notes.as_deref(),
-                        created_at: &at,
-                        updated_at: &at,
-                        created_by: Some(&actor_id),
-                    },
-                )?;
-            }
             }
             record_audit(
                 connection,
@@ -2947,7 +3021,9 @@ pub async fn update_prescription(
 ) -> Result<PrescriptionDetail, AuthError> {
     let request_json = if input.operation_id.is_some() {
         serde_json::to_string(&("header", &input)).map_err(|_| AuthError::Internal)?
-    } else { String::new() };
+    } else {
+        String::new()
+    };
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let role = actor.role();
@@ -2964,8 +3040,17 @@ pub async fn update_prescription(
             let prescription =
                 db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                     .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-            if let Some(replayed) = begin_draft_mutation(connection, role, doctor_id.as_deref(), &prescription,
-                &actor_id, input.expected_revision, input.operation_id.as_deref(), &request_json, &at)? {
+            if let Some(replayed) = begin_draft_mutation(
+                connection,
+                role,
+                doctor_id.as_deref(),
+                &prescription,
+                &actor_id,
+                input.expected_revision,
+                input.operation_id.as_deref(),
+                &request_json,
+                &at,
+            )? {
                 return Ok(replayed);
             }
             db::update_prescription_draft(
@@ -2989,7 +3074,14 @@ pub async fn update_prescription(
                 None,
                 &at,
             )?;
-            finish_draft_mutation(connection, &clinic_id, &prescription.id, &actor_id, input.operation_id.as_deref(), &request_json)
+            finish_draft_mutation(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                &actor_id,
+                input.operation_id.as_deref(),
+                &request_json,
+            )
         })
     })
     .await
@@ -3003,7 +3095,9 @@ pub async fn upsert_prescription_item(
 ) -> Result<PrescriptionDetail, AuthError> {
     let request_json = if input.operation_id.is_some() {
         serde_json::to_string(&("item", &input)).map_err(|_| AuthError::Internal)?
-    } else { String::new() };
+    } else {
+        String::new()
+    };
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let role = actor.role();
@@ -3036,8 +3130,17 @@ pub async fn upsert_prescription_item(
             let prescription =
                 db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                     .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-            if let Some(replayed) = begin_draft_mutation(connection, role, doctor_id.as_deref(), &prescription,
-                &actor_id, input.expected_revision, input.operation_id.as_deref(), &request_json, &at)? {
+            if let Some(replayed) = begin_draft_mutation(
+                connection,
+                role,
+                doctor_id.as_deref(),
+                &prescription,
+                &actor_id,
+                input.expected_revision,
+                input.operation_id.as_deref(),
+                &request_json,
+                &at,
+            )? {
                 return Ok(replayed);
             }
             let item = match item_id.clone() {
@@ -3124,7 +3227,14 @@ pub async fn upsert_prescription_item(
                 Some(json!({ "prescription_id": prescription.id })),
                 &at,
             )?;
-            finish_draft_mutation(connection, &clinic_id, &prescription.id, &actor_id, input.operation_id.as_deref(), &request_json)
+            finish_draft_mutation(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                &actor_id,
+                input.operation_id.as_deref(),
+                &request_json,
+            )
         })
     })
     .await
@@ -3139,8 +3249,11 @@ pub async fn delete_prescription_item(
     operation_id: Option<String>,
 ) -> Result<PrescriptionDetail, AuthError> {
     let request_json = if operation_id.is_some() {
-        serde_json::to_string(&("delete", &item_id, expected_revision)).map_err(|_| AuthError::Internal)?
-    } else { String::new() };
+        serde_json::to_string(&("delete", &item_id, expected_revision))
+            .map_err(|_| AuthError::Internal)?
+    } else {
+        String::new()
+    };
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let role = actor.role();
@@ -3151,8 +3264,17 @@ pub async fn delete_prescription_item(
             let prescription =
                 db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                     .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-            if let Some(replayed) = begin_draft_mutation(connection, role, doctor_id.as_deref(), &prescription,
-                &actor_id, expected_revision, operation_id.as_deref(), &request_json, &at)? {
+            if let Some(replayed) = begin_draft_mutation(
+                connection,
+                role,
+                doctor_id.as_deref(),
+                &prescription,
+                &actor_id,
+                expected_revision,
+                operation_id.as_deref(),
+                &request_json,
+                &at,
+            )? {
                 return Ok(replayed);
             }
             db::delete_prescription_item(connection, &prescription.id, &item_id)?;
@@ -3165,7 +3287,14 @@ pub async fn delete_prescription_item(
                 Some(json!({ "prescription_id": prescription.id })),
                 &at,
             )?;
-            finish_draft_mutation(connection, &clinic_id, &prescription.id, &actor_id, operation_id.as_deref(), &request_json)
+            finish_draft_mutation(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                &actor_id,
+                operation_id.as_deref(),
+                &request_json,
+            )
         })
     })
     .await
@@ -3180,8 +3309,11 @@ pub async fn reorder_prescription_items(
     operation_id: Option<String>,
 ) -> Result<PrescriptionDetail, AuthError> {
     let request_json = if operation_id.is_some() {
-        serde_json::to_string(&("reorder", &ordered_ids, expected_revision)).map_err(|_| AuthError::Internal)?
-    } else { String::new() };
+        serde_json::to_string(&("reorder", &ordered_ids, expected_revision))
+            .map_err(|_| AuthError::Internal)?
+    } else {
+        String::new()
+    };
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let role = actor.role();
@@ -3192,12 +3324,27 @@ pub async fn reorder_prescription_items(
             let prescription =
                 db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                     .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-            if let Some(replayed) = begin_draft_mutation(connection, role, doctor_id.as_deref(), &prescription,
-                &actor_id, expected_revision, operation_id.as_deref(), &request_json, &at)? {
+            if let Some(replayed) = begin_draft_mutation(
+                connection,
+                role,
+                doctor_id.as_deref(),
+                &prescription,
+                &actor_id,
+                expected_revision,
+                operation_id.as_deref(),
+                &request_json,
+                &at,
+            )? {
                 return Ok(replayed);
             }
             let items = db::list_prescription_items(connection, &prescription.id)?;
-            if items.len() != ordered_ids.len() || ordered_ids.iter().collect::<std::collections::HashSet<_>>().len() != ordered_ids.len() {
+            if items.len() != ordered_ids.len()
+                || ordered_ids
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len()
+                    != ordered_ids.len()
+            {
                 return Err(AuthError::BadRequest(
                     "El orden debe incluir todos los medicamentos.".to_owned(),
                 ));
@@ -3234,7 +3381,14 @@ pub async fn reorder_prescription_items(
                 Some(json!({ "order": ordered_ids })),
                 &at,
             )?;
-            finish_draft_mutation(connection, &clinic_id, &prescription.id, &actor_id, operation_id.as_deref(), &request_json)
+            finish_draft_mutation(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                &actor_id,
+                operation_id.as_deref(),
+                &request_json,
+            )
         })
     })
     .await
@@ -3246,8 +3400,8 @@ pub async fn resolve_prescription_draft(
     prescription_id: String,
     input: PrescriptionDraftResolution,
 ) -> Result<PrescriptionDetail, AuthError> {
-    let request_json = serde_json::to_string(&("resolution", &input))
-        .map_err(|_| AuthError::Internal)?;
+    let request_json =
+        serde_json::to_string(&("resolution", &input)).map_err(|_| AuthError::Internal)?;
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let role = actor.role();
@@ -3255,10 +3409,20 @@ pub async fn resolve_prescription_draft(
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            let prescription = db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
-                .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-            if let Some(replayed) = begin_draft_mutation(connection, role, doctor_id.as_deref(), &prescription,
-                &actor_id, input.expected_revision, Some(&input.operation_id), &request_json, &at)? {
+            let prescription =
+                db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
+                    .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
+            if let Some(replayed) = begin_draft_mutation(
+                connection,
+                role,
+                doctor_id.as_deref(),
+                &prescription,
+                &actor_id,
+                input.expected_revision,
+                Some(&input.operation_id),
+                &request_json,
+                &at,
+            )? {
                 return Ok(replayed);
             }
             let draft = &input.draft;
@@ -3272,18 +3436,34 @@ pub async fn resolve_prescription_draft(
             items.sort_unstable_by_key(|item| item.position);
             let mut ids = std::collections::HashSet::with_capacity(items.len());
             for (index, item) in items.iter().enumerate() {
-                if item.id.trim().is_empty() || item.id.len() > 200 || !ids.insert(&item.id)
-                    || item.position as usize != index + 1 {
-                    return Err(AuthError::BadRequest("Identidad u orden de medicamentos no válido.".to_owned()));
+                if item.id.trim().is_empty()
+                    || item.id.len() > 200
+                    || !ids.insert(&item.id)
+                    || item.position as usize != index + 1
+                {
+                    return Err(AuthError::BadRequest(
+                        "Identidad u orden de medicamentos no válido.".to_owned(),
+                    ));
                 }
                 if item.med_name.trim().is_empty() || item.med_name.trim().chars().count() > 500 {
-                    return Err(AuthError::BadRequest("Escribe un nombre de medicamento de hasta 500 caracteres.".to_owned()));
+                    return Err(AuthError::BadRequest(
+                        "Escribe un nombre de medicamento de hasta 500 caracteres.".to_owned(),
+                    ));
                 }
                 validate_quantity_number(item.quantity_number)?;
             }
-            db::update_prescription_draft(connection, &clinic_id, &prescription.id,
-                diagnosis.as_deref(), validity.as_deref(), &recetario_type, validity_days,
-                warning_signs.as_deref(), instructions.as_deref(), &at)?;
+            db::update_prescription_draft(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                diagnosis.as_deref(),
+                validity.as_deref(),
+                &recetario_type,
+                validity_days,
+                warning_signs.as_deref(),
+                instructions.as_deref(),
+                &at,
+            )?;
             let previous_items = db::list_prescription_items(connection, &prescription.id)?;
             db::delete_prescription_items(connection, &prescription.id)?;
             for item in items {
@@ -3294,29 +3474,48 @@ pub async fn resolve_prescription_draft(
                 let quantity = clean_rx_text(item.quantity.clone(), 500);
                 let notes = clean_rx_text(item.notes.clone(), 1000);
                 let previous = previous_items.iter().find(|old| old.id == item.id);
-                db::insert_prescription_item(connection, &db::NewPrescriptionItem {
-                    id: &item.id,
-                    prescription_id: &prescription.id,
-                    position: item.position,
-                    med_name: item.med_name.trim(),
-                    dose: dose.as_deref(),
-                    route: route.as_deref(),
-                    frequency: frequency.as_deref(),
-                    duration: duration.as_deref(),
-                    quantity: quantity.as_deref(),
-                    quantity_number: item.quantity_number,
-                    notes: notes.as_deref(),
-                    created_at: previous.map(|old| old.created_at.as_str()).unwrap_or(&at),
-                    updated_at: &at,
-                    created_by: previous.and_then(|old| old.created_by.as_deref()).or(Some(&actor_id)),
-                })?;
+                db::insert_prescription_item(
+                    connection,
+                    &db::NewPrescriptionItem {
+                        id: &item.id,
+                        prescription_id: &prescription.id,
+                        position: item.position,
+                        med_name: item.med_name.trim(),
+                        dose: dose.as_deref(),
+                        route: route.as_deref(),
+                        frequency: frequency.as_deref(),
+                        duration: duration.as_deref(),
+                        quantity: quantity.as_deref(),
+                        quantity_number: item.quantity_number,
+                        notes: notes.as_deref(),
+                        created_at: previous.map(|old| old.created_at.as_str()).unwrap_or(&at),
+                        updated_at: &at,
+                        created_by: previous
+                            .and_then(|old| old.created_by.as_deref())
+                            .or(Some(&actor_id)),
+                    },
+                )?;
             }
-            record_audit(connection, Some(&actor_id), "resolve_prescription_draft", "prescription",
-                &prescription.id, None, &at)?;
-            finish_draft_mutation(connection, &clinic_id, &prescription.id, &actor_id,
-                Some(&input.operation_id), &request_json)
+            record_audit(
+                connection,
+                Some(&actor_id),
+                "resolve_prescription_draft",
+                "prescription",
+                &prescription.id,
+                None,
+                &at,
+            )?;
+            finish_draft_mutation(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                &actor_id,
+                Some(&input.operation_id),
+                &request_json,
+            )
         })
-    }).await
+    })
+    .await
 }
 
 pub async fn get_prescription(
@@ -3403,7 +3602,11 @@ impl PrescriptionDocument {
 
     fn age_date(&self) -> Option<NaiveDate> {
         if self.issued_at.is_empty() {
-            Some(chrono::Utc::now().with_timezone(&ecuador_offset()).date_naive())
+            Some(
+                chrono::Utc::now()
+                    .with_timezone(&ecuador_offset())
+                    .date_naive(),
+            )
         } else {
             NaiveDate::parse_from_str(&self.file_date(), "%d-%m-%Y").ok()
         }
@@ -3777,11 +3980,22 @@ pub async fn prescription_document(
             live_document_locked(connection, prescription, clinic_id, actor_name)?
         } else {
             let snapshot = read_issued_snapshot(&prescription)?;
-            frozen_document(&prescription, snapshot,
-                db::find_verification_code_by_prescription(connection, &prescription.id)?.map(|code| code.code))
+            frozen_document(
+                &prescription,
+                snapshot,
+                db::find_verification_code_by_prescription(connection, &prescription.id)?
+                    .map(|code| code.code),
+            )
         };
-        record_audit(connection, Some(&actor_id), "sensitive_read", "prescription",
-            &document.prescription_id, Some(json!({ "scope": "pdf" })), &auth_server::now())?;
+        record_audit(
+            connection,
+            Some(&actor_id),
+            "sensitive_read",
+            "prescription",
+            &document.prescription_id,
+            Some(json!({ "scope": "pdf" })),
+            &auth_server::now(),
+        )?;
         Ok(document)
     })
     .await
@@ -3793,79 +4007,88 @@ fn live_document_locked(
     clinic_id: String,
     actor_name: String,
 ) -> Result<PrescriptionDocument, AuthError> {
-        let version_id = prescription.template_version_id.clone().ok_or_else(|| {
-            AuthError::Unprocessable("La receta no tiene una versión fijada.".to_owned())
-        })?;
-        let version = db::find_template_version_by_id(connection, &version_id)?
-            .ok_or_else(|| AuthError::NotFound("Versión de plantilla no encontrada.".to_owned()))?;
-        let margin_mm = crate::forms::template_theme_margin(version.theme.as_deref());
-        let asset_ids = db::list_template_version_asset_ids(connection, &version.id)?;
-        let patient = db::find_patient_any(connection, &clinic_id, &prescription.patient_id)?
-            .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
-        let doctor = match prescription.doctor_id.as_deref() {
-            Some(doctor_id) => db::find_doctor_by_id(connection, doctor_id)?,
-            None => None,
-        };
-        let doctor_profile = match doctor.as_ref() {
-            Some(doctor) => db::find_profile_by_id(connection, &doctor.profile_id)?,
-            None => None,
-        };
-        let clinic = db::find_clinic_by_id(connection, &clinic_id)?
-            .ok_or_else(|| AuthError::NotFound("Clínica no encontrada.".to_owned()))?;
-        let items = db::list_prescription_items(connection, &prescription.id)?;
-        let doctor_name = doctor_profile
-            .map(|profile| profile.display_name)
-            .unwrap_or(actor_name);
-        Ok(PrescriptionDocument {
-            prescription_id: prescription.id,
-            clinic_id,
-            status: prescription.status,
-            rx_number: prescription.rx_number,
-            verification_code: None,
-            doc_json: version.doc_json,
-            margin_mm,
-            asset_ids,
-            items,
-            patient_name: patient.full_name,
-            patient_national_id: patient.national_id,
-            patient_birth_date: patient.birth_date,
-            patient_hcl: patient.medical_record_no,
-            patient_allergies: patient.allergies,
-            patient_sex: patient.sex,
-            doctor_name,
-            doctor_specialty: doctor.as_ref().and_then(|doctor| doctor.specialty.clone()),
-            doctor_national_id: doctor
-                .as_ref()
-                .and_then(|doctor| doctor.national_id.clone()),
-            doctor_license_no: doctor.as_ref().and_then(|doctor| doctor.license_no.clone()),
-            doctor_phone: doctor.as_ref().and_then(|doctor| doctor.phone.clone()),
-            doctor_email: doctor.as_ref().and_then(|doctor| doctor.email.clone()),
-            clinic_name: clinic.name,
-            clinic_address: clinic.address,
-            clinic_phone: clinic.phone,
-            diagnosis: prescription.diagnosis,
-            recetario_type: prescription.recetario_type,
-            validity_days: prescription.validity_days,
-            warning_signs: prescription.warning_signs,
-            instructions: prescription.instructions,
-            issued_at: prescription.signed_at.unwrap_or_default(),
-            issued_snapshot: None,
-        })
+    let version_id = prescription.template_version_id.clone().ok_or_else(|| {
+        AuthError::Unprocessable("La receta no tiene una versión fijada.".to_owned())
+    })?;
+    let version = db::find_template_version_by_id(connection, &version_id)?
+        .ok_or_else(|| AuthError::NotFound("Versión de plantilla no encontrada.".to_owned()))?;
+    let margin_mm = crate::forms::template_theme_margin(version.theme.as_deref());
+    let asset_ids = db::list_template_version_asset_ids(connection, &version.id)?;
+    let patient = db::find_patient_any(connection, &clinic_id, &prescription.patient_id)?
+        .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
+    let doctor = match prescription.doctor_id.as_deref() {
+        Some(doctor_id) => db::find_doctor_by_id(connection, doctor_id)?,
+        None => None,
+    };
+    let doctor_profile = match doctor.as_ref() {
+        Some(doctor) => db::find_profile_by_id(connection, &doctor.profile_id)?,
+        None => None,
+    };
+    let clinic = db::find_clinic_by_id(connection, &clinic_id)?
+        .ok_or_else(|| AuthError::NotFound("Clínica no encontrada.".to_owned()))?;
+    let items = db::list_prescription_items(connection, &prescription.id)?;
+    let doctor_name = doctor_profile
+        .map(|profile| profile.display_name)
+        .unwrap_or(actor_name);
+    Ok(PrescriptionDocument {
+        prescription_id: prescription.id,
+        clinic_id,
+        status: prescription.status,
+        rx_number: prescription.rx_number,
+        verification_code: None,
+        doc_json: version.doc_json,
+        margin_mm,
+        asset_ids,
+        items,
+        patient_name: patient.full_name,
+        patient_national_id: patient.national_id,
+        patient_birth_date: patient.birth_date,
+        patient_hcl: patient.medical_record_no,
+        patient_allergies: patient.allergies,
+        patient_sex: patient.sex,
+        doctor_name,
+        doctor_specialty: doctor.as_ref().and_then(|doctor| doctor.specialty.clone()),
+        doctor_national_id: doctor
+            .as_ref()
+            .and_then(|doctor| doctor.national_id.clone()),
+        doctor_license_no: doctor.as_ref().and_then(|doctor| doctor.license_no.clone()),
+        doctor_phone: doctor.as_ref().and_then(|doctor| doctor.phone.clone()),
+        doctor_email: doctor.as_ref().and_then(|doctor| doctor.email.clone()),
+        clinic_name: clinic.name,
+        clinic_address: clinic.address,
+        clinic_phone: clinic.phone,
+        diagnosis: prescription.diagnosis,
+        recetario_type: prescription.recetario_type,
+        validity_days: prescription.validity_days,
+        warning_signs: prescription.warning_signs,
+        instructions: prescription.instructions,
+        issued_at: prescription.signed_at.unwrap_or_default(),
+        issued_snapshot: None,
+    })
 }
 
-fn read_issued_snapshot(prescription: &db::Prescription) -> Result<crate::api::IssuedSnapshot, AuthError> {
+fn read_issued_snapshot(
+    prescription: &db::Prescription,
+) -> Result<crate::api::IssuedSnapshot, AuthError> {
     let raw = prescription.issued_snapshot.as_deref().ok_or_else(|| AuthError::Unprocessable(
         "El documento original no está disponible: esta receta se emitió sin historial conservado. Consulte el ejemplar original; los datos de la receta y su verificación siguen disponibles.".to_owned()))?;
     let snapshot: crate::api::IssuedSnapshot = serde_json::from_str(raw).map_err(|_| AuthError::Unprocessable(
         "El historial del documento no se puede leer. Contacte al administrador y conserve el ejemplar original.".to_owned()))?;
-    snapshot.validate_structure().map_err(AuthError::Unprocessable)?;
-    if snapshot.prescription_id != prescription.id || snapshot.clinic_id != prescription.clinic_id
-        || snapshot.patient_id != prescription.patient_id || snapshot.client_id != prescription.client_id
+    snapshot
+        .validate_structure()
+        .map_err(AuthError::Unprocessable)?;
+    if snapshot.prescription_id != prescription.id
+        || snapshot.clinic_id != prescription.clinic_id
+        || snapshot.patient_id != prescription.patient_id
+        || snapshot.client_id != prescription.client_id
         || Some(snapshot.doctor_id.as_str()) != prescription.doctor_id.as_deref()
         || Some(snapshot.rx_number) != prescription.rx_number
         || Some(snapshot.issued_at.as_str()) != prescription.signed_at.as_deref()
     {
-        return Err(AuthError::Unprocessable("El documento conservado no corresponde a esta receta. Contacte al administrador.".to_owned()));
+        return Err(AuthError::Unprocessable(
+            "El documento conservado no corresponde a esta receta. Contacte al administrador."
+                .to_owned(),
+        ));
     }
     Ok(snapshot)
 }
@@ -3875,7 +4098,13 @@ fn frozen_document(
     snapshot: crate::api::IssuedSnapshot,
     verification_code: Option<String>,
 ) -> PrescriptionDocument {
-    let value = |key: &str| snapshot.variables.iter().find(|(name, _)| name == key).map(|(_, value)| value.clone());
+    let value = |key: &str| {
+        snapshot
+            .variables
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.clone())
+    };
     PrescriptionDocument {
         prescription_id: prescription.id.clone(),
         clinic_id: prescription.clinic_id.clone(),
@@ -3884,7 +4113,11 @@ fn frozen_document(
         verification_code,
         doc_json: snapshot.doc_json.clone(),
         margin_mm: crate::forms::template_theme_margin(snapshot.theme.as_deref()),
-        asset_ids: snapshot.assets.iter().map(|asset| asset.id.clone()).collect(),
+        asset_ids: snapshot
+            .assets
+            .iter()
+            .map(|asset| asset.id.clone())
+            .collect(),
         items: Vec::new(),
         patient_name: value("patient.name").unwrap_or_default(),
         patient_national_id: value("patient.national_id"),
@@ -3932,10 +4165,21 @@ fn capture_issued_snapshot(
     actor_id: &str,
     device_id: &str,
 ) -> Result<crate::api::IssuedSnapshot, AuthError> {
-    let version_id = prescription.template_version_id.as_deref().ok_or_else(|| AuthError::Unprocessable("La receta no tiene plantilla.".to_owned()))?;
-    let version = template_version_for_prescription(connection, &prescription.clinic_id, version_id)?;
-    let actor_name = db::find_profile_by_id(connection, actor_id)?.ok_or(AuthError::Internal)?.display_name;
-    let document = live_document_locked(connection, prescription.clone(), prescription.clinic_id.clone(), actor_name)?;
+    let version_id = prescription
+        .template_version_id
+        .as_deref()
+        .ok_or_else(|| AuthError::Unprocessable("La receta no tiene plantilla.".to_owned()))?;
+    let version =
+        template_version_for_prescription(connection, &prescription.clinic_id, version_id)?;
+    let actor_name = db::find_profile_by_id(connection, actor_id)?
+        .ok_or(AuthError::Internal)?
+        .display_name;
+    let document = live_document_locked(
+        connection,
+        prescription.clone(),
+        prescription.clinic_id.clone(),
+        actor_name,
+    )?;
     let snapshot = crate::api::IssuedSnapshot {
         version: 1,
         prescription_id: prescription.id.clone(),
@@ -3957,7 +4201,9 @@ fn capture_issued_snapshot(
         variables: document.variables(),
         medications: document.medications(),
     };
-    snapshot.validate_structure().map_err(AuthError::Unprocessable)?;
+    snapshot
+        .validate_structure()
+        .map_err(AuthError::Unprocessable)?;
     Ok(snapshot)
 }
 
@@ -3975,16 +4221,19 @@ fn finish_issuance(
     }
     prescription.issued_snapshot = Some(raw);
     let (code, code_hash) = new_verification_code();
-    db::insert_verification_code(connection, &db::NewVerificationCode {
-        id: &Uuid::now_v7().to_string(),
-        prescription_id: &prescription.id,
-        code: &code,
-        code_hash: &code_hash,
-        status: "valid",
-        created_at: at,
-        updated_at: at,
-        created_by: Some(actor_id),
-    })?;
+    db::insert_verification_code(
+        connection,
+        &db::NewVerificationCode {
+            id: &Uuid::now_v7().to_string(),
+            prescription_id: &prescription.id,
+            code: &code,
+            code_hash: &code_hash,
+            status: "valid",
+            created_at: at,
+            updated_at: at,
+            created_by: Some(actor_id),
+        },
+    )?;
     prescription_detail_locked(connection, prescription)
 }
 
@@ -3994,10 +4243,14 @@ fn require_issuance_revision(
     expected_revision: i64,
 ) -> Result<(), AuthError> {
     if expected_revision < 0 {
-        return Err(AuthError::BadRequest("La revisión de la receta no es válida.".to_owned()));
+        return Err(AuthError::BadRequest(
+            "La revisión de la receta no es válida.".to_owned(),
+        ));
     }
     if prescription.revision != expected_revision {
-        return Err(AuthError::DraftConflict(Box::new(prescription_detail_locked(connection, prescription.clone())?)));
+        return Err(AuthError::DraftConflict(Box::new(
+            prescription_detail_locked(connection, prescription.clone())?,
+        )));
     }
     Ok(())
 }
@@ -4102,7 +4355,9 @@ pub async fn sign_prescription(
                 if prescription.rx_number.is_some() {
                     return prescription_detail_locked(connection, prescription);
                 }
-                return Err(AuthError::Conflict("Solo un borrador se puede firmar.".to_owned()));
+                return Err(AuthError::Conflict(
+                    "Solo un borrador se puede firmar.".to_owned(),
+                ));
             }
             prescription_sign_allowed(role, Some(doctor_id), &prescription)?;
             let warnings = prescription_warnings(connection, &prescription)?;
@@ -4111,12 +4366,26 @@ pub async fn sign_prescription(
             }
             let at = auth_server::now();
             let number = next_rx_number(connection, &clinic_id)?;
-            db::mark_prescription_signed(connection, &clinic_id, &prescription.id, doctor_id, number, &at)?;
+            db::mark_prescription_signed(
+                connection,
+                &clinic_id,
+                &prescription.id,
+                doctor_id,
+                number,
+                &at,
+            )?;
             let signed = db::find_prescription_by_id(connection, &clinic_id, &prescription.id)?
                 .ok_or(AuthError::Internal)?;
             let detail = finish_issuance(connection, signed, &actor_id, &device_id, &at)?;
-            record_audit(connection, Some(&actor_id), "sign_prescription", "prescription", &prescription.id,
-                Some(json!({ "rx_number": number, "warnings": warnings })), &at)?;
+            record_audit(
+                connection,
+                Some(&actor_id),
+                "sign_prescription",
+                "prescription",
+                &prescription.id,
+                Some(json!({ "rx_number": number, "warnings": warnings })),
+                &at,
+            )?;
             Ok(detail)
         })
     })
@@ -4150,12 +4419,17 @@ pub async fn void_prescription(
                 db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                     .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
             require_prescription_read(role, doctor_id.as_deref(), &prescription)?;
-            if role != Some(Role::Doctor) || doctor_id.as_deref() != prescription.doctor_id.as_deref() || doctor_id.is_none() {
+            if role != Some(Role::Doctor)
+                || doctor_id.as_deref() != prescription.doctor_id.as_deref()
+                || doctor_id.is_none()
+            {
                 return Err(AuthError::NotFound("Receta no encontrada.".to_owned()));
             }
             if prescription.status == "voided" {
                 if prescription.void_reason.as_deref() != Some(&reason) {
-                    return Err(AuthError::Conflict("La receta ya fue anulada con otro motivo.".to_owned()));
+                    return Err(AuthError::Conflict(
+                        "La receta ya fue anulada con otro motivo.".to_owned(),
+                    ));
                 }
                 return prescription_detail_locked(connection, prescription);
             }
@@ -4195,7 +4469,9 @@ pub async fn supersede_prescription(
     let device_id = actor.device_id.clone().unwrap_or_default();
     let client_id = input.client_id;
     if client_id.trim().is_empty() || client_id.trim().len() > 200 {
-        return Err(AuthError::BadRequest("El identificador de cliente no es válido.".to_owned()));
+        return Err(AuthError::BadRequest(
+            "El identificador de cliente no es válido.".to_owned(),
+        ));
     }
     let diagnosis_override = clean_rx_text(input.diagnosis, 2000);
     let validity_override = clean_rx_text(input.validity, 200);
@@ -4207,13 +4483,22 @@ pub async fn supersede_prescription(
                 db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                     .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
             require_prescription_read(role, doctor_id.as_deref(), &original)?;
-            if role != Some(Role::Doctor) || doctor_id.is_none() || doctor_id.as_deref() != original.doctor_id.as_deref() {
+            if role != Some(Role::Doctor)
+                || doctor_id.is_none()
+                || doctor_id.as_deref() != original.doctor_id.as_deref()
+            {
                 return Err(AuthError::NotFound("Receta no encontrada.".to_owned()));
             }
             require_issuance_revision(connection, &original, input.expected_revision)?;
-            let diagnosis = diagnosis_override.as_deref().or(original.diagnosis.as_deref());
-            let validity = validity_override.as_deref().or(original.validity.as_deref());
-            let instructions = instructions_override.as_deref().or(original.instructions.as_deref());
+            let diagnosis = diagnosis_override
+                .as_deref()
+                .or(original.diagnosis.as_deref());
+            let validity = validity_override
+                .as_deref()
+                .or(original.validity.as_deref());
+            let instructions = instructions_override
+                .as_deref()
+                .or(original.instructions.as_deref());
             if let Some(existing) =
                 db::find_prescription_by_client_id(connection, &clinic_id, client_id)?
             {
@@ -4226,7 +4511,9 @@ pub async fn supersede_prescription(
                     || existing.validity.as_deref() != validity
                     || existing.instructions.as_deref() != instructions
                 {
-                    return Err(AuthError::Conflict("El identificador de cliente ya está en uso.".to_owned()));
+                    return Err(AuthError::Conflict(
+                        "El identificador de cliente ya está en uso.".to_owned(),
+                    ));
                 }
                 return prescription_detail_locked(connection, existing);
             }
@@ -4287,7 +4574,8 @@ pub async fn supersede_prescription(
                     },
                 )?;
             }
-            let created = db::find_prescription_by_id(connection, &clinic_id, &new_id)?.ok_or(AuthError::Internal)?;
+            let created = db::find_prescription_by_id(connection, &clinic_id, &new_id)?
+                .ok_or(AuthError::Internal)?;
             let detail = finish_issuance(connection, created, &actor_id, &device_id, &at)?;
             db::mark_prescription_superseded(connection, &clinic_id, &original.id, &at)?;
             if db::set_verification_code_status(connection, &original.id, "superseded", &at)? != 1 {
@@ -4316,7 +4604,10 @@ pub async fn supersede_prescription(
 mod issued_snapshot_tests {
     #[tokio::test]
     async fn patient_arco_export_route() {
-        use axum::{body::{to_bytes, Body}, http::{Request, StatusCode}};
+        use axum::{
+            body::{to_bytes, Body},
+            http::{Request, StatusCode},
+        };
         use tower::ServiceExt;
 
         const ID: &str = "00000000-0000-7000-8000-000000000001";
@@ -4368,25 +4659,45 @@ mod issued_snapshot_tests {
             }
         }
         let author = actor(pool, "actor");
-        sign_prescription(pool, &author, "rx".to_owned(), online_input()).await.unwrap();
+        sign_prescription(pool, &author, "rx".to_owned(), online_input())
+            .await
+            .unwrap();
         let app = crate::api_server::router(auth_server::AppState {
-            pool: pool.clone(), cookie_secure: false, assets: None,
+            pool: pool.clone(),
+            cookie_secure: false,
+            assets: None,
         });
         let request = |method: &str, path: String, token: &str, body: Body| {
             let app = app.clone();
-            let request = Request::builder().method(method).uri(path)
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
                 .header("content-type", "application/json")
                 .header("cookie", format!("persona_session={token}"))
-                .body(body).unwrap();
+                .body(body)
+                .unwrap();
             async move {
                 let response = app.oneshot(request).await.unwrap();
                 let (parts, body) = response.into_parts();
-                let body: Value = serde_json::from_slice(&to_bytes(body, 2_000_000).await.unwrap()).unwrap();
+                let body: Value =
+                    serde_json::from_slice(&to_bytes(body, 2_000_000).await.unwrap()).unwrap();
                 (parts, body)
             }
         };
-        let export = |id, token| request("POST", format!("/api/patients/{id}/export"), token, Body::empty());
-        for (token, status) in [("", 401), ("expired", 401), ("revoked", 401), ("doctor", 403)] {
+        let export = |id, token| {
+            request(
+                "POST",
+                format!("/api/patients/{id}/export"),
+                token,
+                Body::empty(),
+            )
+        };
+        for (token, status) in [
+            ("", 401),
+            ("expired", 401),
+            ("revoked", 401),
+            ("doctor", 403),
+        ] {
             let (parts, body) = export(ID, token).await;
             assert_eq!(parts.status.as_u16(), status);
             assert!(body.get("patient").is_none());
@@ -4400,9 +4711,17 @@ mod issued_snapshot_tests {
         let (parts, before) = export(ID, "admin").await;
         assert_eq!(parts.status, StatusCode::OK);
         assert_eq!(parts.headers["cache-control"], "no-store");
-        assert_eq!(parts.headers["content-type"], "application/json; charset=utf-8");
-        let filename = parts.headers["content-disposition"].to_str().unwrap()
-            .strip_prefix("attachment; filename=\"").unwrap().strip_suffix(".json\"").unwrap();
+        assert_eq!(
+            parts.headers["content-type"],
+            "application/json; charset=utf-8"
+        );
+        let filename = parts.headers["content-disposition"]
+            .to_str()
+            .unwrap()
+            .strip_prefix("attachment; filename=\"")
+            .unwrap()
+            .strip_suffix(".json\"")
+            .unwrap();
         assert_ne!(filename, ID);
         assert!(Uuid::parse_str(filename).is_ok());
         assert_eq!(before["schemaVersion"], 1);
@@ -4422,25 +4741,62 @@ mod issued_snapshot_tests {
         assert!(!before.to_string().contains("Unrelated diagnosis"));
 
         for (method, path, body) in [
-            ("POST", "/api/prescriptions", json!({"patientId": ID, "templateVersionId": "version",
-                "clientId": "local-draft", "diagnosis": "New acknowledged draft"})),
-            ("PUT", "/api/prescriptions/draft-1", json!({"expectedRevision": 0,
-                "operationId": "draft-edit", "diagnosis": "Acknowledged edit"})),
+            (
+                "POST",
+                "/api/prescriptions",
+                json!({"patientId": ID, "templateVersionId": "version",
+                "clientId": "local-draft", "diagnosis": "New acknowledged draft"}),
+            ),
+            (
+                "PUT",
+                "/api/prescriptions/draft-1",
+                json!({"expectedRevision": 0,
+                "operationId": "draft-edit", "diagnosis": "Acknowledged edit"}),
+            ),
         ] {
-            let (parts, body) = request(method, path.to_owned(), "doctor", Body::from(body.to_string())).await;
+            let (parts, body) = request(
+                method,
+                path.to_owned(),
+                "doctor",
+                Body::from(body.to_string()),
+            )
+            .await;
             assert!(parts.status.is_success(), "{}: {body}", parts.status);
         }
-        let replacement = supersede_prescription(pool, &author, "rx".to_owned(), PrescriptionSupersedeInput {
-            client_id: "replacement-client".to_owned(), expected_revision: 0,
-            diagnosis: Some("Corrected diagnosis".to_owned()),
-            validity: None, instructions: None, acknowledge_warnings: true,
-        }).await.unwrap();
+        let replacement = supersede_prescription(
+            pool,
+            &author,
+            "rx".to_owned(),
+            PrescriptionSupersedeInput {
+                client_id: "replacement-client".to_owned(),
+                expected_revision: 0,
+                diagnosis: Some("Corrected diagnosis".to_owned()),
+                validity: None,
+                instructions: None,
+                acknowledge_warnings: true,
+            },
+        )
+        .await
+        .unwrap();
         let replacement_id = replacement.prescription.id;
-        void_prescription(pool, &author, replacement_id.clone(), "Synthetic reason".to_owned()).await.unwrap();
+        void_prescription(
+            pool,
+            &author,
+            replacement_id.clone(),
+            "Synthetic reason".to_owned(),
+        )
+        .await
+        .unwrap();
         let (_, after) = export(ID, "admin").await;
         let rows = after["prescriptions"].as_array().unwrap();
         assert_eq!(rows.len(), 205);
-        assert!(before["prescriptions"].as_array().unwrap().iter().find(|r| r["id"] == "draft-1").unwrap()["diagnosis"].is_null());
+        assert!(before["prescriptions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "draft-1")
+            .unwrap()["diagnosis"]
+            .is_null());
         for diagnosis in ["New acknowledged draft", "Acknowledged edit"] {
             let draft = rows.iter().find(|r| r["diagnosis"] == diagnosis).unwrap();
             assert_eq!(draft["status"], "draft");
@@ -4456,20 +4812,41 @@ mod issued_snapshot_tests {
         assert_eq!(voided["supersedesId"], "rx");
         assert_eq!(voided["voidReason"], "Synthetic reason");
         assert_eq!(voided["verification"]["status"], "voided");
-        let (parts, _) = request("GET", "/api/clinic/export".to_owned(), "doctor", Body::empty()).await;
+        let (parts, _) = request(
+            "GET",
+            "/api/clinic/export".to_owned(),
+            "doctor",
+            Body::empty(),
+        )
+        .await;
         assert_eq!(parts.status, StatusCode::FORBIDDEN);
-        let (parts, clinic) = request("GET", "/api/clinic/export".to_owned(), "admin", Body::empty()).await;
+        let (parts, clinic) = request(
+            "GET",
+            "/api/clinic/export".to_owned(),
+            "admin",
+            Body::empty(),
+        )
+        .await;
         assert!(parts.status.is_success());
-        assert!(clinic["patients"].as_array().unwrap().iter().any(|p| p["id"] == "patient"));
+        assert!(clinic["patients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "patient"));
         assert!(clinic.get("schemaVersion").is_none());
         pool.get().unwrap().batch_execute("CREATE TRIGGER fail_patient_export BEFORE INSERT ON audit_log WHEN NEW.action='patient_export' BEGIN SELECT RAISE(ABORT,'audit failure'); END;").unwrap();
         let (parts, body) = export(ID, "admin").await;
         assert_eq!(parts.status, StatusCode::INTERNAL_SERVER_ERROR);
         assert!(!parts.headers.contains_key("content-disposition"));
         assert!(body.get("patient").is_none());
-        use crate::schema::audit_log::dsl::{action, actor_id, at, audit_log, entity_id, metadata_json};
-        let events = audit_log.filter(action.eq("patient_export")).select((actor_id, entity_id, metadata_json, at))
-            .load::<(Option<String>, String, Option<String>, String)>(&mut *pool.get().unwrap()).unwrap();
+        use crate::schema::audit_log::dsl::{
+            action, actor_id, at, audit_log, entity_id, metadata_json,
+        };
+        let events = audit_log
+            .filter(action.eq("patient_export"))
+            .select((actor_id, entity_id, metadata_json, at))
+            .load::<(Option<String>, String, Option<String>, String)>(&mut *pool.get().unwrap())
+            .unwrap();
         assert_eq!(events.len(), 2);
         for (actor, entity, metadata, timestamp) in events {
             assert_eq!(actor.as_deref(), Some("other"));
@@ -4490,15 +4867,26 @@ mod issued_snapshot_tests {
     use diesel::r2d2::{ConnectionManager, Pool};
     use diesel_migrations::MigrationHarness;
 
-    struct Fixture { pool: DbPool, path: std::path::PathBuf }
+    struct Fixture {
+        pool: DbPool,
+        path: std::path::PathBuf,
+    }
 
     impl Drop for Fixture {
-        fn drop(&mut self) { let _ = std::fs::remove_file(&self.path); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 
     fn fixture() -> Fixture {
-        let path = std::env::temp_dir().join(format!("persona-issued-snapshot-{}.sqlite", Uuid::now_v7()));
-        let pool = Pool::builder().max_size(1).build(ConnectionManager::<SqliteConnection>::new(path.to_string_lossy().into_owned())).unwrap();
+        let path =
+            std::env::temp_dir().join(format!("persona-issued-snapshot-{}.sqlite", Uuid::now_v7()));
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(ConnectionManager::<SqliteConnection>::new(
+                path.to_string_lossy().into_owned(),
+            ))
+            .unwrap();
         {
             let mut connection = pool.get().unwrap();
             connection.batch_execute("PRAGMA foreign_keys=ON;").unwrap();
@@ -4527,9 +4915,11 @@ mod issued_snapshot_tests {
                 INSERT INTO assets(id,clinic_id,object_key,owner_type,owner_id,kind,content_type,size_bytes,sha256,status,created_at,updated_at)
                     VALUES ('asset','clinic','clinic/asset','clinic','clinic','logo','image/png',1,'0000000000000000000000000000000000000000000000000000000000000000','ready','2026','2026');
             ").unwrap();
-            let mut document = crate::forms::parse_document(&crate::forms::default_document_json()).unwrap();
+            let mut document =
+                crate::forms::parse_document(&crate::forms::default_document_json()).unwrap();
             document.letterhead.logo_asset_id = Some("asset".to_owned());
-            document.letterhead.doctor_details = "{{doctor.name}} · {{doctor.specialty}}".to_owned();
+            document.letterhead.doctor_details =
+                "{{doctor.name}} · {{doctor.specialty}}".to_owned();
             document.letterhead.clinic_details = "{{clinic.name}} · {{clinic.address}}".to_owned();
             diesel::sql_query("INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,theme,status,created_at,updated_at) VALUES ('version','template',1,?,'{}','{\"margin_mm\":21}','published','2026','2026')")
                 .bind::<diesel::sql_types::Text,_>(serde_json::to_string(&document).unwrap()).execute(&mut *connection).unwrap();
@@ -4547,18 +4937,27 @@ mod issued_snapshot_tests {
 
     fn actor(pool: &DbPool, id: &str) -> ActorContext {
         let mut connection = pool.get().unwrap();
-        let member = db::find_membership_by_profile(&mut connection, id).unwrap().unwrap();
+        let member = db::find_membership_by_profile(&mut connection, id)
+            .unwrap()
+            .unwrap();
         ActorContext {
             user: db::find_user_by_id(&mut connection, id).unwrap().unwrap(),
-            session_id: "session".to_owned(), device_id: Some("device".to_owned()),
-            profile: db::find_profile_by_id(&mut connection, id).unwrap().unwrap(),
+            session_id: "session".to_owned(),
+            device_id: Some("device".to_owned()),
+            profile: db::find_profile_by_id(&mut connection, id)
+                .unwrap()
+                .unwrap(),
             clinic: db::find_clinic_by_id(&mut connection, &member.clinic_id).unwrap(),
-            doctor: db::find_doctor_by_profile_id(&mut connection, id).unwrap(), member: Some(member),
+            doctor: db::find_doctor_by_profile_id(&mut connection, id).unwrap(),
+            member: Some(member),
         }
     }
 
     fn online_input() -> PrescriptionSignInput {
-        PrescriptionSignInput { expected_revision: 0, acknowledge_warnings: true }
+        PrescriptionSignInput {
+            expected_revision: 0,
+            acknowledge_warnings: true,
+        }
     }
 
     fn mutate_live(pool: &DbPool) {
@@ -4575,36 +4974,79 @@ mod issued_snapshot_tests {
         let fixture = fixture();
         let pool = &fixture.pool;
         let author = actor(pool, "actor");
-        let first = sign_prescription(pool, &author, "rx".to_owned(), online_input()).await.unwrap();
+        let first = sign_prescription(pool, &author, "rx".to_owned(), online_input())
+            .await
+            .unwrap();
         let snapshot = read_issued_snapshot(&first.prescription).unwrap();
-        let before = prescription_document(pool, &author, "rx".to_owned(), false).await.unwrap();
+        let before = prescription_document(pool, &author, "rx".to_owned(), false)
+            .await
+            .unwrap();
         assert_eq!(before.variables(), snapshot.variables);
         assert_eq!(before.medications(), snapshot.medications);
         assert_eq!(before.margin_mm, 21);
-        assert!(diesel::sql_query("UPDATE prescriptions SET issued_snapshot='{}' WHERE id='rx'")
-            .execute(&mut *pool.get().unwrap()).is_err());
+        assert!(
+            diesel::sql_query("UPDATE prescriptions SET issued_snapshot='{}' WHERE id='rx'")
+                .execute(&mut *pool.get().unwrap())
+                .is_err()
+        );
         assert_eq!(snapshot.assets[0].id, "asset");
         mutate_live(pool);
         pool.get().unwrap().batch_execute("UPDATE template_versions SET doc_json='{}',theme='{\"margin_mm\":40}'; UPDATE prescription_items SET med_name='Changed medication',dose='Changed dose'; UPDATE assets SET sha256='changed'; UPDATE prescriptions SET diagnosis='Changed diagnosis',warning_signs='Changed warning',instructions='Changed instructions';").unwrap();
-        let after = prescription_document(pool, &author, "rx".to_owned(), false).await.unwrap();
+        let after = prescription_document(pool, &author, "rx".to_owned(), false)
+            .await
+            .unwrap();
         assert_eq!(after.variables(), before.variables());
         assert_eq!(after.medications(), before.medications());
         assert_eq!(after.doc_json, before.doc_json);
         assert_eq!(after.margin_mm, before.margin_mm);
         assert_eq!(after.issued_snapshot, before.issued_snapshot);
-        let replay = sign_prescription(pool, &author, "rx".to_owned(), online_input()).await.unwrap();
-        assert_eq!(replay.prescription.issued_snapshot, first.prescription.issued_snapshot);
-        assert_eq!(replay.verification.as_ref().unwrap().code, first.verification.as_ref().unwrap().code);
-        assert!(get_prescription(pool, &actor(pool, "other"), "rx".to_owned()).await.is_err());
-        assert!(prescription_document(pool, &actor(pool, "foreign"), "rx".to_owned(), true).await.is_err());
-        let verification = verify_code(pool, &first.verification.as_ref().unwrap().code).await.unwrap();
+        let replay = sign_prescription(pool, &author, "rx".to_owned(), online_input())
+            .await
+            .unwrap();
+        assert_eq!(
+            replay.prescription.issued_snapshot,
+            first.prescription.issued_snapshot
+        );
+        assert_eq!(
+            replay.verification.as_ref().unwrap().code,
+            first.verification.as_ref().unwrap().code
+        );
+        assert!(
+            get_prescription(pool, &actor(pool, "other"), "rx".to_owned())
+                .await
+                .is_err()
+        );
+        assert!(
+            prescription_document(pool, &actor(pool, "foreign"), "rx".to_owned(), true)
+                .await
+                .is_err()
+        );
+        let verification = verify_code(pool, &first.verification.as_ref().unwrap().code)
+            .await
+            .unwrap();
         let public = json!({ "status": verification.status, "doctorName": verification.doctor_name, "issuedAt": verification.issued_at, "rxNumber": verification.rx_number });
         assert!(!public.to_string().contains("Issued patient"));
         assert!(!public.to_string().contains("Issued diagnosis"));
         assert!(public.get("issuedSnapshot").is_none());
-        let voided = void_prescription(pool, &author, "rx".to_owned(), "Test cancellation".to_owned()).await.unwrap();
-        assert_eq!(voided.prescription.issued_snapshot, first.prescription.issued_snapshot);
-        assert_eq!(prescription_document(pool, &author, "rx".to_owned(), true).await.unwrap().variables(), before.variables());
+        let voided = void_prescription(
+            pool,
+            &author,
+            "rx".to_owned(),
+            "Test cancellation".to_owned(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            voided.prescription.issued_snapshot,
+            first.prescription.issued_snapshot
+        );
+        assert_eq!(
+            prescription_document(pool, &author, "rx".to_owned(), true)
+                .await
+                .unwrap()
+                .variables(),
+            before.variables()
+        );
     }
 
     #[tokio::test]
@@ -4612,21 +5054,57 @@ mod issued_snapshot_tests {
         let fixture = fixture();
         let pool = &fixture.pool;
         pool.get().unwrap().batch_execute("CREATE TRIGGER fail_issue_audit BEFORE INSERT ON audit_log WHEN NEW.action = 'sign_prescription' BEGIN SELECT RAISE(ABORT,'issue failure'); END;").unwrap();
-        assert!(sign_prescription(pool, &actor(pool, "actor"), "rx".to_owned(), online_input()).await.is_err());
+        assert!(
+            sign_prescription(pool, &actor(pool, "actor"), "rx".to_owned(), online_input())
+                .await
+                .is_err()
+        );
         {
             let mut connection = pool.get().unwrap();
-            let saved = db::find_prescription_by_id(&mut connection, "clinic", "rx").unwrap().unwrap();
+            let saved = db::find_prescription_by_id(&mut connection, "clinic", "rx")
+                .unwrap()
+                .unwrap();
             assert_eq!(saved.status, "draft");
-            assert!(saved.rx_number.is_none() && saved.signed_at.is_none() && saved.issued_snapshot.is_none());
-            assert!(db::find_rx_counter(&mut connection, "clinic").unwrap().is_none());
-            assert!(db::find_verification_code_by_prescription(&mut connection, "rx").unwrap().is_none());
-            assert_eq!(crate::schema::audit_log::table.count().get_result::<i64>(&mut *connection).unwrap(), 0);
-            connection.batch_execute("DROP TRIGGER fail_issue_audit; UPDATE assets SET status='pending';").unwrap();
+            assert!(
+                saved.rx_number.is_none()
+                    && saved.signed_at.is_none()
+                    && saved.issued_snapshot.is_none()
+            );
+            assert!(db::find_rx_counter(&mut connection, "clinic")
+                .unwrap()
+                .is_none());
+            assert!(
+                db::find_verification_code_by_prescription(&mut connection, "rx")
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(
+                crate::schema::audit_log::table
+                    .count()
+                    .get_result::<i64>(&mut *connection)
+                    .unwrap(),
+                0
+            );
+            connection
+                .batch_execute("DROP TRIGGER fail_issue_audit; UPDATE assets SET status='pending';")
+                .unwrap();
         }
-        assert!(sign_prescription(pool, &actor(pool, "actor"), "rx".to_owned(), online_input()).await.is_err());
+        assert!(
+            sign_prescription(pool, &actor(pool, "actor"), "rx".to_owned(), online_input())
+                .await
+                .is_err()
+        );
         let mut connection = pool.get().unwrap();
-        assert!(db::find_rx_counter(&mut connection, "clinic").unwrap().is_none());
-        assert_eq!(db::find_prescription_by_id(&mut connection, "clinic", "rx").unwrap().unwrap().status, "draft");
+        assert!(db::find_rx_counter(&mut connection, "clinic")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            db::find_prescription_by_id(&mut connection, "clinic", "rx")
+                .unwrap()
+                .unwrap()
+                .status,
+            "draft"
+        );
     }
 
     #[tokio::test]
@@ -4634,21 +5112,46 @@ mod issued_snapshot_tests {
         let fixture = fixture();
         let pool = &fixture.pool;
         let author = actor(pool, "actor");
-        let first = sign_prescription(pool, &author, "rx".to_owned(), online_input()).await.unwrap();
-        let replacement = supersede_prescription(pool, &author, "rx".to_owned(), PrescriptionSupersedeInput {
-            client_id: "replacement-client".to_owned(), expected_revision: 0,
-            diagnosis: Some("Corrected diagnosis".to_owned()),
-            validity: None, instructions: None, acknowledge_warnings: true,
-        }).await.unwrap();
+        let first = sign_prescription(pool, &author, "rx".to_owned(), online_input())
+            .await
+            .unwrap();
+        let replacement = supersede_prescription(
+            pool,
+            &author,
+            "rx".to_owned(),
+            PrescriptionSupersedeInput {
+                client_id: "replacement-client".to_owned(),
+                expected_revision: 0,
+                diagnosis: Some("Corrected diagnosis".to_owned()),
+                validity: None,
+                instructions: None,
+                acknowledge_warnings: true,
+            },
+        )
+        .await
+        .unwrap();
         let replacement_id = replacement.prescription.id.clone();
         assert!(replacement.prescription.issued_snapshot.is_some());
-        assert_ne!(replacement.prescription.issued_snapshot, first.prescription.issued_snapshot);
-        let original = get_prescription(pool, &author, "rx".to_owned()).await.unwrap();
+        assert_ne!(
+            replacement.prescription.issued_snapshot,
+            first.prescription.issued_snapshot
+        );
+        let original = get_prescription(pool, &author, "rx".to_owned())
+            .await
+            .unwrap();
         assert_eq!(original.prescription.status, "superseded");
-        assert_eq!(original.prescription.issued_snapshot, first.prescription.issued_snapshot);
+        assert_eq!(
+            original.prescription.issued_snapshot,
+            first.prescription.issued_snapshot
+        );
         {
             let mut connection = pool.get().unwrap();
-            while connection.applied_migrations().unwrap().iter().any(|version| version.to_string() == "20261127000000") {
+            while connection
+                .applied_migrations()
+                .unwrap()
+                .iter()
+                .any(|version| version.to_string() == "20261127000000")
+            {
                 connection.revert_last_migration(db::MIGRATIONS).unwrap();
             }
             connection.batch_execute("
@@ -4660,37 +5163,57 @@ mod issued_snapshot_tests {
             connection.run_pending_migrations(db::MIGRATIONS).unwrap();
         }
         for id in ["rx", &replacement_id, "legacy-signed", "legacy-voided"] {
-            let detail = get_prescription(pool, &author, id.to_owned()).await.unwrap();
+            let detail = get_prescription(pool, &author, id.to_owned())
+                .await
+                .unwrap();
             assert!(detail.prescription.issued_snapshot.is_none());
-            assert!(matches!(prescription_document(pool, &author, id.to_owned(), true).await, Err(AuthError::Unprocessable(_))));
+            assert!(matches!(
+                prescription_document(pool, &author, id.to_owned(), true).await,
+                Err(AuthError::Unprocessable(_))
+            ));
         }
-        let pending = get_prescription(pool, &author, "pending-draft".to_owned()).await.unwrap();
+        let pending = get_prescription(pool, &author, "pending-draft".to_owned())
+            .await
+            .unwrap();
         assert!(pending.prescription.synced_at.is_none());
         assert_eq!(pending.prescription.status, "draft");
-        assert!(prescription_document(pool, &author, "pending-draft".to_owned(), true).await.is_ok());
+        assert!(
+            prescription_document(pool, &author, "pending-draft".to_owned(), true)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn online_first_prescriptions_private_delivery_and_preview_pdf_use_frozen_inputs() {
         use axum::extract::{Path, State};
         async fn body(response: axum::response::Response) -> Vec<u8> {
-            axum::body::to_bytes(response.into_body(), 2_000_000).await.unwrap().to_vec()
+            axum::body::to_bytes(response.into_body(), 2_000_000)
+                .await
+                .unwrap()
+                .to_vec()
         }
         let headers = |id: &str| {
             let mut headers = axum::http::HeaderMap::new();
-            headers.insert(axum::http::header::COOKIE, format!("persona_session={id}").parse().unwrap());
+            headers.insert(
+                axum::http::header::COOKIE,
+                format!("persona_session={id}").parse().unwrap(),
+            );
             headers
         };
         let fixture = fixture();
         let pool = &fixture.pool;
         {
             let mut connection = pool.get().unwrap();
-            let version = db::find_template_version_by_id(&mut connection, "version").unwrap().unwrap();
+            let version = db::find_template_version_by_id(&mut connection, "version")
+                .unwrap()
+                .unwrap();
             let mut document = crate::forms::parse_document(&version.doc_json).unwrap();
             document.letterhead.logo_asset_id = None;
             diesel::sql_query("UPDATE template_versions SET doc_json=? WHERE id='version'")
-                .bind::<diesel::sql_types::Text,_>(serde_json::to_string(&document).unwrap())
-                .execute(&mut *connection).unwrap();
+                .bind::<diesel::sql_types::Text, _>(serde_json::to_string(&document).unwrap())
+                .execute(&mut *connection)
+                .unwrap();
             connection.batch_execute("
                 DELETE FROM template_version_assets WHERE template_version_id='version';
                 INSERT INTO users(id,email,password_hash,display_name,created_at,updated_at)
@@ -4714,37 +5237,99 @@ mod issued_snapshot_tests {
                     .execute(&mut *connection).unwrap();
             }
         }
-        sign_prescription(pool, &actor(pool, "actor"), "rx".to_owned(), online_input()).await.unwrap();
-        let app = auth_server::AppState { pool: pool.clone(), cookie_secure: false, assets: None };
-        let response = crate::api_server::get_prescription(State(app.clone()), headers("actor"), Path("rx".to_owned())).await.unwrap();
+        sign_prescription(pool, &actor(pool, "actor"), "rx".to_owned(), online_input())
+            .await
+            .unwrap();
+        let app = auth_server::AppState {
+            pool: pool.clone(),
+            cookie_secure: false,
+            assets: None,
+        };
+        let response = crate::api_server::get_prescription(
+            State(app.clone()),
+            headers("actor"),
+            Path("rx".to_owned()),
+        )
+        .await
+        .unwrap();
         let detail: serde_json::Value = serde_json::from_slice(&body(response).await).unwrap();
         assert_eq!(detail["issuedSnapshot"]["version"], 1);
         assert_eq!(detail["historyAvailability"], "available");
         for who in ["other", "foreign"] {
-            assert!(crate::api_server::get_prescription(State(app.clone()), headers(who), Path("rx".to_owned())).await.is_err());
-            assert!(crate::pdf_server::prescription_preview(State(app.clone()), headers(who), Path("rx".to_owned())).await.is_err());
+            assert!(crate::api_server::get_prescription(
+                State(app.clone()),
+                headers(who),
+                Path("rx".to_owned())
+            )
+            .await
+            .is_err());
+            assert!(crate::pdf_server::prescription_preview(
+                State(app.clone()),
+                headers(who),
+                Path("rx".to_owned())
+            )
+            .await
+            .is_err());
         }
-        let response = crate::pdf_server::prescription_preview(State(app.clone()), headers("actor"), Path("rx".to_owned())).await.unwrap();
+        let response = crate::pdf_server::prescription_preview(
+            State(app.clone()),
+            headers("actor"),
+            Path("rx".to_owned()),
+        )
+        .await
+        .unwrap();
         let before: serde_json::Value = serde_json::from_slice(&body(response).await).unwrap();
         mutate_live(pool);
         pool.get().unwrap().batch_execute("UPDATE template_versions SET doc_json='{}',theme='{\"margin_mm\":40}' WHERE id='version'; UPDATE prescriptions SET diagnosis='Changed diagnosis' WHERE id='rx'; UPDATE prescription_items SET med_name='Changed medication';").unwrap();
-        let response = crate::pdf_server::prescription_preview(State(app.clone()), headers("secretary"), Path("rx".to_owned())).await.unwrap();
+        let response = crate::pdf_server::prescription_preview(
+            State(app.clone()),
+            headers("secretary"),
+            Path("rx".to_owned()),
+        )
+        .await
+        .unwrap();
         let after: serde_json::Value = serde_json::from_slice(&body(response).await).unwrap();
-        for key in ["variables", "medications", "docJson", "marginMm", "issuedAt", "imageSources", "qrDataUrl"] {
+        for key in [
+            "variables",
+            "medications",
+            "docJson",
+            "marginMm",
+            "issuedAt",
+            "imageSources",
+            "qrDataUrl",
+        ] {
             assert_eq!(before[key], after[key], "{key}");
         }
-        let response = crate::pdf_server::prescription_pdf(State(app.clone()), headers("secretary"), Path("rx".to_owned())).await.unwrap();
-        assert_eq!(response.headers().get(axum::http::header::CONTENT_TYPE).unwrap(), "application/pdf");
+        let response = crate::pdf_server::prescription_pdf(
+            State(app.clone()),
+            headers("secretary"),
+            Path("rx".to_owned()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response
+                .headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .unwrap(),
+            "application/pdf"
+        );
         let bytes = body(response).await;
         assert!(bytes.starts_with(b"%PDF-"));
-        let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        let pdf =
+            printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
         assert!(after["imageSources"].as_array().unwrap().is_empty());
         assert!(!pdf.resources.xobjects.map.is_empty());
         let code = detail["verification"]["code"].as_str().unwrap().to_owned();
         assert_eq!(after["verificationCode"], code);
         assert_eq!(code.split('-').count(), 4);
-        assert!(code.split('-').all(|segment| segment.len() == 4 && segment.bytes().all(|byte| byte.is_ascii_hexdigit())));
-        let response = crate::verify_server::verify(State(app), Path(code)).await.unwrap();
+        assert!(code
+            .split('-')
+            .all(|segment| segment.len() == 4
+                && segment.bytes().all(|byte| byte.is_ascii_hexdigit())));
+        let response = crate::verify_server::verify(State(app), Path(code))
+            .await
+            .unwrap();
         let public: serde_json::Value = serde_json::from_slice(&body(response).await).unwrap();
         assert!(public.get("issuedSnapshot").is_none());
         assert!(public.get("patientName").is_none());

@@ -353,10 +353,18 @@ fn patient_json(patient: &db::Patient) -> Value {
 }
 
 fn prescription_json(prescription: &db::Prescription, patient_name: &str) -> Value {
-    let issued_snapshot = prescription.issued_snapshot.as_deref()
+    let issued_snapshot = prescription
+        .issued_snapshot
+        .as_deref()
         .and_then(|value| serde_json::from_str::<crate::api::IssuedSnapshot>(value).ok())
         .filter(|snapshot| snapshot.validate_structure().is_ok());
-    let availability = if prescription.status == "draft" { "draft" } else if issued_snapshot.is_some() { "available" } else { "unavailable" };
+    let availability = if prescription.status == "draft" {
+        "draft"
+    } else if issued_snapshot.is_some() {
+        "available"
+    } else {
+        "unavailable"
+    };
     json!({
         "id": prescription.id,
         "patientId": prescription.patient_id,
@@ -879,8 +887,15 @@ pub async fn delete_prescription_item(
     Json(request): Json<PrescriptionDeleteItemRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    let detail = service::delete_prescription_item(&state.pool, &actor, prescription_id, item_id,
-        request.expected_revision, request.operation_id).await?;
+    let detail = service::delete_prescription_item(
+        &state.pool,
+        &actor,
+        prescription_id,
+        item_id,
+        request.expected_revision,
+        request.operation_id,
+    )
+    .await?;
     Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
@@ -891,8 +906,15 @@ pub async fn reorder_prescription_items(
     Json(request): Json<PrescriptionReorderRequest>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    let detail = service::reorder_prescription_items(&state.pool, &actor, id, request.item_ids,
-        request.expected_revision, request.operation_id).await?;
+    let detail = service::reorder_prescription_items(
+        &state.pool,
+        &actor,
+        id,
+        request.item_ids,
+        request.expected_revision,
+        request.operation_id,
+    )
+    .await?;
     Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
@@ -1318,11 +1340,15 @@ async fn export_patient(
     let filename = format!("attachment; filename=\"{}.json\"", uuid::Uuid::new_v4());
     let bytes = service::export_patient_data(&state.pool, &actor, id.to_string()).await?;
     use axum::http::header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE};
-    Ok(([
-        (CONTENT_TYPE, "application/json; charset=utf-8"),
-        (CACHE_CONTROL, "no-store"),
-        (CONTENT_DISPOSITION, filename.as_str()),
-    ], bytes).into_response())
+    Ok((
+        [
+            (CONTENT_TYPE, "application/json; charset=utf-8"),
+            (CACHE_CONTROL, "no-store"),
+            (CONTENT_DISPOSITION, filename.as_str()),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 pub async fn update_clinic(

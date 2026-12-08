@@ -181,54 +181,130 @@ impl IssuedSnapshot {
     pub fn validate_structure(&self) -> Result<(), String> {
         use chrono::Datelike;
         use sha2::{Digest, Sha256};
-        let invalid = || "El documento emitido está incompleto o no coincide con sus datos fijados.".to_owned();
+        let invalid = || {
+            "El documento emitido está incompleto o no coincide con sus datos fijados.".to_owned()
+        };
         let hash = |value: &str| format!("{:x}", Sha256::digest(value.as_bytes()));
-        if self.version != 1 || self.rx_number < 1
-            || [&self.prescription_id, &self.client_id, &self.clinic_id, &self.patient_id,
-                &self.doctor_id, &self.actor_id, &self.template_version_id]
-                .iter().any(|value| value.trim().is_empty() || value.len() > 200)
+        if self.version != 1
+            || self.rx_number < 1
+            || [
+                &self.prescription_id,
+                &self.client_id,
+                &self.clinic_id,
+                &self.patient_id,
+                &self.doctor_id,
+                &self.actor_id,
+                &self.template_version_id,
+            ]
+            .iter()
+            .any(|value| value.trim().is_empty() || value.len() > 200)
             || self.device_id.len() > 200
             || self.doc_sha256 != hash(&self.doc_json)
             || self.theme_sha256 != hash(self.theme.as_deref().unwrap_or(""))
             || self.variables.len() != crate::forms::TEMPLATE_VARIABLES.len()
-            || self.variables.iter().zip(crate::forms::TEMPLATE_VARIABLES).any(|((key, value), expected)| key != expected || value.len() > 16000)
-        { return Err(invalid()); }
+            || self
+                .variables
+                .iter()
+                .zip(crate::forms::TEMPLATE_VARIABLES)
+                .any(|((key, value), expected)| key != expected || value.len() > 16000)
+        {
+            return Err(invalid());
+        }
         let document = crate::forms::parse_document(&self.doc_json)?;
-        let mut ids: Vec<_> = document.images.into_iter().filter_map(|image| image.asset_id).collect();
+        let mut ids: Vec<_> = document
+            .images
+            .into_iter()
+            .filter_map(|image| image.asset_id)
+            .collect();
         ids.extend(document.letterhead.logo_asset_id);
         ids.sort();
         ids.dedup();
         if self.assets.iter().map(|asset| &asset.id).ne(ids.iter())
-            || self.assets.iter().any(|asset| asset.sha256.len() != 64 || !asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        { return Err(invalid()); }
-        let instant = chrono::DateTime::parse_from_rfc3339(&self.issued_at).map_err(|_| invalid())?;
-        let local = instant.with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).ok_or_else(invalid)?);
-        if ["patient.name", "doctor.name", "clinic.name"].iter().any(|key| {
-            self.variables.iter().find(|(name, _)| name == *key).is_none_or(|(_, value)| value.trim().is_empty() || value == "—")
-        }) { return Err(invalid()); }
-        let value = |key: &str| self.variables.iter().find(|(name, _)| name == key).map(|(_, value)| value.as_str()).unwrap_or("");
+            || self.assets.iter().any(|asset| {
+                asset.sha256.len() != 64
+                    || !asset.sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+        {
+            return Err(invalid());
+        }
+        let instant =
+            chrono::DateTime::parse_from_rfc3339(&self.issued_at).map_err(|_| invalid())?;
+        let local =
+            instant.with_timezone(&chrono::FixedOffset::west_opt(5 * 3600).ok_or_else(invalid)?);
+        if ["patient.name", "doctor.name", "clinic.name"]
+            .iter()
+            .any(|key| {
+                self.variables
+                    .iter()
+                    .find(|(name, _)| name == *key)
+                    .is_none_or(|(_, value)| value.trim().is_empty() || value == "—")
+            })
+        {
+            return Err(invalid());
+        }
+        let value = |key: &str| {
+            self.variables
+                .iter()
+                .find(|(name, _)| name == key)
+                .map(|(_, value)| value.as_str())
+                .unwrap_or("")
+        };
         if value("prescription.number") != format!("{:06}", self.rx_number)
             || value("prescription.date") != local.format("%d-%m-%Y").to_string()
             || value("prescription.time") != local.format("%H:%M").to_string()
-        { return Err(invalid()); }
+        {
+            return Err(invalid());
+        }
         let (age, detail) = if let Some(raw) = self.patient_birth_date.as_deref() {
-            let birth = chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| invalid())?;
+            let birth =
+                chrono::NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| invalid())?;
             let on = local.date_naive();
-            if birth > on { return Err(invalid()); }
+            if birth > on {
+                return Err(invalid());
+            }
             let mut years = on.year() - birth.year();
-            if (on.month(), on.day()) < (birth.month(), birth.day()) { years -= 1; }
-            let mut cursor = birth.with_year(on.year() - i32::from((on.month(), on.day()) < (birth.month(), birth.day()))).unwrap_or(birth);
+            if (on.month(), on.day()) < (birth.month(), birth.day()) {
+                years -= 1;
+            }
+            let mut cursor = birth
+                .with_year(
+                    on.year() - i32::from((on.month(), on.day()) < (birth.month(), birth.day())),
+                )
+                .unwrap_or(birth);
             let mut months = 0;
-            while let Some(next) = cursor.checked_add_months(chrono::Months::new(1)).filter(|next| *next <= on) {
+            while let Some(next) = cursor
+                .checked_add_months(chrono::Months::new(1))
+                .filter(|next| *next <= on)
+            {
                 cursor = next;
                 months += 1;
             }
-            (format!("{years} años"), format!("{years}a {months}m {}d", (on - cursor).num_days()))
-        } else { ("—".to_owned(), "—".to_owned()) };
-        if value("patient.age") != age || value("patient.age_detail") != detail
-            || self.medications.iter().any(|item| item.name.trim().is_empty()
-                || [&item.name, &item.dose, &item.route, &item.frequency, &item.duration, &item.quantity, &item.notes].iter().any(|text| text.len() > 16000))
-        { return Err(invalid()); }
+            (
+                format!("{years} años"),
+                format!("{years}a {months}m {}d", (on - cursor).num_days()),
+            )
+        } else {
+            ("—".to_owned(), "—".to_owned())
+        };
+        if value("patient.age") != age
+            || value("patient.age_detail") != detail
+            || self.medications.iter().any(|item| {
+                item.name.trim().is_empty()
+                    || [
+                        &item.name,
+                        &item.dose,
+                        &item.route,
+                        &item.frequency,
+                        &item.duration,
+                        &item.quantity,
+                        &item.notes,
+                    ]
+                    .iter()
+                    .any(|text| text.len() > 16000)
+            })
+        {
+            return Err(invalid());
+        }
         Ok(())
     }
 }
@@ -307,8 +383,9 @@ pub async fn fetch_prescriptions(
         format!("/api/prescriptions?{}", params.join("&"))
     };
     let value = crate::http::get_json_typed(&path).await?;
-    let response: PrescriptionsResponse = serde_json::from_value(value)
-        .map_err(|_| crate::http::RequestError::Response("No se pudo leer el historial de recetas.".to_owned()))?;
+    let response: PrescriptionsResponse = serde_json::from_value(value).map_err(|_| {
+        crate::http::RequestError::Response("No se pudo leer el historial de recetas.".to_owned())
+    })?;
     Ok(response.prescriptions)
 }
 
@@ -320,10 +397,13 @@ pub async fn fetch_prescription(id: &str) -> Result<Prescription, crate::http::R
 fn decode_prescription(value: Value) -> Result<Prescription, crate::http::RequestError> {
     #[cfg(feature = "desktop")]
     let value = {
-        let mut conn = crate::desktop_local::open_local_db().map_err(crate::http::RequestError::Response)?;
-        crate::desktop_local::observe_server_draft(&mut conn, &value).map_err(crate::http::RequestError::Response)?
+        let mut conn =
+            crate::desktop_local::open_local_db().map_err(crate::http::RequestError::Response)?;
+        crate::desktop_local::observe_server_draft(&mut conn, &value)
+            .map_err(crate::http::RequestError::Response)?
     };
-    serde_json::from_value(value).map_err(|_| crate::http::RequestError::Response("No se pudo leer la receta.".to_owned()))
+    serde_json::from_value(value)
+        .map_err(|_| crate::http::RequestError::Response("No se pudo leer la receta.".to_owned()))
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -355,9 +435,13 @@ pub struct PrescriptionPreview {
     pub image_sources: Vec<PreviewImageSource>,
 }
 
-pub async fn fetch_prescription_preview(id: &str) -> Result<PrescriptionPreview, crate::http::RequestError> {
+pub async fn fetch_prescription_preview(
+    id: &str,
+) -> Result<PrescriptionPreview, crate::http::RequestError> {
     let value = crate::http::get_json_typed(&format!("/api/prescriptions/{id}/preview")).await?;
-    serde_json::from_value(value).map_err(|_| crate::http::RequestError::Response("No se pudo leer la vista previa.".to_owned()))
+    serde_json::from_value(value).map_err(|_| {
+        crate::http::RequestError::Response("No se pudo leer la vista previa.".to_owned())
+    })
 }
 
 fn parse_optional_i32(value: &str) -> Option<i32> {
@@ -394,6 +478,7 @@ pub async fn create_prescription(
     serde_json::from_value(value).map_err(|_| "No se pudo leer la receta.".to_owned())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn update_prescription(
     id: &str,
     expected_revision: Option<i64>,
@@ -441,19 +526,23 @@ pub async fn upsert_prescription_item(
 ) -> Result<Prescription, crate::http::RequestError> {
     let mut body = item_body(form);
     body["expectedRevision"] = expected_revision.into();
-    let value = crate::http::post_json_typed(
-        &format!("/api/prescriptions/{prescription_id}/items"),
-        body,
-    )
-    .await?;
+    let value =
+        crate::http::post_json_typed(&format!("/api/prescriptions/{prescription_id}/items"), body)
+            .await?;
     decode_prescription(value)
 }
 
-pub async fn delete_prescription_item(prescription_id: &str, item_id: &str, expected_revision: Option<i64>) -> Result<Prescription, crate::http::RequestError> {
+pub async fn delete_prescription_item(
+    prescription_id: &str,
+    item_id: &str,
+    expected_revision: Option<i64>,
+) -> Result<Prescription, crate::http::RequestError> {
     crate::http::delete_json_body(
         &format!("/api/prescriptions/{prescription_id}/items/{item_id}"),
         json!({"expectedRevision": expected_revision}),
-    ).await.and_then(decode_prescription)
+    )
+    .await
+    .and_then(decode_prescription)
 }
 
 pub async fn reorder_prescription_items(
@@ -481,7 +570,6 @@ pub async fn sign_prescription(
     .await?;
     decode_prescription(value)
 }
-
 
 pub async fn void_prescription(id: &str, reason: &str) -> Result<Prescription, String> {
     let value = post_json(

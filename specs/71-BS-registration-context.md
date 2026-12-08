@@ -1,7 +1,7 @@
 # Spec 71-BS — Registration context amendments
 
 - Source: `context/PRD.md` D-03 and §9; `context/architecture.md` authentication; `context/database-design.md` clinic membership; `context/sitemap.md`; `context/screens/INDEX.md`; user-approved registration rewrite.
-- Depends on: 31-AE, 35-AI.
+- Depends on: 31-AE.
 - Project root: `.`. All paths and commands below are relative to it.
 - Owned files: `specs/71-BS-registration-context.md`, `context/PRD.md`, `context/architecture.md`, `context/database-design.md`, `context/sitemap.md`, `context/screens/INDEX.md`, `context/screens/AuthPage.md`, `context/screens/done/*.md`, `context/screens/PatientPortal.md`
 - Gate: `caveman-blocks run markdown-table-check --path context`
@@ -40,4 +40,4 @@ Read only relevant context ranges and source anchors. Worker input including sys
 
 ### Divergences
 
-None.
+1. **Resolved by dependency amendment.** The earlier inspection found 31-AE's launch evidence incomplete and 35-AI unchecked; no implementation or verification was attempted. 31-AE now has recorded closure in `specs/done/31-AE-style-a11y-and-docs-close.md`. The registration context does not consume update-channel or signing evidence, so 35-AI is no longer a dependency. Verification of this spec remains pending.

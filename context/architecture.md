@@ -143,7 +143,9 @@ Server components shipped with the same split rather than new top-level patterns
 | Assets | `src/assets.rs`, `src/api_server.rs` | image library 1 per clinic in v1 (5/1/0 in v1.1), logo excluded, validation, quota, 15-min signed URLs | role + quota (v1); clinic state (v1.1) | ✅ |
 | PDF renderer | `src/pdf.rs`, `src/pdf_server.rs` | `printpdf` A4 rendering from the pinned `doc_json` + variables, shared by server and desktop | server + desktop | ✅ |
 | Public verification | `src/verify_server.rs` | opaque code → minimal public record, per-IP limit | public | ✅ |
-| Update channel | `src/update.rs`, `src/jobs.rs` | signed manifest issuance (`version|rolloutPercent|url|sha256`) and client verification/staging with installer digest check and HTTPS-only transport | desktop | ✅ (installer signing in `13-M-signed-installers.md`) |
+| Update channel | `src/update.rs`, `src/jobs.rs` | signed manifest issuance (`version\|rolloutPercent\|url\|sha256`) and client verification/staging with installer digest check and HTTPS-only transport | desktop | ✅ implemented; credential-free probe blocked in 35-AI; signed installer apply and rollback unverified in 79-CA |
+
+Publisher enrollment, platform signing material, and the production manifest key are final-distribution inputs only (PRD M5, spec 79-CA). Local desktop builds and probes do not use them. Windows Partner Center enrollment is separate from direct MSI signing. Android developer enrollment and upload-key provisioning do not enable the `mobile` feature or add an Android runtime target.
 
 ## 4. Startup and request lifecycle
 
@@ -556,7 +558,7 @@ MinIO runs as a Compose service; `ASSETS_ENDPOINT` points at it and the bucket s
 | 18 | ~~Device revocation not enforceable until `sessions.device_id` lands~~ resolved | `20261112000001_add_session_device`, `src/device.rs` (spec 04-D) | — | revocation rejects the session's device on load |
 | 19 | Concurrency or an interrupted issue response could duplicate issuance | PRD D-22 / 68-BP | P1 | Serialize the clinic counter update with issuance, enforce uniqueness, and make the same request idempotent |
 | 20 | `printpdf` layout fidelity with manual page ops (no CSS engine), and an upstream crate whose HTML layout is experimental | `src/pdf.rs` shipped; no golden A4 fixture in the repo yet | P1 | golden A4 fixture diffed per PR; explicit ops only, never `from_html`; pin `printpdf` `=0.12.9` and re-run the fixture on upgrade |
-| 21 | Auto-update key compromise or bad release | channel ships (`src/update.rs`, signed manifest with rollout identity, HTTPS transport, and installer digest); installers remain unsigned | P1 | signing credentials per `13-M-signed-installers.md` (key custody in runbook §3) |
+| 21 | Auto-update key compromise or bad release | manifest verification and staging are implemented; native signed apply and rollback are not verified | P1 | Keep public rollout disabled until 79-CA passes; key custody in runbook §3. |
 | 22 | PayPhone tokenization gated on merchant authorization; 10% of tokenized balances held 6 months; Visa/Mastercard only; `ctoken` is a bearer secret | `docs.payphone.app/tokenizacion` | P1 | apply before M4; consent + encrypted `cardHolder`; revoke on cancel; dunning on declines |
 
 ## 18. Verification

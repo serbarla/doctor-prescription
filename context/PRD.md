@@ -203,7 +203,7 @@ v1 creates every table above except the seven marked (v1.1). Retention dates sta
 | Jobs | In-process scheduler in the single fullstack node: expired-session purge, stale/pending asset cleanup, and retention trimming after `data_grace_ends_at` (on in v1, D-12). v1.1 adds trial expiry, renewal requests, payment polling, and dunning. Jobs are idempotent and restart-safe (state lives in SQLite). |
 | Sync | Desktop read cache for authorized issued records; durable outbox for eligible offline writes such as draft edits. SSE and 30-second polling fallback use the existing axum router. Web remains online-only. There is no entitlement gate in v1. |
 | Assets | Private MinIO bucket for template images. v1 quota: 1 image per clinic, 10 MB; the logo uses the same store but does not consume the quota, and no signature/stamp assets exist (D-06). Uploads are server-validated (JPEG/PNG only; WebP/SVG rejected; EXIF stripped), quota-checked, and served via 15-minute signed URLs. v1.1 raises the quota by state (5 `active`/`past_due`, 1 `trialing`/`locked`, 0 `canceled`) and renders placeholders when lapsed. |
-| Distribution | Signed, notarized macOS DMG and signed Windows MSI. In-app auto-update with a signed manifest, staged rollout, and rollback to the previous version (D-08). |
+| Distribution | Signed, notarized macOS DMG and signed Windows MSI at final distribution (M5). In-app auto-update uses a signed manifest, staged rollout, and rollback to the previous version (D-08). Android enrollment and key setup do not add a native Android app to v1. |
 | LLM link | `clinics.llm_url_template`, e.g. `https://chat.openai.com/?q={med}` — filled only with `med_name`, explicit user click. |
 
 > SQLite does not sync by itself. The desktop persists drafts and replays eligible edits idempotently; server-issued records are downloaded to the read cache. Issuance, draft revision conflicts, and `printpdf` layout fidelity are separate risks (§13).
@@ -248,14 +248,15 @@ v1 creates every table above except the seven marked (v1.1). Retention dates sta
 - **M0 (foundation):** auth + roles, patient CRUD, SQLite service layer, Docker Compose deployment.
 - **M1 (forms + PDF):** templates + forms and inputs + variables + A4 preview + `printpdf` A4 renderer + filename + QR + logo/one-image upload.
 - **M2 (desktop continuity):** authorized offline drafts, draft sync/conflict handling, offline viewing of synced issued prescriptions, 30-day cache retention, and on-demand regeneration. Online-only issuance and text-only offline draft previews/prints are tracked by 68-BP.
-- **M3 (hardening):** audit, MFA, encrypted backups, signed installers + auto-update channel (D-08), QA with real A4 printers. Device registration/revocation and verification rate limiting land earlier (specs 04-D and 09-I).
-- **M4 (beta release):** retention/export job (on in v1, D-12), session purge, orphan cleanup, runbook, beta telemetry.
+- **M3 (hardening):** audit, MFA, encrypted backups, credential-free auto-update channel verification with test-only keys (D-08), QA with real A4 printers. Device registration/revocation and verification rate limiting land earlier (specs 04-D and 09-I).
+- **M4 (beta readiness):** retention/export job (on in v1, D-12), session purge, orphan cleanup, runbook, beta telemetry, and controlled testing without publisher credentials.
+- **M5 (final distribution):** only after the approved pre-release specs pass, the release owner enrolls in Apple Developer Program, Google Play Console and Microsoft Partner Center, provisions platform signing material and the production update-manifest key, and verifies signed desktop packaging, staged apply and rollback under [79-CA](../specs/79-CA-final-distribution-and-signing.md). No public desktop distribution before this gate; no native Android build or store submission is implied.
 
-Spec phases (`specs/01`–`14`) are the execution order and may deliver roadmap items earlier than their milestone label.
+The numbered specs' `Depends on` headers govern execution order. Add any new pre-release work to the M5 dependency graph before starting distribution.
 
 **v1.1 (billing, deferred):** `plans`/`tax_rates`/`subscriptions`/`payment_methods`/`payment_transactions`, trial, PayPhone Tokenization (payment-button first charge, `ctoken` storage/consent, `/api/transaction/web` renewals, gated on PayPhone authorization), renewal/dunning scheduler, `can_sync` gate, image library (5/1 tiers), `/settings/billing`, state-based rendering rules.
 
-The baseline v1 surfaces were delivered under specs 01-A–14-N. [Spec 68-BP](../specs/done/68-BP-online-first-prescriptions.md) replaces the earlier prescription workflow and records the cutover acceptance evidence. Other release gaps are tracked in `specs/divergences/`.
+The baseline v1 surfaces were delivered under specs 01-A–14-N. [Spec 68-BP](../specs/done/68-BP-online-first-prescriptions.md) replaces the earlier prescription workflow and records the cutover acceptance evidence. The remaining distribution proof stays in 79-CA, separate from pre-release acceptance.
 
 ## 12. Acceptance criteria (v1)
 
@@ -270,7 +271,7 @@ The baseline v1 surfaces were delivered under specs 01-A–14-N. [Spec 68-BP](..
 - [x] A clinic uploads one 10 MB image; a second upload and any file over 10 MB are rejected; the logo does not consume the slot; uploads are refused offline. Evidence (2026-11-20): `python3 .blocks/asset-probe.py --base http://127.0.0.1:8091` (`quota_exceeded`, `oversized_rejected`, `logo_upload`, `logo_excluded_from_quota` passed); offline refusal via the desktop asset gate.
 - [x] An image referenced by a published template version or a retained prescription cannot be deleted. Evidence (2026-11-20): `asset-probe` (`template_publish_pins`, `pinned_delete_refused` passed).
 - [x] Server retention enforces the 3-month window: export is offered at month 3, and trimming runs after the 30-day grace for data created beyond the window. Evidence (2026-11-20): `sqlite-schema-check` on the booted DB (`server_retention_until` = creation + 3 months, `data_grace_ends_at` = +30 days); export at `/settings/clinic`; trim verified in `specs/13-M-ops-and-release.md` §3 (objective 2).
-- [ ] Auto-update applies only a manifest with a valid signature and rolls back on a bad signature or failed launch. BLOCKED (2026-11-20): needs signed installers (Apple Developer ID + Windows certificate); tracked in `specs/divergences/13-M-signed-installers.md`. Unchecked until that tracker clears.
+- [ ] Desktop refuses a bad manifest signature without changing the running version; a valid staged update applies, and a failed launch restores the previous version. Local channel proof: 35-AI. Native end-to-end proof with production-signed installers: 79-CA; leave unchecked until that proof passes.
 
 ## 13. Risks
 
@@ -302,7 +303,7 @@ The baseline v1 surfaces were delivered under specs 01-A–14-N. [Spec 68-BP](..
 | D-05 | 2026-11-11 | On cancellation (v1.1) every object is purged and reprints render placeholders | simplest storage lifecycle, explicitly chosen | historical reprints lose logo/images; recorded limitation in FR-085 |
 | D-06 | 2026-11-11 | No signature or stamp images; the doctor signs the printed paper | signatures are physical, not digital | `assets.kind` is `logo` or `image`; footer carries a printed signature line |
 | D-07 | 2026-11-11 | Desktop cache relies on OS disk encryption (FileVault/BitLocker) | avoids SQLCipher build and key-recovery complexity | shared or unencrypted machines are unsupported; documented prerequisite |
-| D-08 | 2026-11-11 | Auto-update ships in v1 | a desktop app without updates strands beta users on fixed bugs | signed manifest, staged rollout, rollback; part of M3 |
+| D-08 | 2026-11-11 | Auto-update ships in v1 | a desktop app without updates strands beta users on fixed bugs | Signed manifest verification in M3; production signing, staged apply, and rollback proof in M5. |
 | D-09 | 2026-11-11 | Keep the 3-month server window + 30-day export grace | user decision, reconciled with the counsel prerequisite in §9 | retention dates live on `clinics`; enforcement decided in D-12 |
 | D-10 | 2026-11-11 | One library image per clinic in v1 | free beta; the 5-image library arrives with billing | logo is excluded; v1.1 restores the state-based quota |
 | D-11 | 2026-11-11 | Sync uses SSE from the existing axum router with a 30-second polling fallback | request/response HTTP cannot push and a second socket server is unwanted | one server process; polling covers proxies that break SSE |
@@ -326,7 +327,7 @@ The baseline v1 surfaces were delivered under specs 01-A–14-N. [Spec 68-BP](..
 | O-03 | Which desktop path prints a `printpdf`-rendered PDF file: open it in the default viewer or call a native print shell? | Engineering spike | M1 desktop print |
 | O-05 | PayPhone tokenization authorization (application + review) and acceptance of the 10%/6-month balance hold | Business | v1.1 |
 | O-07 | Backup retention window, encryption-key custody, and a tested restore drill | Ops + Security | M3 |
-| O-08 | Auto-update signing-key custody, rotation, and rollback drill | Security | M3 |
+| O-08 | Production auto-update key custody, rotation, and rollback drill | Security | M5 only; 35-AI uses disposable test keys. |
 | O-10 | When deferred billing restricts server writes, what is the entitlement policy for online issuance? v1 has no gate | Product | v1.1 billing only |
 
 ---

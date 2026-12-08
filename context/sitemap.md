@@ -170,15 +170,16 @@ flowchart LR
 
 Current Dioxus `Route` enum (`src/main.rs`) carries every v1 route: `/`, `/verify/:code`, `/login`, `/dashboard`, `/patients*`, `/settings*`, `/audit`, `/templates*`, `/prescriptions*` (`?status` filter, `new?patient_id&template_id`, `:id`, `:id/preview`). Only `/settings/billing` is unrouted (v1.1). Delivery against the PRD roadmap (§11):
 
-Spec phases (`specs/01`–`14`) are the execution order and may deliver roadmap items earlier than their milestone label.
+The numbered specs' `Depends on` headers govern execution order.
 
 | Milestone | Sitemap delivered |
 |---|---|
 | M0 — foundation | `/login` ✅, `/dashboard` ✅ (role-aware: session, quick actions, recent, drafts, sync widget), `/patients*` ✅ (Rx history spec 07-G), `/settings/users` ✅, roles + authorized service layer ✅, Docker Compose deployment ✅ |
 | M1 — forms + PDF | `/templates*` ✅, `/prescriptions/new` ✅, `/prescriptions/:id` ✅, `/prescriptions/:id/preview` ✅, `/verify/:code` ✅, `printpdf` A4 renderer + QR ✅, logo/one-image upload ✅ (specs 05-E–08-H) |
 | M2 — desktop continuity | Desktop cache/outbox, SSE/polling and retention are present. Online-only issuance, draft print placeholders, and offline viewing verification are tracked in 68-BP. |
-| M3 — hardening | `/audit` ✅, MFA on `/login` ✅, device registration/revocation ✅ (spec 04-D), `/settings/clinic` ✅ (spec 06-F), verification rate limiting ✅ (spec 09-I); auto-update channel ships, signed installers OPEN (`specs/divergences/13-M-signed-installers.md`) |
-| M4 — beta release | Retention/export job ✅ (on in v1, D-12), session purge ✅, orphan cleanup ✅ (audit-atomicity gap in `13-M-stale-asset-cleanup.md`), runbook ✅; beta telemetry ⬜ |
+| M3 — hardening | `/audit` ✅, MFA on `/login` ✅, device registration/revocation ✅ (spec 04-D), `/settings/clinic` ✅ (spec 06-F), verification rate limiting ✅ (spec 09-I); update channel implemented, credential-free probe tracked in 35-AI |
+| M4 — beta readiness | Retention/export job ✅ (on in v1, D-12), session purge ✅, orphan cleanup ✅, runbook ✅; beta telemetry ⬜ |
+| M5 — final distribution | Publisher enrollment, signing credentials and signed desktop installer proof ⬜ (79-CA); no new route or native Android surface. |
 | v1.1 — billing (deferred) | `/settings/billing`, trial + `sync_locked` state in the shell, PayPhone Tokenization (payment button, `ctoken`, renewals), renewal/dunning jobs, image library (5/1 tiers × 10 MB), `tax_rates`-based IVA snapshot, quota + signed URLs |
 
 ## 5. Conventions

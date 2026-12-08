@@ -29,6 +29,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 ORDERED = [
     "deployed", "health", "home", "login", "dashboard", "signup", "session",
@@ -46,7 +47,8 @@ def run_cmd(cmd, timeout, cwd=None):
     """Return True when the command exits 0 within timeout."""
     try:
         proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            env={**os.environ, "PERSONA_ENV": "test"},
         )
         return proc.returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -62,8 +64,8 @@ def run_block(name, params, timeout):
         return False, {}
     try:
         return proc.returncode == 0, json.loads(proc.stdout.strip().splitlines()[-1])
-    except ValueError:
-        return proc.returncode == 0, {}
+    except (ValueError, IndexError):
+        return False, {"error": proc.stderr.strip() or "block returned no valid JSON"}
 
 
 def verify(project_dir, port, email, password):
@@ -111,6 +113,7 @@ def verify(project_dir, port, email, password):
                 "error": "asset-probe failed: " + assets.get("error", "unknown"),
                 "checks": checks, "port": port,
             }
+        time.sleep(30)
 
         checks["recreated"] = run_cmd(
             ["docker", "compose", "up", "-d", "--force-recreate"], 300, cwd=project_dir

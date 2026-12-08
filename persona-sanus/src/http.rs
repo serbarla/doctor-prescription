@@ -92,7 +92,11 @@ fn error_message(value: &Value, status: reqwest::StatusCode) -> String {
 pub enum RequestError {
     Network(String),
     Response(String),
-    DraftConflict { message: String, #[cfg(feature = "desktop")] current: Value },
+    DraftConflict {
+        message: String,
+        #[cfg(feature = "desktop")]
+        current: Value,
+    },
 }
 
 impl RequestError {
@@ -130,17 +134,20 @@ fn capture_session_cookie(response: &reqwest::Response) {
 }
 
 pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value, RequestError> {
-    let response = builder
-        .send()
-        .await
-        .map_err(|error| RequestError::Network(format!("No se pudo contactar con el servidor: {error}")))?;
+    let response = builder.send().await.map_err(|error| {
+        RequestError::Network(format!("No se pudo contactar con el servidor: {error}"))
+    })?;
     #[cfg(not(target_arch = "wasm32"))]
     capture_session_cookie(&response);
     let status = response.status();
     let value: Value = match response.text().await {
         Ok(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
         Err(_) if !status.is_success() => Value::Null,
-        Err(error) => return Err(RequestError::Network(format!("No se pudo leer la respuesta del servidor: {error}"))),
+        Err(error) => {
+            return Err(RequestError::Network(format!(
+                "No se pudo leer la respuesta del servidor: {error}"
+            )))
+        }
     };
     #[cfg(feature = "desktop")]
     let mut value = value;
@@ -174,27 +181,54 @@ pub async fn get_json(path: &str) -> Result<Value, String> {
 #[cfg(feature = "desktop")]
 pub(crate) async fn prescription_pdf(id: &str) -> Result<(Vec<u8>, String), RequestError> {
     let response = with_credentials(client().get(url(&format!("/api/prescriptions/{id}/pdf"))))
-        .send().await.map_err(|error| RequestError::Network(format!("No se pudo contactar con el servidor: {error}")))?;
+        .send()
+        .await
+        .map_err(|error| {
+            RequestError::Network(format!("No se pudo contactar con el servidor: {error}"))
+        })?;
     if !response.status().is_success() {
         let status = response.status();
         let value = response.json::<Value>().await.unwrap_or(Value::Null);
         return Err(RequestError::Response(error_message(&value, status)));
     }
-    let header = response.headers().get(reqwest::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or("");
-    let encoded = header.split("filename*=UTF-8''").nth(1).and_then(|s| s.split(';').next()).ok_or_else(|| RequestError::Response("Falta el nombre del PDF.".to_owned()))?;
+    let header = response
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let encoded = header
+        .split("filename*=UTF-8''")
+        .nth(1)
+        .and_then(|s| s.split(';').next())
+        .ok_or_else(|| RequestError::Response("Falta el nombre del PDF.".to_owned()))?;
     let mut decoded = Vec::with_capacity(encoded.len());
     let mut chars = encoded.bytes();
     while let Some(byte) = chars.next() {
         if byte == b'%' {
             let first = chars.next().and_then(|b| (b as char).to_digit(16));
             let second = chars.next().and_then(|b| (b as char).to_digit(16));
-            decoded.push((first.zip(second).map(|(a, b)| a * 16 + b).ok_or_else(|| RequestError::Response("Nombre de PDF inválido.".to_owned()))?) as u8);
+            decoded.push(
+                (first
+                    .zip(second)
+                    .map(|(a, b)| a * 16 + b)
+                    .ok_or_else(|| RequestError::Response("Nombre de PDF inválido.".to_owned()))?)
+                    as u8,
+            );
         } else {
             decoded.push(byte);
         }
     }
-    let filename = String::from_utf8(decoded).map_err(|_| RequestError::Response("Nombre de PDF inválido.".to_owned()))?;
-    let bytes = response.bytes().await.map_err(|error| RequestError::Network(format!("No se pudo leer la respuesta del servidor: {error}")))?.to_vec();
+    let filename = String::from_utf8(decoded)
+        .map_err(|_| RequestError::Response("Nombre de PDF inválido.".to_owned()))?;
+    let bytes = response
+        .bytes()
+        .await
+        .map_err(|error| {
+            RequestError::Network(format!(
+                "No se pudo leer la respuesta del servidor: {error}"
+            ))
+        })?
+        .to_vec();
     Ok((bytes, filename))
 }
 #[cfg(feature = "desktop")]
@@ -229,9 +263,14 @@ pub async fn sse_response(path: &str) -> Result<reqwest::Response, String> {
 #[cfg(feature = "desktop")]
 pub(crate) async fn save_patient_export(id: &str) -> Result<(), String> {
     let response = with_credentials(client().post(url(&format!("/api/patients/{id}/export"))))
-        .send().await.map_err(|e| e.to_string())?
-        .error_for_status().map_err(|e| e.to_string())?;
-    let filename = response.headers().get(reqwest::header::CONTENT_DISPOSITION)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?
+        .error_for_status()
+        .map_err(|e| e.to_string())?;
+    let filename = response
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("attachment; filename=\""))
         .and_then(|value| value.strip_suffix('"'))
@@ -240,7 +279,9 @@ pub(crate) async fn save_patient_export(id: &str) -> Result<(), String> {
         .ok_or_else(|| "Nombre de archivo no válido.".to_owned())?;
     let bytes = response.bytes().await.map_err(|e| e.to_string())?;
     if let Some(file) = rfd::AsyncFileDialog::new()
-        .set_file_name(format!("{filename}.json")).save_file().await
+        .set_file_name(format!("{filename}.json"))
+        .save_file()
+        .await
     {
         file.write(&bytes).await.map_err(|e| e.to_string())?;
     }

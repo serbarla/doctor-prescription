@@ -1,5 +1,9 @@
 [application]
 
+[bundle]
+identifier = "com.doctorprescriptions.persona"
+publisher = "sergiobarba"
+
 [web.app]
 
 # HTML title tag content

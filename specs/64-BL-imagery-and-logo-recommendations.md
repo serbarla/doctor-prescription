@@ -1,10 +1,10 @@
 # Spec 64-BL — Imagery and logo recommendations
 
 - Source: User-requested senior design review of the app, 2026-12-02; `context/Design.md`; `context/screens/done/Home.md`; `context/screens/done/Header.md`; `specs/done/60-BH-intermed-branding.md`; [68-BP](done/68-BP-online-first-prescriptions.md).
-- Depends on: 60-BH (complete); any visual implementation requires a separately approved scope and applicable screen-spec changes.
+- Depends on: 60-BH (complete).
 - Project root: repository root. All paths and commands below are relative to it.
-- Owned files: `specs/64-BL-imagery-and-logo-recommendations.md` and its completed archive path only.
-- Gate: `caveman-blocks run markdown-table-check --path specs/64-BL-imagery-and-logo-recommendations.md`.
+- Owned files: `specs/64-BL-imagery-and-logo-recommendations.md`, `specs/done/64-BL-imagery-and-logo-recommendations.md`
+- Gate: `caveman-blocks run markdown-table-check --path specs/64-BL-imagery-and-logo-recommendations.md`
 - Desktop-verify: no
 - User-interface verification: not applicable to this recommendation-only spec; the public home and sign-in surfaces were inspected in a browser, but no UI is being changed. Any implementation spec must require desktop and mobile visual verification on the affected surfaces.
 - Result carried forward: A prioritized, privacy-conscious image and logo brief is available for a product owner to approve or reject before implementation.

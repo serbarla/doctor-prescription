@@ -20,7 +20,10 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn pdf_config(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<serde_json::Value>, AuthError> {
+async fn pdf_config(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, AuthError> {
     require_actor(&state, &headers).await?;
     Ok(Json(json!({"publicBaseUrl": public_base_url()})))
 }
@@ -80,16 +83,28 @@ pub async fn prescription_preview(
     let pinned = pinned_assets(&state, &document).await?;
     for (_, bytes) in &pinned {
         if printpdf::RawImage::decode_from_bytes(bytes, &mut Vec::new()).is_err() {
-            return Err(AuthError::Unprocessable("No se puede leer una imagen original de la receta. Contacte al administrador.".to_owned()));
+            return Err(AuthError::Unprocessable(
+                "No se puede leer una imagen original de la receta. Contacte al administrador."
+                    .to_owned(),
+            ));
         }
     }
     let base = public_base_url();
-    let qr_data_url = document.verification_code.as_ref().map(|code| {
-        let payload = format!("{base}/verify/{code}");
-        pdf::qr_png(&payload)
-            .map(|png| data_url("image/png", &png))
-            .ok_or_else(|| AuthError::Unprocessable("No se pudo generar el código de verificación. Intente nuevamente.".to_owned()))
-    }).transpose()?;
+    let qr_data_url = document
+        .verification_code
+        .as_ref()
+        .map(|code| {
+            let payload = format!("{base}/verify/{code}");
+            pdf::qr_png(&payload)
+                .map(|png| data_url("image/png", &png))
+                .ok_or_else(|| {
+                    AuthError::Unprocessable(
+                        "No se pudo generar el código de verificación. Intente nuevamente."
+                            .to_owned(),
+                    )
+                })
+        })
+        .transpose()?;
     let image_sources: Vec<_> = pinned
         .iter()
         .map(|(asset_id, bytes)| {
@@ -127,15 +142,29 @@ async fn pinned_assets(
     use sha2::{Digest, Sha256};
     let mut pinned = Vec::new();
     for asset_id in &document.asset_ids {
-        let storage = state.assets.as_ref().ok_or_else(|| AuthError::Unprocessable(
-            "No se pueden cargar las imágenes originales de la receta. Intente nuevamente.".to_owned()))?;
+        let storage = state.assets.as_ref().ok_or_else(|| {
+            AuthError::Unprocessable(
+                "No se pueden cargar las imágenes originales de la receta. Intente nuevamente."
+                    .to_owned(),
+            )
+        })?;
         let key = assets::object_key(&document.clinic_id, asset_id);
-        let bytes = storage.get_object(&key).await?.ok_or_else(|| AuthError::Unprocessable(
-            "Falta una imagen original de la receta. Contacte al administrador.".to_owned()))?;
+        let bytes = storage.get_object(&key).await?.ok_or_else(|| {
+            AuthError::Unprocessable(
+                "Falta una imagen original de la receta. Contacte al administrador.".to_owned(),
+            )
+        })?;
         if let Some(snapshot) = &document.issued_snapshot {
-            let expected = snapshot.assets.iter().find(|asset| &asset.id == asset_id).ok_or(AuthError::Internal)?;
+            let expected = snapshot
+                .assets
+                .iter()
+                .find(|asset| &asset.id == asset_id)
+                .ok_or(AuthError::Internal)?;
             if format!("{:x}", Sha256::digest(&bytes)) != expected.sha256 {
-                return Err(AuthError::Unprocessable("Una imagen no coincide con el documento emitido. Contacte al administrador.".to_owned()));
+                return Err(AuthError::Unprocessable(
+                    "Una imagen no coincide con el documento emitido. Contacte al administrador."
+                        .to_owned(),
+                ));
             }
         }
         pinned.push((asset_id.clone(), bytes));
@@ -188,9 +217,12 @@ fn public_base_url() -> String {
 }
 
 fn pdf_filename(document: &PrescriptionDocument) -> String {
-    pdf::filename(&document.patient_name, &document.file_date(), &document.doctor_name)
+    pdf::filename(
+        &document.patient_name,
+        &document.file_date(),
+        &document.doctor_name,
+    )
 }
-
 
 fn ascii_fallback(value: &str) -> String {
     let text: String = value

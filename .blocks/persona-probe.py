@@ -2078,9 +2078,12 @@ def probe(base, email, password, name, flow, db_path=""):
             base, "/api/auth/sign-up/email", jar,
             {"name": name, "email": email, "password": password, "rememberMe": True},
         )
-        checks["signup"] = cookie_session_ok(status, data, jar)
-        if checks["signup"]:
-            maybe_enroll_mfa(base, jar, email)
+        if data.get("mfaSetupRequired"):
+            checks["signup"] = setup_mfa(base, jar, email, data["mfaSetupTicket"])
+        else:
+            checks["signup"] = cookie_session_ok(status, data, jar)
+            if checks["signup"]:
+                maybe_enroll_mfa(base, jar, email)
         status, data = get_json(base, "/api/auth/get-session", jar)
         checks["session"] = status == 200 and bool(data.get("session"))
         status, data = http_post(base, "/api/auth/sign-out", jar, {})

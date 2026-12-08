@@ -11,9 +11,9 @@ use diesel::sql_types::{BigInt, Nullable, Text};
 use diesel_migrations::{embed_migrations, EmbeddedMigrations, MigrationHarness};
 
 use crate::schema::{
-    assets, audit_log, clinic_members, clinics, devices, doctors, patients, prescription_items,
-    prescription_draft_operations, prescriptions, profiles, rx_counters, sessions, template_version_assets,
-    mfa_recovery_codes, mfa_tickets, template_versions, templates, user_mfa, users,
+    assets, audit_log, clinic_members, clinics, devices, doctors, mfa_recovery_codes, mfa_tickets,
+    patients, prescription_draft_operations, prescription_items, prescriptions, profiles,
+    rx_counters, sessions, template_version_assets, template_versions, templates, user_mfa, users,
     verification_codes,
 };
 
@@ -2013,6 +2013,7 @@ pub fn find_prescription_by_client_id(
         .optional()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn list_prescriptions(
     connection: &mut SqliteConnection,
     clinic_id: &str,
@@ -2028,13 +2029,16 @@ pub fn list_prescriptions(
         .into_boxed();
     if let Some(doctor_id) = doctor_id {
         statement = statement.filter(
-            prescriptions::doctor_id.eq(Some(doctor_id)).or(
-                prescriptions::doctor_id.is_null().and(prescriptions::status.eq("draft")),
-            ),
+            prescriptions::doctor_id
+                .eq(Some(doctor_id))
+                .or(prescriptions::doctor_id
+                    .is_null()
+                    .and(prescriptions::status.eq("draft"))),
         );
     }
     if issued_only {
-        statement = statement.filter(prescriptions::status.eq_any(["signed", "voided", "superseded"]));
+        statement =
+            statement.filter(prescriptions::status.eq_any(["signed", "voided", "superseded"]));
     }
     if let Some(patient_id) = patient_id {
         statement = statement.filter(prescriptions::patient_id.eq(patient_id));
@@ -2068,16 +2072,18 @@ pub fn advance_prescription_revision(
     expected_revision: i64,
     at: &str,
 ) -> QueryResult<usize> {
-    diesel::update(prescriptions::table
-        .filter(prescriptions::clinic_id.eq(clinic_id))
-        .filter(prescriptions::id.eq(id))
-        .filter(prescriptions::status.eq("draft"))
-        .filter(prescriptions::revision.eq(expected_revision)))
-        .set((
-            prescriptions::revision.eq(prescriptions::revision + 1_i64),
-            prescriptions::updated_at.eq(at),
-        ))
-        .execute(connection)
+    diesel::update(
+        prescriptions::table
+            .filter(prescriptions::clinic_id.eq(clinic_id))
+            .filter(prescriptions::id.eq(id))
+            .filter(prescriptions::status.eq("draft"))
+            .filter(prescriptions::revision.eq(expected_revision)),
+    )
+    .set((
+        prescriptions::revision.eq(prescriptions::revision + 1_i64),
+        prescriptions::updated_at.eq(at),
+    ))
+    .execute(connection)
 }
 
 pub fn find_prescription_draft_operation(
@@ -2090,7 +2096,10 @@ pub fn find_prescription_draft_operation(
         .filter(prescription_draft_operations::prescription_id.eq(prescription_id))
         .filter(prescription_draft_operations::actor_id.eq(actor_id))
         .filter(prescription_draft_operations::operation_id.eq(operation_id))
-        .select((prescription_draft_operations::request_json, prescription_draft_operations::response_json))
+        .select((
+            prescription_draft_operations::request_json,
+            prescription_draft_operations::response_json,
+        ))
         .first(connection)
         .optional()
 }
@@ -2333,9 +2342,10 @@ pub fn delete_prescription_items(
     connection: &mut SqliteConnection,
     prescription_id: &str,
 ) -> QueryResult<usize> {
-    diesel::delete(prescription_items::table
-        .filter(prescription_items::prescription_id.eq(prescription_id)))
-        .execute(connection)
+    diesel::delete(
+        prescription_items::table.filter(prescription_items::prescription_id.eq(prescription_id)),
+    )
+    .execute(connection)
 }
 
 pub fn find_verification_code_by_prescription(

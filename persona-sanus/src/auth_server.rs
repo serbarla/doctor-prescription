@@ -34,7 +34,8 @@ const RECOVERY_CODE_COUNT: usize = 10;
 const TICKET_PURPOSE_CHALLENGE: &str = "challenge";
 const TICKET_PURPOSE_ENROLL: &str = "enroll";
 const INVALID_TICKET: &str = "El código de verificación no es válido o ha expirado.";
-const INVALID_RECOVERY: &str = "El correo, la contraseña o el código de recuperación no son válidos.";
+const INVALID_RECOVERY: &str =
+    "El correo, la contraseña o el código de recuperación no son válidos.";
 
 static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
     Argon2::default()
@@ -44,7 +45,10 @@ static DUMMY_HASH: LazyLock<String> = LazyLock::new(|| {
 });
 
 pub(crate) fn staging_admin_enabled() -> bool {
-    matches!(std::env::var("PERSONA_ENV").ok().as_deref(), Some("staging" | "development"))
+    matches!(
+        std::env::var("PERSONA_ENV").ok().as_deref(),
+        Some("staging" | "development")
+    )
 }
 
 pub(crate) fn is_staging_admin(user: &db::User) -> bool {
@@ -120,12 +124,8 @@ pub(crate) async fn ensure_staging_admin(pool: &DbPool) -> Result<(), AuthError>
                     created_by: None,
                 },
             )?;
-            let clinic = service::create_clinic(
-                connection,
-                Some(&profile_id),
-                "Staging Demo Clinic",
-                &at,
-            )?;
+            let clinic =
+                service::create_clinic(connection, Some(&profile_id), "Staging Demo Clinic", &at)?;
             db::insert_clinic_member(
                 connection,
                 &db::NewClinicMember {
@@ -554,8 +554,8 @@ pub async fn sign_in(
                 None => None,
             };
             let role = member.and_then(|member| Role::parse(&member.role));
-            let enabled = db::find_user_mfa(connection, &user_id)?
-                .is_some_and(|mfa| mfa.enabled == 1);
+            let enabled =
+                db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1);
             Ok::<_, AuthError>((role, enabled))
         }
     })
@@ -647,8 +647,8 @@ pub async fn mfa_verify(
                         ticket.purpose == TICKET_PURPOSE_CHALLENGE && ticket.expires_at >= at
                     })
                     .ok_or_else(invalid_ticket)?;
-                let user = db::find_user_by_id(connection, &ticket.user_id)?
-                    .ok_or_else(invalid_ticket)?;
+                let user =
+                    db::find_user_by_id(connection, &ticket.user_id)?.ok_or_else(invalid_ticket)?;
                 let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
                     .ok_or_else(invalid_ticket)?;
                 if profile.status == "disabled" {
@@ -666,8 +666,7 @@ pub async fn mfa_verify(
                     return Err(invalid_ticket());
                 }
                 db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
-                let token =
-                    insert_session_token(connection, &user.id, None, true, &at)?;
+                let token = insert_session_token(connection, &user.id, None, true, &at)?;
                 let recovery_codes = if db::count_unused_recovery_codes(connection, &user.id)? == 0
                 {
                     issue_recovery_codes(connection, &user.id, &at)?
@@ -675,7 +674,7 @@ pub async fn mfa_verify(
                     Vec::new()
                 };
                 let audit_actor = profile_id(connection, &user.id)?;
-                    service::record_audit(
+                service::record_audit(
                     connection,
                     audit_actor.as_deref(),
                     "mfa_verify",
@@ -733,8 +732,8 @@ pub async fn mfa_enroll(
                         ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at
                     })
                     .ok_or_else(invalid_ticket)?;
-                let user = db::find_user_by_id(connection, &ticket.user_id)?
-                    .ok_or_else(invalid_ticket)?;
+                let user =
+                    db::find_user_by_id(connection, &ticket.user_id)?.ok_or_else(invalid_ticket)?;
                 let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
                     .ok_or_else(invalid_ticket)?;
                 if profile.status == "disabled" {
@@ -753,7 +752,7 @@ pub async fn mfa_enroll(
                 let secret = generate_secret();
                 db::upsert_user_mfa(connection, &user.id, &secret, 0, &at)?;
                 let audit_actor = profile_id(connection, &user.id)?;
-                    service::record_audit(
+                service::record_audit(
                     connection,
                     audit_actor.as_deref(),
                     "mfa_enroll",
@@ -798,8 +797,8 @@ pub async fn mfa_confirm(
                         ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at
                     })
                     .ok_or_else(invalid_ticket)?;
-                let user = db::find_user_by_id(connection, &ticket.user_id)?
-                    .ok_or_else(invalid_ticket)?;
+                let user =
+                    db::find_user_by_id(connection, &ticket.user_id)?.ok_or_else(invalid_ticket)?;
                 let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
                     .ok_or_else(invalid_ticket)?;
                 if profile.status == "disabled" {
@@ -810,8 +809,7 @@ pub async fn mfa_confirm(
                 if !required_role(role) {
                     return Err(invalid_ticket());
                 }
-                let mfa = db::find_user_mfa(connection, &user.id)?
-                    .ok_or_else(invalid_ticket)?;
+                let mfa = db::find_user_mfa(connection, &user.id)?.ok_or_else(invalid_ticket)?;
                 if mfa.enabled == 1 {
                     db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
                     return Err(AuthError::Conflict(
@@ -828,7 +826,7 @@ pub async fn mfa_confirm(
                 db::delete_mfa_ticket_by_hash(connection, &token_hash)?;
                 let token = insert_session_token(connection, &user.id, None, true, &at)?;
                 let audit_actor = profile_id(connection, &user.id)?;
-                    service::record_audit(
+                service::record_audit(
                     connection,
                     audit_actor.as_deref(),
                     "mfa_confirm",
@@ -870,8 +868,11 @@ pub async fn mfa_setup_status(
     let at = now();
     let valid = with_conn(&state.pool, move |connection| {
         db::delete_expired_mfa_tickets(connection, &at)?;
-        Ok(db::find_mfa_ticket_by_hash(connection, &token_hash)?
-            .is_some_and(|ticket| ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at))
+        Ok(
+            db::find_mfa_ticket_by_hash(connection, &token_hash)?.is_some_and(|ticket| {
+                ticket.purpose == TICKET_PURPOSE_ENROLL && ticket.expires_at >= at
+            }),
+        )
     })
     .await?;
     Ok(json_no_store(json!({ "active": valid, "enrolled": false })))
@@ -912,7 +913,7 @@ pub async fn mfa_recovery_codes_regenerate(
                 let _ = mfa;
                 let codes = issue_recovery_codes(connection, &user_id, &at)?;
                 let audit_actor = profile_id(connection, &user_id)?;
-                    service::record_audit(
+                service::record_audit(
                     connection,
                     audit_actor.as_deref(),
                     "mfa_recovery_codes",
@@ -979,7 +980,7 @@ pub async fn mfa_recover(
                 db::delete_recovery_codes_by_user(connection, &user_id)?;
                 let ticket = issue_ticket(connection, &user_id, TICKET_PURPOSE_ENROLL, &at)?;
                 let audit_actor = profile_id(connection, &user_id)?;
-                    service::record_audit(
+                service::record_audit(
                     connection,
                     audit_actor.as_deref(),
                     "mfa_recovery",
@@ -1085,13 +1086,7 @@ fn issue_recovery_codes(
     for _ in 0..RECOVERY_CODE_COUNT {
         let code = generate_recovery_code();
         let hash = hash_recovery_code(&code);
-        db::insert_recovery_code(
-            connection,
-            &Uuid::now_v7().to_string(),
-            user_id,
-            &hash,
-            at,
-        )?;
+        db::insert_recovery_code(connection, &Uuid::now_v7().to_string(), user_id, &hash, at)?;
         codes.push(code);
     }
     Ok(codes)
@@ -1104,12 +1099,7 @@ fn generate_recovery_code() -> String {
         bytes
     };
     let encoded = base32_encode(&bytes);
-    format!(
-        "{}-{}-{}",
-        &encoded[0..4],
-        &encoded[4..8],
-        &encoded[8..12]
-    )
+    format!("{}-{}-{}", &encoded[0..4], &encoded[4..8], &encoded[8..12])
 }
 
 fn hash_recovery_code(code: &str) -> String {
@@ -1224,8 +1214,7 @@ pub async fn get_session(
     let Some(actor) = service::resolve_actor(&state.pool, &headers).await? else {
         return Ok(Json(Value::Null).into_response());
     };
-    let token = cookie_value(&headers, SESSION_COOKIE)
-        .ok_or_else(|| AuthError::Internal)?;
+    let token = cookie_value(&headers, SESSION_COOKIE).ok_or(AuthError::Internal)?;
     let token_hash = hash_token(&token);
     let expires_at = with_conn(&state.pool, move |connection| {
         Ok(db::find_session_by_token_hash(connection, &token_hash)?
@@ -1567,7 +1556,9 @@ pub fn operator_recover(
     })();
     match result {
         Ok(()) => {
-            connection.batch_execute("COMMIT").map_err(AuthError::from)?;
+            connection
+                .batch_execute("COMMIT")
+                .map_err(AuthError::from)?;
             Ok(())
         }
         Err(error) => {
@@ -1602,8 +1593,8 @@ pub async fn run_operator_recovery(args: Vec<String>) -> Result<String, String> 
         .batch_execute("PRAGMA locking_mode = EXCLUSIVE;")
         .map_err(|error| error.to_string())?;
     let at = now();
-    operator_recover(&mut connection, &user, &operator, &approval, &at)
-        .map_err(|error| match error {
+    operator_recover(&mut connection, &user, &operator, &approval, &at).map_err(
+        |error| match error {
             AuthError::BadRequest(message)
             | AuthError::NotFound(message)
             | AuthError::Unauthorized(message)
@@ -1611,6 +1602,7 @@ pub async fn run_operator_recovery(args: Vec<String>) -> Result<String, String> 
             | AuthError::Conflict(message) => message,
             AuthError::RateLimited => "Demasiadas solicitudes.".to_owned(),
             _ => "No se pudo completar la recuperación administrativa.".to_owned(),
-        })?;
+        },
+    )?;
     Ok(json!({ "status": "ok", "user": user }).to_string())
 }

@@ -8,8 +8,9 @@ use qrcode_generator::qr::{Encoder, ErrorCorrection};
 use qrcode_generator::Renderer;
 
 use crate::forms::{
-    paginate_document, parse_document, DocumentLayout, DocumentMeta, LayoutBlock, LayoutLogo, LayoutPanel,
-    MedicationBlock, TableRow, TextColor, TABLE_BODY_SIZE, TABLE_HEADER_SIZE, TEXT_LINE_MM_PER_PT,
+    paginate_document, parse_document, DocumentLayout, DocumentMeta, LayoutBlock, LayoutLogo,
+    LayoutPanel, MedicationBlock, TableRow, TextColor, TABLE_BODY_SIZE, TABLE_HEADER_SIZE,
+    TEXT_LINE_MM_PER_PT,
 };
 
 const FONT_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
@@ -18,11 +19,24 @@ const PT_PER_MM: f32 = 2.834_646;
 
 pub fn filename(patient: &str, date: &str, doctor: &str) -> String {
     fn part(value: &str) -> String {
-        let cleaned: String = value.chars().filter(|c| !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && !c.is_control()).collect();
+        let cleaned: String = value
+            .chars()
+            .filter(|c| {
+                !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                    && !c.is_control()
+            })
+            .collect();
         let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() { "Sin nombre".to_owned() } else { collapsed.chars().take(45).collect() }
+        if collapsed.is_empty() {
+            "Sin nombre".to_owned()
+        } else {
+            collapsed.chars().take(45).collect()
+        }
     }
-    format!("{}-receta-{}-{}.pdf", part(patient), date, part(doctor)).chars().take(120).collect()
+    format!("{}-receta-{}-{}.pdf", part(patient), date, part(doctor))
+        .chars()
+        .take(120)
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -103,23 +117,36 @@ pub fn render(input: &PdfInput) -> Result<Vec<u8>, String> {
         Some(LayoutLogo::Asset(id)) => Some(id),
         _ => None,
     };
-    for asset_id in logo_asset_id.into_iter().chain(
-        layout.images.iter().filter_map(|image| image.asset_id.as_ref()),
-    ).filter(|id| !id.trim().is_empty()) {
+    for asset_id in logo_asset_id
+        .into_iter()
+        .chain(
+            layout
+                .images
+                .iter()
+                .filter_map(|image| image.asset_id.as_ref()),
+        )
+        .filter(|id| !id.trim().is_empty())
+    {
         if images.contains_key(asset_id) {
             continue;
         }
-        let bytes = input.assets.iter().find(|(id, _)| id == asset_id)
+        let bytes = input
+            .assets
+            .iter()
+            .find(|(id, _)| id == asset_id)
             .map(|(_, bytes)| bytes)
             .ok_or_else(|| "Falta una imagen requerida de la plantilla.".to_owned())?;
         let image = RawImage::decode_from_bytes(bytes, &mut warnings)
             .map_err(|_| "No se pudo leer una imagen requerida de la plantilla.".to_owned())?;
         let id = pdf.add_image(&image);
-        images.insert(asset_id.clone(), PreparedImage {
-            id,
-            width: image.width as f32,
-            height: image.height as f32,
-        });
+        images.insert(
+            asset_id.clone(),
+            PreparedImage {
+                id,
+                width: image.width as f32,
+                height: image.height as f32,
+            },
+        );
     }
     let qr = match final_qr(&input.mode) {
         Some(payload) => {
@@ -127,7 +154,11 @@ pub fn render(input: &PdfInput) -> Result<Vec<u8>, String> {
                 .ok_or_else(|| "No se pudo generar el código QR de verificación.".to_owned())?;
             let image = RawImage::decode_from_bytes(&png, &mut warnings)
                 .map_err(|_| "No se pudo preparar el código QR de verificación.".to_owned())?;
-            Some((pdf.add_image(&image), image.width as f32, image.height as f32))
+            Some((
+                pdf.add_image(&image),
+                image.width as f32,
+                image.height as f32,
+            ))
         }
         None => None,
     };
@@ -152,7 +183,10 @@ pub fn render(input: &PdfInput) -> Result<Vec<u8>, String> {
     };
     let mut save_warnings = Vec::new();
     let bytes = pdf.save(&options, &mut save_warnings);
-    if save_warnings.iter().any(|warning| warning.severity == printpdf::PdfParseErrorSeverity::Error) {
+    if save_warnings
+        .iter()
+        .any(|warning| warning.severity == printpdf::PdfParseErrorSeverity::Error)
+    {
         return Err("No se pudo generar el documento PDF completo.".to_owned());
     }
     Ok(bytes)
@@ -191,10 +225,13 @@ pub fn color(hex: &str) -> Color {
 }
 
 fn text_width_mm(font: &ParsedFont, size: f32, text: &str) -> f32 {
-    let units: f32 = text.chars().map(|ch| {
-        let glyph = font.lookup_glyph_index(ch as u32).unwrap_or(0);
-        font.get_horizontal_advance(glyph) as f32
-    }).sum();
+    let units: f32 = text
+        .chars()
+        .map(|ch| {
+            let glyph = font.lookup_glyph_index(ch as u32).unwrap_or(0);
+            font.get_horizontal_advance(glyph) as f32
+        })
+        .sum();
     units * size / font.font_metrics.units_per_em as f32 / PT_PER_MM
 }
 
@@ -353,7 +390,16 @@ fn render_page(
     }
 
     if let Some(notice) = layout.draft_notice {
-        push_text_bold_prefix(&mut ops, fonts, 10.0, &color("#4d0037"), 5.0, 2.0, notice, "");
+        push_text_bold_prefix(
+            &mut ops,
+            fonts,
+            10.0,
+            &color("#4d0037"),
+            5.0,
+            2.0,
+            notice,
+            "",
+        );
     }
 
     let page_label = format!("Página {page_number} de {total}");
@@ -394,7 +440,15 @@ fn render_panel(
             }
             Some(LayoutLogo::Placeholder(label)) => {
                 let offset = (18.0 - text_width_mm(&fonts.regular_metrics, 8.0, label)) / 2.0;
-                push_text(ops, fonts, 8.0, &color("#555555"), x + offset, y - 9.0, label);
+                push_text(
+                    ops,
+                    fonts,
+                    8.0,
+                    &color("#555555"),
+                    x + offset,
+                    y - 9.0,
+                    label,
+                );
             }
             None => {}
         }
@@ -410,8 +464,10 @@ fn render_panel(
                 bold_prefix,
             } => {
                 let color_value = text_color(layout, color);
-                let baseline_offset = (-fonts.regular_metrics.font_metrics.descent as f32).max(0.0)
-                    * size_pt / fonts.regular_metrics.font_metrics.units_per_em as f32 / PT_PER_MM
+                let baseline_offset = (-fonts.regular_metrics.font_metrics.descent).max(0.0)
+                    * size_pt
+                    / fonts.regular_metrics.font_metrics.units_per_em as f32
+                    / PT_PER_MM
                     + 0.1;
                 for line in lines {
                     y -= size_pt * TEXT_LINE_MM_PER_PT;
@@ -443,7 +499,15 @@ fn render_panel(
                                 "",
                             );
                         } else {
-                            push_text(ops, fonts, *size_pt, &color_value, panel_x, y + baseline_offset, line);
+                            push_text(
+                                ops,
+                                fonts,
+                                *size_pt,
+                                &color_value,
+                                panel_x,
+                                y + baseline_offset,
+                                line,
+                            );
                         }
                     }
                 }
@@ -479,7 +543,9 @@ fn render_panel(
             }
             LayoutBlock::Image { slot_index } => {
                 y -= 29.0;
-                if let Some(prepared) = layout.images.get(*slot_index)
+                if let Some(prepared) = layout
+                    .images
+                    .get(*slot_index)
                     .and_then(|image| image.asset_id.as_ref())
                     .and_then(|id| images.get(id))
                 {
@@ -488,8 +554,17 @@ fn render_panel(
             }
             LayoutBlock::ImagePlaceholder(label) => {
                 y -= 29.0;
-                let offset = (panel_width - text_width_mm(&fonts.regular_metrics, 8.0, label)) / 2.0;
-                push_text(ops, fonts, 8.0, &color("#555555"), panel_x + offset, y + 14.5, label);
+                let offset =
+                    (panel_width - text_width_mm(&fonts.regular_metrics, 8.0, label)) / 2.0;
+                push_text(
+                    ops,
+                    fonts,
+                    8.0,
+                    &color("#555555"),
+                    panel_x + offset,
+                    y + 14.5,
+                    label,
+                );
             }
             LayoutBlock::Spacer { height_mm } => {
                 y -= *height_mm;
@@ -499,8 +574,17 @@ fn render_panel(
                 let qr_x = panel_x + panel_width - qr_size;
                 let qr_y = margin + 2.0;
                 if let Some(label) = label {
-                    let offset = (qr_size - text_width_mm(&fonts.regular_metrics, 7.0, label)) / 2.0;
-                    push_text(ops, fonts, 7.0, &color("#555555"), qr_x + offset, qr_y + qr_size / 2.0, label);
+                    let offset =
+                        (qr_size - text_width_mm(&fonts.regular_metrics, 7.0, label)) / 2.0;
+                    push_text(
+                        ops,
+                        fonts,
+                        7.0,
+                        &color("#555555"),
+                        qr_x + offset,
+                        qr_y + qr_size / 2.0,
+                        label,
+                    );
                 } else if let Some((id, width, height)) = qr {
                     let prepared = PreparedImage {
                         id: id.clone(),
@@ -665,7 +749,15 @@ fn render_table(
     push_rule(ops, panel_x, top_y, panel_x, y, &border_color, 0.4);
     for width in cell_widths.iter().take(cell_widths.len().saturating_sub(1)) {
         x += width;
-        push_rule(ops, x, top_y, x, top_y - header_row_height, &border_color, 0.4);
+        push_rule(
+            ops,
+            x,
+            top_y,
+            x,
+            top_y - header_row_height,
+            &border_color,
+            0.4,
+        );
         let mut row_top = top_y - header_row_height;
         for (row, height) in rows.iter().zip(&row_heights) {
             if !row.span_all {
@@ -674,7 +766,15 @@ fn render_table(
             row_top -= height;
         }
     }
-    push_rule(ops, panel_x + panel_width, top_y, panel_x + panel_width, y, &border_color, 0.4);
+    push_rule(
+        ops,
+        panel_x + panel_width,
+        top_y,
+        panel_x + panel_width,
+        y,
+        &border_color,
+        0.4,
+    );
     let mut row_y = top_y;
     push_rule(
         ops,
@@ -733,20 +833,28 @@ mod tests {
         let draft = input(&document, RenderMode::Draft);
         let mut final_input = draft.clone();
         let url = "https://example.test/verify/AAAA-BBBB-CCCC-DDDD";
-        final_input.mode = RenderMode::Final { code: "AAAA-BBBB-CCCC-DDDD".to_owned(), verify_url: url.to_owned() };
+        final_input.mode = RenderMode::Final {
+            code: "AAAA-BBBB-CCCC-DDDD".to_owned(),
+            verify_url: url.to_owned(),
+        };
         assert_eq!(final_qr(&draft.mode), None);
         assert_eq!(final_qr(&final_input.mode), Some(url));
         let count_images = |input: &PdfInput| {
             let bytes = render(input).unwrap();
             let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
-            pdf.pages.iter().flat_map(|page| &page.ops).filter(|op| matches!(op, Op::UseXobject { .. })).count()
+            pdf.pages
+                .iter()
+                .flat_map(|page| &page.ops)
+                .filter(|op| matches!(op, Op::UseXobject { .. }))
+                .count()
         };
         assert_eq!(count_images(&draft), 0);
         assert!(count_images(&final_input) > 0);
     }
 
     #[test]
-    fn offline_pdf_actions_online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets() {
+    fn offline_pdf_actions_online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets(
+    ) {
         use crate::forms::{Orientation, Panel, Section};
 
         let mut document = TemplateDocument::default();
@@ -754,8 +862,14 @@ mod tests {
         document.page.panel_count = 2;
         document.letterhead.logo_asset_id = Some("logo".into());
         document.images = vec![
-            ImageSlot { asset_id: Some("library".into()), caption: "Leyenda clínica".into() },
-            ImageSlot { asset_id: None, caption: String::new() },
+            ImageSlot {
+                asset_id: Some("library".into()),
+                caption: "Leyenda clínica".into(),
+            },
+            ImageSlot {
+                asset_id: None,
+                caption: String::new(),
+            },
         ];
         document.panels[0].sections.insert(2, Section::FreeText {
             title: String::new(),
@@ -772,12 +886,23 @@ mod tests {
             ("prescription.date".into(), "03-02-2041".into()),
             ("prescription.time".into(), "23:59".into()),
         ];
-        draft.medications = vec![MedicationBlock { name: "Medicina sintética".into(), dose: "12 mg".into(), ..Default::default() }];
+        draft.medications = vec![MedicationBlock {
+            name: "Medicina sintética".into(),
+            dose: "12 mg".into(),
+            ..Default::default()
+        }];
         draft.rx_number = Some(987654);
         draft.issued_at = Some("2042-09-10 11:12".into());
-        let decode = |bytes| base64::engine::general_purpose::STANDARD.decode(bytes).unwrap();
+        let decode = |bytes| {
+            base64::engine::general_purpose::STANDARD
+                .decode(bytes)
+                .unwrap()
+        };
         for assets in [
-            vec![("logo".into(), decode(SYNTHETIC_PNG)), ("library".into(), decode(SYNTHETIC_JPEG))],
+            vec![
+                ("logo".into(), decode(SYNTHETIC_PNG)),
+                ("library".into(), decode(SYNTHETIC_JPEG)),
+            ],
             Vec::new(),
         ] {
             draft.assets = assets;
@@ -796,10 +921,24 @@ mod tests {
                 text.push_str(&page_text);
             }
             assert_eq!(qr_slots, 2);
-            for expected in ["Paciente sintético", "Medicina sintética", "12 mg", "Instrucción clínica", "Leyenda clínica"] {
+            for expected in [
+                "Paciente sintético",
+                "Medicina sintética",
+                "12 mg",
+                "Instrucción clínica",
+                "Leyenda clínica",
+            ] {
                 assert!(text.contains(expected), "{expected}");
             }
-            for omitted in ["654321", "03-02-2041", "23:59", "987654", "2042-09-10", "Código de verificación", "/verify/"] {
+            for omitted in [
+                "654321",
+                "03-02-2041",
+                "23:59",
+                "987654",
+                "2042-09-10",
+                "Código de verificación",
+                "/verify/",
+            ] {
                 assert!(!text.contains(omitted), "{omitted}");
             }
         }
@@ -820,33 +959,72 @@ mod tests {
             width_mm: 180.0,
             has_letterhead: false,
             blocks: vec![
-                LayoutBlock::Text { lines: vec!["Diagnóstico sintético".to_owned()], size_pt: 10.0, bold: false, color: TextColor::Ink, bold_prefix: None },
-                LayoutBlock::Table { header: vec!["Medicamento".to_owned()], rows: Vec::new(), col_weights: vec![1.0] },
-                LayoutBlock::Text { lines: vec!["RECEPCIÓN MEDICACIÓN".to_owned()], size_pt: 10.0, bold: true, color: TextColor::Ink, bold_prefix: None },
+                LayoutBlock::Text {
+                    lines: vec!["Diagnóstico sintético".to_owned()],
+                    size_pt: 10.0,
+                    bold: false,
+                    color: TextColor::Ink,
+                    bold_prefix: None,
+                },
+                LayoutBlock::Table {
+                    header: vec!["Medicamento".to_owned()],
+                    rows: Vec::new(),
+                    col_weights: vec![1.0],
+                },
+                LayoutBlock::Text {
+                    lines: vec!["RECEPCIÓN MEDICACIÓN".to_owned()],
+                    size_pt: 10.0,
+                    bold: true,
+                    color: TextColor::Ink,
+                    bold_prefix: None,
+                },
             ],
         };
         let layout = DocumentLayout::default();
         let mut ops = Vec::new();
-        render_panel(&mut ops, &panel, &layout, &fonts, &BTreeMap::new(), None, 210.0, 297.0, 15.0);
-        let baseline = ops.iter().find_map(|op| match op {
-            Op::SetTextMatrix { matrix } => Some(matrix.as_array()[5]),
-            _ => None,
-        }).unwrap();
-        let border = ops.iter().find_map(|op| match op {
-            Op::DrawLine { line } => line.points.first().map(|point| point.p.y.0),
-            _ => None,
-        }).unwrap();
+        render_panel(
+            &mut ops,
+            &panel,
+            &layout,
+            &fonts,
+            &BTreeMap::new(),
+            None,
+            210.0,
+            297.0,
+            15.0,
+        );
+        let baseline = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::SetTextMatrix { matrix } => Some(matrix.as_array()[5]),
+                _ => None,
+            })
+            .unwrap();
+        let border = ops
+            .iter()
+            .find_map(|op| match op {
+                Op::DrawLine { line } => line.points.first().map(|point| point.p.y.0),
+                _ => None,
+            })
+            .unwrap();
         let descent = -(fonts.regular_metrics.font_metrics.descent as f32) * 10.0
             / fonts.regular_metrics.font_metrics.units_per_em as f32;
         assert!(baseline - descent > border);
-        let following_baseline = ops.iter().filter_map(|op| match op {
-            Op::SetTextMatrix { matrix } => Some(matrix.as_array()[5]),
-            _ => None,
-        }).last().unwrap();
-        let bottom_border = ops.iter().filter_map(|op| match op {
-            Op::DrawLine { line } => line.points.first().map(|point| point.p.y.0),
-            _ => None,
-        }).fold(f32::INFINITY, f32::min);
+        let following_baseline = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::SetTextMatrix { matrix } => Some(matrix.as_array()[5]),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        let bottom_border = ops
+            .iter()
+            .filter_map(|op| match op {
+                Op::DrawLine { line } => line.points.first().map(|point| point.p.y.0),
+                _ => None,
+            })
+            .fold(f32::INFINITY, f32::min);
         let ascent = bold.font_metrics.ascent * 10.0 / bold.font_metrics.units_per_em as f32;
         assert!(following_baseline + ascent < bottom_border);
     }
@@ -862,14 +1040,27 @@ mod tests {
             regular_metrics: regular,
         };
         let mut ops = Vec::new();
-        render_table(&mut ops, &fonts, 10.0, 200.0, 100.0, &["CANTIDAD".to_owned()], &[], &[1.0]);
+        render_table(
+            &mut ops,
+            &fonts,
+            10.0,
+            200.0,
+            100.0,
+            &["CANTIDAD".to_owned()],
+            &[],
+            &[1.0],
+        );
         pdf.with_pages(vec![PdfPage::new(Mm(210.0), Mm(297.0), ops)]);
         let bytes = pdf.save(&Default::default(), &mut Vec::new());
         let parsed = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
-        let x = parsed.pages[0].ops.iter().find_map(|op| match op {
-            Op::SetTextMatrix { matrix } => Some(matrix.as_array()[4] / PT_PER_MM),
-            _ => None,
-        }).unwrap();
+        let x = parsed.pages[0]
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                Op::SetTextMatrix { matrix } => Some(matrix.as_array()[4] / PT_PER_MM),
+                _ => None,
+            })
+            .unwrap();
         let width = text_width_mm(&fonts.regular_metrics, TABLE_HEADER_SIZE, "CANTIDAD");
         assert!((x + width / 2.0 - 60.0).abs() < 0.1);
     }
@@ -878,7 +1069,10 @@ mod tests {
     fn pdf_fidelity_golden_fixtures_render_actual_values() {
         for (name, fixture) in [
             ("golden-a4.pdf", include_str!("../fixtures/golden-a4.json")),
-            ("golden-hvq.pdf", include_str!("../fixtures/golden-hvq.json")),
+            (
+                "golden-hvq.pdf",
+                include_str!("../fixtures/golden-hvq.json"),
+            ),
         ] {
             let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
             let meta = &fixture["meta"];
@@ -888,13 +1082,20 @@ mod tests {
             } else {
                 RenderMode::Final {
                     code: meta["verification_code"].as_str().unwrap().to_owned(),
-                    verify_url: format!("https://example.test/verify/{}", meta["verification_code"].as_str().unwrap()),
+                    verify_url: format!(
+                        "https://example.test/verify/{}",
+                        meta["verification_code"].as_str().unwrap()
+                    ),
                 }
             };
             let pdf_input = PdfInput {
                 doc_json: fixture["doc_json"].to_string(),
-                values: fixture["variables"].as_object().unwrap().iter()
-                    .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned())).collect(),
+                values: fixture["variables"]
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+                    .collect(),
                 medications: serde_json::from_value(fixture["medications"].clone()).unwrap(),
                 assets: Vec::new(),
                 margin_mm: fixture["margin_mm"].as_u64().unwrap() as u32,
@@ -908,18 +1109,36 @@ mod tests {
                 std::fs::write(std::path::Path::new(&directory).join(name), &bytes).unwrap();
             }
             let parsed = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
-            assert_eq!(parsed.pages.len(), fixture["expected_pages"].as_u64().unwrap() as usize, "fixture {name}");
+            assert_eq!(
+                parsed.pages.len(),
+                fixture["expected_pages"].as_u64().unwrap() as usize,
+                "fixture {name}"
+            );
             for page in &parsed.pages {
-                let position = page.ops.iter().filter_map(|op| match op {
-                    Op::SetTextMatrix { matrix } => Some(matrix.as_array()),
-                    _ => None,
-                }).last().unwrap();
-                let page_width = if fixture["expected_orientation"] == "landscape" { 297.0 } else { 210.0 };
+                let position = page
+                    .ops
+                    .iter()
+                    .filter_map(|op| match op {
+                        Op::SetTextMatrix { matrix } => Some(matrix.as_array()),
+                        _ => None,
+                    })
+                    .last()
+                    .unwrap();
+                let page_width = if fixture["expected_orientation"] == "landscape" {
+                    297.0
+                } else {
+                    210.0
+                };
                 let x = position[4] / PT_PER_MM;
                 assert!(x > page_width - 50.0 && x < page_width - 5.0);
                 assert!((position[5] / PT_PER_MM - 2.0).abs() < 0.1);
             }
-            let text = parsed.pages.iter().flat_map(|page| page.extract_text(&parsed.resources)).collect::<Vec<_>>().join(" ");
+            let text = parsed
+                .pages
+                .iter()
+                .flat_map(|page| page.extract_text(&parsed.resources))
+                .collect::<Vec<_>>()
+                .join(" ");
             let patient_name = fixture["variables"]["patient.name"].as_str().unwrap();
             assert!(text.contains(patient_name.split_whitespace().next().unwrap()));
             if draft_copy {
@@ -934,20 +1153,39 @@ mod tests {
             let mut with_images = pdf_input.clone();
             with_images.doc_json = serde_json::to_string(&document).unwrap();
             with_images.assets = vec![
-                ("synthetic-png".to_owned(), base64::engine::general_purpose::STANDARD.decode(SYNTHETIC_PNG).unwrap()),
-                ("synthetic-jpeg".to_owned(), base64::engine::general_purpose::STANDARD.decode(SYNTHETIC_JPEG).unwrap()),
+                (
+                    "synthetic-png".to_owned(),
+                    base64::engine::general_purpose::STANDARD
+                        .decode(SYNTHETIC_PNG)
+                        .unwrap(),
+                ),
+                (
+                    "synthetic-jpeg".to_owned(),
+                    base64::engine::general_purpose::STANDARD
+                        .decode(SYNTHETIC_JPEG)
+                        .unwrap(),
+                ),
             ];
             for (suffix, mode) in [
-                ("final", RenderMode::Final { code: "opaque-test-code".to_owned(), verify_url: "https://example.test/verify/opaque-test-code".to_owned() }),
+                (
+                    "final",
+                    RenderMode::Final {
+                        code: "opaque-test-code".to_owned(),
+                        verify_url: "https://example.test/verify/opaque-test-code".to_owned(),
+                    },
+                ),
                 ("draft", RenderMode::Draft),
             ] {
                 with_images.mode = mode;
                 let bytes = render(&with_images).unwrap();
                 if let Some(directory) = std::env::var_os("PDF_FIDELITY_OUTPUT_DIR") {
-                    let image_name = format!("{}-images-{suffix}.pdf", name.trim_end_matches(".pdf"));
-                    std::fs::write(std::path::Path::new(&directory).join(image_name), &bytes).unwrap();
+                    let image_name =
+                        format!("{}-images-{suffix}.pdf", name.trim_end_matches(".pdf"));
+                    std::fs::write(std::path::Path::new(&directory).join(image_name), &bytes)
+                        .unwrap();
                 }
-                let parsed = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+                let parsed =
+                    PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
                 if suffix == "final" {
                     assert!(parsed.resources.xobjects.map.len() >= 3);
                 } else {
@@ -962,28 +1200,44 @@ mod tests {
         let mut pdf_input = input(&document, RenderMode::Draft);
         pdf_input.medications = vec![MedicationBlock {
             name: "Medicamento sintético continuidad".to_owned(),
-            dose: (0..160).map(|index| format!("dosis{index:03}")).collect::<Vec<_>>().join("\n"),
+            dose: (0..160)
+                .map(|index| format!("dosis{index:03}"))
+                .collect::<Vec<_>>()
+                .join("\n"),
             ..Default::default()
         }];
         let bytes = render(&pdf_input).unwrap();
         if let Some(directory) = std::env::var_os("PDF_FIDELITY_OUTPUT_DIR") {
-            std::fs::write(std::path::Path::new(&directory).join("oversized-row.pdf"), &bytes).unwrap();
+            std::fs::write(
+                std::path::Path::new(&directory).join("oversized-row.pdf"),
+                &bytes,
+            )
+            .unwrap();
         }
         let parsed = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
         assert!(parsed.pages.len() > 1);
-        let text = parsed.pages.iter().flat_map(|page| page.extract_text(&parsed.resources)).collect::<Vec<_>>().join(" ");
+        let text = parsed
+            .pages
+            .iter()
+            .flat_map(|page| page.extract_text(&parsed.resources))
+            .collect::<Vec<_>>()
+            .join(" ");
         for index in 0..160 {
             assert_eq!(text.matches(&format!("dosis{index:03}")).count(), 1);
         }
     }
-
 
     #[test]
     fn pdf_fidelity_empty_values_do_not_invent_sample_identity() {
         let document = TemplateDocument::default();
         let bytes = render(&input(&document, RenderMode::Draft)).unwrap();
         let parsed = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
-        let text = parsed.pages.iter().flat_map(|page| page.extract_text(&parsed.resources)).collect::<Vec<_>>().join(" ");
+        let text = parsed
+            .pages
+            .iter()
+            .flat_map(|page| page.extract_text(&parsed.resources))
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(text.contains("Paciente:"));
         assert!(!text.contains("María Fernanda Ruiz"));
         assert!(!text.contains("Dr. Carlos Pérez"));
@@ -996,10 +1250,13 @@ mod tests {
             asset_id: Some("image-1".to_owned()),
             caption: String::new(),
         });
-        let mut pdf_input = input(&document, RenderMode::Final {
-            code: "opaque".to_owned(),
-            verify_url: "https://example.test/verify/opaque".to_owned(),
-        });
+        let mut pdf_input = input(
+            &document,
+            RenderMode::Final {
+                code: "opaque".to_owned(),
+                verify_url: "https://example.test/verify/opaque".to_owned(),
+            },
+        );
         assert!(render(&pdf_input).unwrap_err().contains("Falta una imagen"));
         pdf_input.assets.push(("image-1".to_owned(), vec![1, 2, 3]));
         assert!(render(&pdf_input).unwrap_err().contains("leer una imagen"));
@@ -1013,10 +1270,13 @@ mod tests {
 
     #[test]
     fn pdf_fidelity_final_qr_generation_failure_returns_error() {
-        let pdf_input = input(&TemplateDocument::default(), RenderMode::Final {
-            code: "opaque".to_owned(),
-            verify_url: "x".repeat(10000),
-        });
+        let pdf_input = input(
+            &TemplateDocument::default(),
+            RenderMode::Final {
+                code: "opaque".to_owned(),
+                verify_url: "x".repeat(10000),
+            },
+        );
         assert!(render(&pdf_input).unwrap_err().contains("código QR"));
     }
 }

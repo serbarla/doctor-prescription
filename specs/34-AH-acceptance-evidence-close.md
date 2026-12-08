@@ -1,12 +1,14 @@
 # Spec 34 — Phase AH: 13-M acceptance-evidence close
 
 - Source: `specs/divergences/13-M-compose-production-config.md` and `specs/divergences/13-M-es-ec-copy.md` (merged 2026-11-20; both trackers deleted at this spec's creation — every unchecked How-to-clear box of either tracker is restated below as an objective, so no box is dropped); `specs/13-M-ops-and-release.md` objective 5 and its section 3 acceptance criterion.
-- Depends on: 12-L, 33-AG.
+- Depends on: 12-L, 33-AG, 50-AX.
 - Repo root: `/Users/sergiobarba/projects/doctor-prescriptions`. Every path and command below is relative to it.
 - Owned files: `docker-compose.yml`, `.env.example`, `persona-sanus/src/server.rs`, `persona-sanus/src/pdf_server.rs`, `context/runbook.md`, `persona-sanus/README.md`, `persona-sanus/src/main.rs`, `persona-sanus/src/auth_server.rs`, `persona-sanus/src/service.rs`, `persona-sanus/src/http.rs`, `persona-sanus/src/api_server.rs`, `persona-sanus/src/api.rs`, `persona-sanus/src/forms.rs`, `specs/34-AH-acceptance-evidence-close.md`
 - Gate: `caveman-blocks run persona-docker-verify --dir . --port 8080`
 - Desktop-verify: no
-- Result carried forward: the compose production config is proven behind the runbook TLS proxy (Secure cookie, image render, QR decode) and the es-EC browser walk proves every visible message, with evidence recorded here so `specs/13-M-ops-and-release.md` objective 5 can be checked by spec 35-AI.
+- Result carried forward: Compose production configuration is proven behind the runbook TLS proxy (Secure cookie, image render, QR decode), and the es-EC browser walk proves every visible message. 13-M consumes that evidence without waiting on publisher credentials or signed installers.
+
+Finish 50-AX first: both specs own PDF handlers, desktop entry points, and the runbook. This closeout verifies the resulting pre-registration baseline without concurrent edits to those surfaces.
 
 ## Before you start
 
@@ -24,7 +26,7 @@ If reality diverges from this spec: STOP, append a divergence (section 4), and N
 
 - [ ] 1. Prove the compose production config behind the TLS proxy — requirements: with a production `.env` built from `.env.example` (HTTPS `PUBLIC_BASE_URL`, `PERSONA_COOKIE_SECURE=true`, browser-reachable `ASSETS_PUBLIC_ENDPOINT`, MinIO credentials; never commit `.env`) and the runbook section 1 Caddy/Nginx topology fronting compose, verify from a separate client of the stack: sign-in returns a `Set-Cookie` containing `Secure; HttpOnly; SameSite=Lax`, an uploaded image renders from the signed URL, and a generated PDF's QR decodes to `https://<PUBLIC_BASE_URL>/verify/<code>`; if a second LAN machine and a real TLS host become available, rerun the same three checks there, otherwise record the residual second-machine half as a section 4 divergence citing the named prerequisite; no invented domain, certificate, or committed secret; commands: `caveman-blocks run persona-docker-verify --dir . --port 8080`
 - [ ] 2. Complete the es-EC browser walk — requirements: execute the merged tracker's browser list (signed-out Home navbar, `/login` sign-in and sign-up, wrong email/password, short password, MFA challenge and wrong code against a doctor fixture with two-step enrolled, signed-in Dashboard, Navbar sign-out, `/audit`, `/patients/new`, `/templates/new`, `/prescriptions/new`, offline desktop message, 403 role message, 413 upload with MinIO provisioned, 429 rate-limit) and assert every visible message is es-EC while machine `code`/`action` values stay unchanged; the audit `python3 .blocks/es-ec-copy-audit.py --src persona-sanus/src` must report `ui_hit_count: 0` and `persona-probe --flow roles` must stay green on a fresh DB; commands: `caveman-blocks run persona-smoke --dir persona-sanus --port 8099`
-- [ ] 3. Record the acceptance evidence in this spec — requirements: run the compose tracker's gate set (`persona-docker-verify --port 8080`, `pdf-probe`, `persona-probe --flow verify`, each on a fresh DB where the probe design requires it) and attach the outputs to this spec's section 3; do not edit `specs/13-M-ops-and-release.md` (spec 35-AI owns the objective 5 check, including the auto-update criterion that stays behind the signed-installer fence); commands: `caveman-blocks run persona-docker-verify --dir . --port 8080`
+- [ ] 3. Record the acceptance evidence in this spec — requirements: run the Compose tracker's gate set (`persona-docker-verify --port 8080`, `pdf-probe`, `persona-probe --flow verify`, each on a fresh DB where the probe design requires it) and attach the outputs to section 3. Do not edit 13-M or mark the signed-installer criterion as passed. Commands: `caveman-blocks run persona-docker-verify --dir . --port 8080`
 
 ## 2. No-go
 

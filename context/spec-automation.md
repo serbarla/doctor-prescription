@@ -248,6 +248,8 @@ A 15-attempt failure also files a Linear issue in Specs-Issue format. Faking
 signing, notarization, credentials, or a passing gate is forbidden; an OPEN
 prerequisite stays OPEN.
 
+79-CA is a release-owner gate, not a worker dispatch. It stays blocked until the pre-release dependencies pass and remains manual after that. Do not acquire platform accounts or production signing credentials to unblock any earlier slice.
+
 Gated slices keep their worktree and branch untouched for inspection. Do not
 delete, reset, or reuse them. Record the gate id in the pass evidence.
 
@@ -294,6 +296,7 @@ named spec-<id>-<slug> on branch spec/<id>-<slug>, and exactly one supervised wo
 Resolve the worker agent id from the local Orca install at execution time; never invent one.
 Derive each worktree's port as 8091 + <sorted ready index> and give it a unique --db-path under that worktree.
 Respect the max 5 active agents in AGENTS.md: if the pass would exceed it, create a gate instead of a worker.
+Never dispatch 79-CA to a worker; the release owner executes it after its dependencies pass.
 
 Each worker gets this prompt, with its own placeholders rendered:
 <worker prompt from context/spec-automation.md>

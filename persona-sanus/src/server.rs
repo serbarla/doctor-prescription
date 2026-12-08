@@ -171,7 +171,8 @@ fn content_security_policy(development: bool, asset_endpoint: Option<&str>) -> S
 }
 
 fn security_headers(router: Router, cookie_secure: bool) -> Router {
-    let endpoint = env_non_empty("ASSETS_PUBLIC_ENDPOINT").or_else(|| env_non_empty("ASSETS_ENDPOINT"));
+    let endpoint =
+        env_non_empty("ASSETS_PUBLIC_ENDPOINT").or_else(|| env_non_empty("ASSETS_ENDPOINT"));
     let csp = content_security_policy(cfg!(debug_assertions), endpoint.as_deref());
     let router = router.layer(SetResponseHeaderLayer::overriding(
         header::HeaderName::from_static("content-security-policy"),
@@ -332,7 +333,10 @@ pub async fn router() -> Result<Router> {
             "/api/auth/mfa/recovery-codes",
             post(auth_server::mfa_recovery_codes_regenerate),
         )
-        .route("/api/auth/mfa/setup-status", post(auth_server::mfa_setup_status))
+        .route(
+            "/api/auth/mfa/setup-status",
+            post(auth_server::mfa_setup_status),
+        )
         .route("/api/auth/mfa/cancel", post(auth_server::mfa_cancel))
         .route("/api/auth/mfa/status", get(auth_server::mfa_status))
         .route(
@@ -396,8 +400,14 @@ mod security_header_tests {
     fn image_policy_allows_only_configured_http_origin() {
         let policy = content_security_policy(false, Some("https://storage.example:9443/path"));
         assert!(policy.contains("img-src 'self' data: blob: https://storage.example:9443;"));
-        assert_eq!(content_security_policy(false, Some("javascript:alert(1)")), content_security_policy(false, None));
-        assert_eq!(content_security_policy(false, Some("https://bad.example; script-src *")), content_security_policy(false, None));
+        assert_eq!(
+            content_security_policy(false, Some("javascript:alert(1)")),
+            content_security_policy(false, None)
+        );
+        assert_eq!(
+            content_security_policy(false, Some("https://bad.example; script-src *")),
+            content_security_policy(false, None)
+        );
     }
 
     #[tokio::test]
@@ -414,7 +424,12 @@ mod security_header_tests {
             let headers = response.headers();
             assert_eq!(
                 headers[header::CONTENT_SECURITY_POLICY],
-                content_security_policy(cfg!(debug_assertions), env_non_empty("ASSETS_PUBLIC_ENDPOINT").or_else(|| env_non_empty("ASSETS_ENDPOINT")).as_deref())
+                content_security_policy(
+                    cfg!(debug_assertions),
+                    env_non_empty("ASSETS_PUBLIC_ENDPOINT")
+                        .or_else(|| env_non_empty("ASSETS_ENDPOINT"))
+                        .as_deref()
+                )
             );
             assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
             assert_eq!(headers[header::REFERRER_POLICY], "same-origin");

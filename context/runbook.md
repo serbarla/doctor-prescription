@@ -2,8 +2,8 @@
 
 | Field | Value |
 |---|---|
-| Source | `context/PRD.md` §9, §11 (M3/M4), §12; `context/architecture.md` §13–§14, §18 |
-| Specs | `specs/13-M-ops-and-release.md`; [68-BP](../specs/done/68-BP-online-first-prescriptions.md) for prescription cutover and acceptance |
+| Source | `context/PRD.md` §9, §11 (M3–M5), §12; `context/architecture.md` §13–§14, §18 |
+| Specs | 13-M (operations), 35-AI (local update probe), [79-CA](../specs/79-CA-final-distribution-and-signing.md) (final distribution), [68-BP](../specs/done/68-BP-online-first-prescriptions.md) (prescription cutover and acceptance) |
 
 ## 1. Deploy
 
@@ -37,8 +37,12 @@ Verify backups: `ls -l backups/` shows the directory as `drwx------` and each `a
 |---|---|---|
 | age recipient/key | Host env (`BACKUP_AGE_RECIPIENT`) + offline key copy | The server holds only the recipient. Decryption key stays off the server. |
 | MinIO credentials | Compose env (`ASSETS_*`) | Rotate by changing env and recreating the stack. |
-| Update signing key | `UPDATE_SIGNING_KEY` (base64 ed25519 seed), server-side only | Never shipped to clients. The matching public key is `UPDATE_PUBLIC_KEY` on desktop installs. Rotate by publishing a new public key before signing with the new key. |
-| Apple Developer ID / Windows code-signing certificate | External, per release | Required for signed DMG/MSI; see spec 13-M divergence 1. |
+| Update manifest signing key | Final distribution: `UPDATE_SIGNING_KEY` in server-side secret storage; `UPDATE_PUBLIC_KEY` on desktop | Use disposable keys in development. Never ship the private key to clients. Distribute the new public key to intended clients before switching the signer. |
+| macOS signing and notarization | Apple Developer Program; Developer ID Application certificate and notarization credentials in restricted release storage | Sign the app and DMG, notarize and staple the DMG. An Apple Account alone is not a signing identity. |
+| Android upload key | Verified Google Play Console publisher; release upload keystore and recovery material in restricted release storage | Generate the upload key and public certificate in 79-CA. Activate Play App Signing when a separately approved Android app can be registered for distribution; the upload key is not Google's app-signing key. |
+| Windows signing | Verified Microsoft Partner Center publisher; publicly trusted Authenticode code-signing certificate or managed signing identity in restricted release storage | Partner Center enrollment by itself does not sign a direct-distribution MSI. Sign and timestamp the MSI with the trusted identity. |
+
+The release owner starts account enrollment, identity verification, and release key or certificate generation only after the prerequisites in 79-CA are complete. Record non-secret status and custody references there; never put credentials or recovery material in the repository or probe logs. This timing does not change infrastructure TLS, backup encryption, or counsel requirements.
 
 ## 4. Scheduled jobs
 
@@ -68,7 +72,7 @@ Before production, obtain local counsel sign-off on requester identity and autho
 
 ## 6. Updates
 
-Desktop installs check `UPDATE_MANIFEST_URL` at launch. The manifest (`version`, `rolloutPercent`, `url`, `sha256`, `signature`) is served by `GET /api/updates/manifest` and signed with the server-side ed25519 key over `version|rolloutPercent|url|sha256`. The client verifies signature and version before staging, honors the staged rollout bucket, and keeps the previous binary (`.prev`) for rollback. A bad signature is refused and the running version is untouched. Updates never carry clinical data.
+Desktop installs check `UPDATE_MANIFEST_URL` at launch. The manifest (`version`, `rolloutPercent`, `url`, `sha256`, `signature`) is served by `GET /api/updates/manifest` and signed with the server-side ed25519 key over `version|rolloutPercent|url|sha256`. The client verifies signature and version before staging, honors the staged rollout bucket, and retains the previous executable (`.prev`). This proves neither installer application nor automatic failed-launch recovery. A bad signature is refused and the running version is untouched. Updates never carry clinical data.
 
 Rollout identity resolves in this order: `PERSONA_DEVICE_ID` when set and non-empty (test override only), otherwise the persisted `device::device_id()`. The client never evaluates a rollout with an empty device id.
 
@@ -76,7 +80,7 @@ Transport is HTTPS-only in release builds: both `UPDATE_MANIFEST_URL` and the ma
 
 The server serves the installer digest from `UPDATE_MANIFEST_SHA256` (hex SHA-256 of the installer bytes). The client checks the downloaded bytes against the signed digest after download and before any `.new`/`.prev` staging write. Changing the installer always requires updating `UPDATE_MANIFEST_VERSION`, `UPDATE_MANIFEST_DOWNLOAD_URL`, and `UPDATE_MANIFEST_SHA256` together, then restarting the app container.
 
-Current caveat (tracked in `specs/divergences/13-M-signed-installers.md`): installers are not yet signed/notarized, so the staged-apply/rollback proof against a real installer is still open. Until that closes, publish only at `UPDATE_MANIFEST_ROLLOUT=0` (kill switch) or 100 to a controlled host over HTTPS.
+Keep public rollout at `UPDATE_MANIFEST_ROLLOUT=0` until 79-CA passes. Use 35-AI with disposable keys and an isolated host for development. In 79-CA, serve each signed artifact from its matching platform's controlled HTTPS manifest endpoint. Verify rollout exclusion, bad-signature refusal, successful apply and relaunch, and previous-version recovery after a forced failed launch on macOS and Windows. Record observed versions and signature results in the spec before opening public rollout.
 
 ## Desktop PDF actions
 
@@ -120,4 +124,4 @@ Use [68-BP §3](../specs/done/68-BP-online-first-prescriptions.md) for current o
 | One 10 MB image; second and oversize rejected; logo free; offline refused | `asset-probe` (`quota_exceeded`, `oversized_rejected`, `logo_excluded_from_quota`) against native server + MinIO |
 | Pinned image cannot be deleted | `asset-probe` (`template_publish_pins`, `pinned_delete_refused`) |
 | 3-month retention: export offered, trim after 30-day grace | `sqlite-schema-check` (window = creation + 3 months, grace + 30 days); export `/settings/clinic`; trim per `specs/13-M-ops-and-release.md` §3 objective 2 |
-| Auto-update only with valid signature, rollback on failure | BLOCKED — installer signing OPEN per `specs/divergences/13-M-signed-installers.md` (no Apple/Windows credentials); unchecked in `context/PRD.md` §12 |
+| Auto-update only with valid signature, rollback on failure | Unverified end to end. 35-AI owns the local channel probe; 79-CA owns the signed installer gate. PRD §12 stays unchecked until the native proof passes. |

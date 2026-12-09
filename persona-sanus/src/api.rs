@@ -438,6 +438,35 @@ pub struct PrescriptionPreview {
 pub async fn fetch_prescription_preview(
     id: &str,
 ) -> Result<PrescriptionPreview, crate::http::RequestError> {
+    #[cfg(feature = "desktop")]
+    let session = crate::http::current_session_token();
+    let preview = request_prescription_preview(id).await?;
+    #[cfg(feature = "desktop")]
+    if let Some(session) = session {
+        use crate::desktop_local as local;
+        let _ = local::open_local_db().and_then(|mut conn| {
+            if local::get_meta(&mut conn, "session_token")?.as_deref() == Some(session.as_str())
+                && crate::http::current_session_token().as_deref() == Some(session.as_str())
+            {
+                if let Some(row) = local::get_prescription(&mut conn, id)? {
+                    let missing = local::uncached_issued_assets(&mut conn, &row)?;
+                    local::cache_issued_preview_images(
+                        &mut conn,
+                        &missing,
+                        &preview.image_sources,
+                        &local::cache_dir(),
+                    )?;
+                }
+            }
+            Ok(())
+        });
+    }
+    Ok(preview)
+}
+
+pub(crate) async fn request_prescription_preview(
+    id: &str,
+) -> Result<PrescriptionPreview, crate::http::RequestError> {
     let value = crate::http::get_json_typed(&format!("/api/prescriptions/{id}/preview")).await?;
     serde_json::from_value(value).map_err(|_| {
         crate::http::RequestError::Response("No se pudo leer la vista previa.".to_owned())

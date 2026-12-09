@@ -1118,33 +1118,80 @@ fn issued_snapshot_from_row(found: &Value) -> Result<crate::api::IssuedSnapshot,
     Ok(snapshot)
 }
 
+fn read_pinned_image(
+    conn: &mut SqliteConnection,
+    asset: &crate::api::IssuedSnapshotAsset,
+) -> Result<Vec<u8>, String> {
+    let missing = "Falta una imagen fijada. Conéctate para descargarla.";
+    let path = diesel::sql_query(
+        "SELECT local_path AS value FROM asset_cache WHERE asset_id = ? AND sha256 = ?",
+    )
+    .bind::<Text, _>(&asset.id)
+    .bind::<Text, _>(&asset.sha256)
+    .load::<TextRow>(conn)
+    .map_err(|error| error.to_string())?
+    .into_iter()
+    .next()
+    .ok_or(missing)?;
+    let bytes = std::fs::read(path.value).map_err(|_| missing)?;
+    if hex::encode(Sha256::digest(&bytes)) != asset.sha256 {
+        return Err(
+            "La imagen fijada no coincide con la emisión. Descárgala de nuevo.".to_owned(),
+        );
+    }
+    Ok(bytes)
+}
+
 fn issued_snapshot_assets(
     conn: &mut SqliteConnection,
     snapshot: &crate::api::IssuedSnapshot,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let mut assets = Vec::with_capacity(snapshot.assets.len());
-    for asset in &snapshot.assets {
-        let path = diesel::sql_query(
-            "SELECT local_path AS value FROM asset_cache WHERE asset_id = ? AND sha256 = ?",
-        )
-        .bind::<Text, _>(&asset.id)
-        .bind::<Text, _>(&asset.sha256)
-        .load::<TextRow>(conn)
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .next()
-        .map(|row| row.value)
-        .ok_or("Falta una imagen fijada. Conéctate para descargarla.")?;
-        let bytes = std::fs::read(path)
-            .map_err(|_| "Falta una imagen fijada. Conéctate para descargarla.")?;
-        if hex::encode(Sha256::digest(&bytes)) != asset.sha256 {
-            return Err(
-                "La imagen fijada no coincide con la emisión. Descárgala de nuevo.".to_owned(),
-            );
-        }
-        assets.push((asset.id.clone(), bytes));
+    snapshot
+        .assets
+        .iter()
+        .map(|asset| Ok((asset.id.clone(), read_pinned_image(conn, asset)?)))
+        .collect()
+}
+
+pub(crate) fn uncached_issued_assets(
+    conn: &mut SqliteConnection,
+    row: &Value,
+) -> Result<Vec<crate::api::IssuedSnapshotAsset>, String> {
+    if row["status"].as_str() == Some("draft") {
+        return Ok(Vec::new());
     }
+    let mut assets = issued_snapshot_from_row(row)?.assets;
+    assets.retain(|asset| read_pinned_image(conn, asset).is_err());
     Ok(assets)
+}
+
+pub(crate) fn cache_issued_preview_images(
+    conn: &mut SqliteConnection,
+    assets: &[crate::api::IssuedSnapshotAsset],
+    sources: &[crate::api::PreviewImageSource],
+    dir: &std::path::Path,
+) -> Result<(), String> {
+    use base64::Engine;
+    for asset in assets {
+        let encoded = sources
+            .iter()
+            .find(|source| source.asset_id == asset.id)
+            .and_then(|source| {
+                source
+                    .data_url
+                    .strip_prefix("data:image/png;base64,")
+                    .or_else(|| source.data_url.strip_prefix("data:image/jpeg;base64,"))
+            })
+            .ok_or("Falta una imagen fijada en la respuesta del servidor.")?;
+        if encoded.len() > 4 * MAX_ASSET_BYTES.div_ceil(3) {
+            return Err("La imagen supera el límite de 10 MB.".to_owned());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|_| "No se puede leer una imagen fijada.")?;
+        cache_image_in(conn, &asset.id, &bytes, &asset.sha256, dir)?;
+    }
+    Ok(())
 }
 
 fn issued_verification<'a>(
@@ -2054,6 +2101,16 @@ pub fn cache_image(
     bytes: &[u8],
     expected_sha256: &str,
 ) -> Result<PathBuf, String> {
+    cache_image_in(conn, asset_id, bytes, expected_sha256, &cache_dir())
+}
+
+fn cache_image_in(
+    conn: &mut SqliteConnection,
+    asset_id: &str,
+    bytes: &[u8],
+    expected_sha256: &str,
+    dir: &std::path::Path,
+) -> Result<PathBuf, String> {
     if bytes.len() > MAX_ASSET_BYTES {
         return Err("La imagen supera el límite de 10 MB.".to_owned());
     }
@@ -2063,8 +2120,7 @@ pub fn cache_image(
     if !expected_sha256.is_empty() && digest != expected_sha256 {
         return Err("SHA-256 de la imagen no coincide.".to_owned());
     }
-    let dir = cache_dir();
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let path = dir.join(format!("{asset_id}.bin"));
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
     let at = now();
@@ -2979,16 +3035,39 @@ pub(crate) mod issued_snapshot_tests {
             sha256: image_hash.clone(),
         });
         server["issuedSnapshot"] = json!(snapshot);
-        let image_path = path.with_extension("png");
-        std::fs::write(&image_path, &image).unwrap();
-        diesel::sql_query("INSERT INTO asset_cache VALUES ('pinned-logo', ?, ?, ?, ?)")
-            .bind::<Text, _>(&image_hash)
-            .bind::<Integer, _>(image.len() as i32)
-            .bind::<Text, _>(image_path.to_string_lossy().as_ref())
-            .bind::<Text, _>(now())
-            .execute(&mut conn)
-            .unwrap();
         let row = observe_server_draft(&mut conn, &server).unwrap();
+        let image_dir = path.with_extension("assets");
+        let source = |bytes: &[u8]| {
+            use base64::Engine;
+            crate::api::PreviewImageSource {
+                asset_id: "pinned-logo".into(),
+                data_url: format!(
+                    "data:image/png;base64,{}",
+                    base64::engine::general_purpose::STANDARD.encode(bytes)
+                ),
+            }
+        };
+        assert!(issued_snapshot_preview(&mut conn, &row).is_err());
+        assert!(offline_pdf_action_input(&mut conn, "issued").is_err());
+        let missing = uncached_issued_assets(&mut conn, &row).unwrap();
+        assert!(cache_issued_preview_images(&mut conn, &missing, &[], &image_dir).is_err());
+        assert!(cache_issued_preview_images(&mut conn, &missing, &[source(b"wrong")], &image_dir)
+            .is_err());
+        let sources = [source(&image)];
+        cache_issued_preview_images(&mut conn, &missing, &sources, &image_dir).unwrap();
+        let image_path = image_dir.join("pinned-logo.bin");
+        for corrupt in [false, true] {
+            if corrupt {
+                std::fs::write(&image_path, b"corrupt").unwrap();
+            } else {
+                std::fs::remove_file(&image_path).unwrap();
+            }
+            assert!(issued_snapshot_preview(&mut conn, &row).is_err());
+            assert!(offline_pdf_action_input(&mut conn, "issued").is_err());
+            let missing = uncached_issued_assets(&mut conn, &row).unwrap();
+            cache_issued_preview_images(&mut conn, &missing, &sources, &image_dir).unwrap();
+            assert!(uncached_issued_assets(&mut conn, &row).unwrap().is_empty());
+        }
         let expected = issued_snapshot_preview(&mut conn, &row).unwrap();
         assert_eq!(expected.rx_number, Some(100));
         assert_eq!(expected.issued_at, "2026-01-01T15:00:00Z");
@@ -3059,6 +3138,7 @@ pub(crate) mod issued_snapshot_tests {
         drop(conn);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(image_path).unwrap();
+        std::fs::remove_dir(image_dir).unwrap();
     }
 }
 

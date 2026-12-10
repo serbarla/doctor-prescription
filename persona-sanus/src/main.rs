@@ -782,8 +782,7 @@ async fn sync_prescription_cache(
     let rows = api::fetch_prescriptions("", "", "")
         .await
         .map_err(|error| error.to_string())?;
-    let mut assets: std::collections::HashSet<_> =
-        desktop_local::cached_asset_ids(conn)?.into_iter().collect();
+    let mut asset_error = None;
     for row in rows {
         let detail = match http::get_json_typed(&format!("/api/prescriptions/{}", row.id)).await {
             Ok(detail) => detail,
@@ -793,39 +792,32 @@ async fn sync_prescription_cache(
         if !same_session(conn) {
             return Err("La sesión cambió durante la sincronización.".to_owned());
         }
-        desktop_local::observe_server_draft(conn, &detail)?;
-        if let Some(pinned) = detail
-            .pointer("/issuedSnapshot/assets")
-            .and_then(Value::as_array)
-        {
-            for pin in pinned {
-                let (Some(id), Some(sha)) = (pin["id"].as_str(), pin["sha256"].as_str()) else {
-                    continue;
-                };
-                if assets.contains(id) {
-                    continue;
-                }
-                if let Ok(asset) = http::get_json_typed(&format!("/api/assets/{id}/url")).await {
-                    if let Some(url) = asset.get("url").and_then(Value::as_str) {
-                        if let Ok(bytes) = http::get_bytes(url).await {
-                            if !same_session(conn) {
-                                return Err(
-                                    "La sesión cambió durante la sincronización.".to_owned()
-                                );
-                            }
-                            if desktop_local::cache_image(conn, id, &bytes, sha).is_ok() {
-                                assets.insert(id.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
+        let observed = desktop_local::observe_server_draft(conn, &detail)?;
+        let missing = desktop_local::uncached_issued_assets(conn, &observed)?;
+        if missing.is_empty() {
+            continue;
+        }
+        let preview = api::request_prescription_preview(&row.id).await;
+        if !same_session(conn) {
+            return Err("La sesión cambió durante la sincronización.".to_owned());
+        }
+        let result = preview.map_err(|error| error.to_string()).and_then(|preview| {
+            desktop_local::cache_issued_preview_images(
+                conn,
+                &missing,
+                &preview.image_sources,
+                &desktop_local::cache_dir(),
+            )
+        });
+        if let Err(error) = result {
+            asset_error.get_or_insert(error);
         }
     }
     if !same_session(conn) {
         return Err("La sesión cambió durante la sincronización.".to_owned());
     }
-    desktop_local::evict_expired(conn).map(|_| ())
+    desktop_local::evict_expired(conn)?;
+    asset_error.map_or(Ok(()), Err)
 }
 
 #[cfg(feature = "desktop")]
@@ -847,9 +839,7 @@ async fn refresh_sync_cache(cursor: i64) {
 async fn poll_sync_state() {
     let cursor = sync_cursor();
     if let Ok(state) = api::fetch_sync_state(cursor).await {
-        if state.cursor != cursor {
-            refresh_sync_cache(state.cursor).await;
-        }
+        refresh_sync_cache(state.cursor).await;
     }
 }
 

@@ -4,18 +4,24 @@ use hayro::hayro_interpret::InterpreterSettings;
 use hayro::hayro_syntax::Pdf;
 use hayro::vello_cpu::color::palette::css::WHITE;
 use hayro::{PixmapSettings, RenderCache, RenderSettings};
-use windows::core::w;
-use windows::Win32::Foundation::GlobalFree;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{
     DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HDC, HORZRES, LOGPIXELSX, LOGPIXELSY, SP_USERABORT, SRCCOPY, VERTRES,
+    DEVMODEW, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_A4, DM_FORMNAME, DM_IN_BUFFER,
+    DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, HDC, HORZRES,
+    LOGPIXELSX, LOGPIXELSY, SP_USERABORT, SRCCOPY, VERTRES,
+};
+use windows::Win32::Graphics::Printing::{
+    ClosePrinter, DocumentPropertiesW, OpenPrinterW, PRINTER_HANDLE,
 };
 use windows::Win32::Storage::Xps::{AbortDoc, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Controls::Dialogs::{
-    PrintDlgExW, PD_DISABLEPRINTTOFILE, PD_NOCURRENTPAGE, PD_NOSELECTION, PD_PAGENUMS,
-    PD_RESULT_CANCEL, PD_RESULT_PRINT, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGEXW,
-    PRINTPAGERANGE, START_PAGE_GENERAL,
+    PrintDlgExW, DEVNAMES, PD_DISABLEPRINTTOFILE, PD_NOCURRENTPAGE, PD_NOSELECTION, PD_PAGENUMS,
+    PD_RESULT_CANCEL, PD_RESULT_PRINT, PD_RETURNDC, PD_RETURNDEFAULT, PD_USEDEVMODECOPIESANDCOLLATE,
+    PRINTDLGEXW, PRINTPAGERANGE, START_PAGE_GENERAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
@@ -43,6 +49,77 @@ impl Drop for Dialog {
             }
         }
     }
+}
+
+struct GlobalLockGuard(HGLOBAL);
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalUnlock(self.0) };
+    }
+}
+
+fn apply_paper_defaults(mode: &mut DEVMODEW, width: f32, height: f32) -> i16 {
+    let orientation = if width > height {
+        DMORIENT_LANDSCAPE
+    } else {
+        DMORIENT_PORTRAIT
+    } as i16;
+    mode.dmFields &= !(DM_FORMNAME | DM_PAPERLENGTH | DM_PAPERWIDTH);
+    mode.dmFields |= DM_ORIENTATION | DM_PAPERSIZE;
+    mode.Anonymous1.Anonymous1.dmOrientation = orientation;
+    mode.Anonymous1.Anonymous1.dmPaperSize = DMPAPER_A4 as i16;
+    orientation
+}
+
+fn seed_printer_defaults(dialog: &Dialog, width: f32, height: f32) -> Result<(), PrintError> {
+    let unsupported = || {
+        PrintError::Failed(
+            "La impresora predeterminada no aceptó el tamaño A4 y la orientación de la receta. Selecciona una impresora compatible como predeterminada en Windows.".into(),
+        )
+    };
+    let names_handle = dialog.0.hDevNames;
+    let mode_handle = dialog.0.hDevMode;
+    unsafe {
+        let names = GlobalLock(names_handle).cast::<DEVNAMES>();
+        if names.is_null() {
+            return Err(unsupported());
+        }
+        let _names = GlobalLockGuard(names_handle);
+        let mode = GlobalLock(mode_handle).cast::<DEVMODEW>();
+        if mode.is_null() {
+            return Err(unsupported());
+        }
+        let _mode = GlobalLockGuard(mode_handle);
+        if (*mode).dmSize as usize != size_of::<DEVMODEW>() {
+            return Err(unsupported());
+        }
+        let name = PCWSTR(names.cast::<u16>().add((*names).wDeviceOffset as usize));
+        let mut printer = PRINTER_HANDLE::default();
+        OpenPrinterW(name, &mut printer, None).map_err(|_| unsupported())?;
+        let required = DocumentPropertiesW(None, printer, name, None, None, 0);
+        let result = if required > 0 && required as usize <= GlobalSize(mode_handle) {
+            let orientation = apply_paper_defaults(&mut *mode, width, height);
+            DocumentPropertiesW(
+                None,
+                printer,
+                name,
+                Some(mode),
+                Some(mode),
+                (DM_IN_BUFFER | DM_OUT_BUFFER).0,
+            ) == 1
+                && (*mode).dmFields.contains(DM_ORIENTATION | DM_PAPERSIZE)
+                && (*mode).Anonymous1.Anonymous1.dmOrientation == orientation
+                && (*mode).Anonymous1.Anonymous1.dmPaperSize == DMPAPER_A4 as i16
+        } else {
+            false
+        };
+        let _ = ClosePrinter(printer);
+        if !result {
+            return Err(unsupported());
+        }
+    }
+    Ok(())
 }
 
 struct PrintJob {
@@ -109,11 +186,7 @@ fn print_inner(bytes: &[u8]) -> Result<(), PrintError> {
     let mut dialog = Dialog(PRINTDLGEXW {
         lStructSize: size_of::<PRINTDLGEXW>() as u32,
         hwndOwner: owner,
-        Flags: PD_RETURNDC
-            | PD_NOSELECTION
-            | PD_NOCURRENTPAGE
-            | PD_DISABLEPRINTTOFILE
-            | PD_USEDEVMODECOPIESANDCOLLATE,
+        Flags: PD_RETURNDEFAULT,
         nMaxPageRanges: ranges.len() as u32,
         lpPageRanges: ranges.as_mut_ptr(),
         nMinPage: 1,
@@ -122,6 +195,17 @@ fn print_inner(bytes: &[u8]) -> Result<(), PrintError> {
         nStartPage: START_PAGE_GENERAL,
         ..Default::default()
     });
+    unsafe { PrintDlgExW(&mut dialog.0) }
+        .map_err(|_| PrintError::Failed("Windows no devolvió una impresora predeterminada.".into()))?;
+    let (page_width, page_height) = pages[0].render_dimensions();
+    seed_printer_defaults(&dialog, page_width, page_height)?;
+    dialog.0.Flags = PD_RETURNDC
+        | PD_NOSELECTION
+        | PD_NOCURRENTPAGE
+        | PD_DISABLEPRINTTOFILE
+        | PD_USEDEVMODECOPIESANDCOLLATE;
+    dialog.0.nPageRanges = 0;
+    dialog.0.nCopies = 1;
     unsafe { PrintDlgExW(&mut dialog.0) }
         .map_err(|_| PrintError::Failed("No se pudo abrir el diálogo de impresión.".into()))?;
     match dialog.0.dwResultAction {
@@ -271,4 +355,22 @@ fn print_inner(bytes: &[u8]) -> Result<(), PrintError> {
     check(unsafe { EndDoc(dc) }, "No se pudo enviar el trabajo")?;
     job.active = false;
     Ok(())
+}
+
+#[test]
+fn offline_pdf_actions_windows_a4_print_defaults() {
+    for (width, height, expected) in [
+        (595.28, 841.89, DMORIENT_PORTRAIT),
+        (841.89, 595.28, DMORIENT_LANDSCAPE),
+    ] {
+        let mut mode = DEVMODEW {
+            dmFields: DM_FORMNAME | DM_PAPERLENGTH | DM_PAPERWIDTH,
+            ..Default::default()
+        };
+        apply_paper_defaults(&mut mode, width, height);
+        assert_eq!(mode.dmFields, DM_ORIENTATION | DM_PAPERSIZE);
+        let paper = unsafe { mode.Anonymous1.Anonymous1 };
+        assert_eq!(paper.dmPaperSize, DMPAPER_A4 as i16);
+        assert_eq!(paper.dmOrientation, expected as i16);
+    }
 }

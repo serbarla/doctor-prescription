@@ -3,13 +3,13 @@
 | Field | Value |
 |---|---|
 | Source | `context/sitemap.md` §1.1–§1.3 (routes, non-routes), §2 (navigation by role), §3 (flows), §4 (current vs. target), §5 (conventions); `context/Design.md`; `context/PRD.md`; `context/done-plans/UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` (Page adoption table); the `Route` enum at `persona-sanus/src/main.rs:62-113` |
-| Purpose | Track which `context/screens/done/<Name>.md` specs exist and which are missing, and fix naming, shape, and write order for the ones not written yet. This file defines no screen: every screen's structure, copy, style, and states live in its own file |
+| Purpose | Track screen specs at their actual paths under `context/screens/`; `done/` contains only the completed chrome and home documents. This index defines screen shape; planned features are distinguished from shipped code. |
 | Doc status key | ✅ spec complete (sections 1–7 written) · 🟡 partial (file exists, sections incomplete) · ⬜ missing (no file) |
 | Route status key | Copied verbatim from `context/sitemap.md` §1.1/§1.2 — ✅ implemented · 🟡 partial · ⬜ planned. It tracks **code**, not this doc set; the two axes are independent |
 | Component column | Dioxus component and its definition location under `persona-sanus/src/` |
-| Count | 24 specs in scope — 23 written, 1 deferred (`SettingsBilling.md`, v1.1) |
+| Count | 25 specs in scope — 24 written, including the planned patient portal; 1 deferred (`SettingsBilling.md`, v1.1) |
 | Locale | `es-EC` on every quoted label. `receta`, `cédula` keep Ecuador Spanish spelling |
-| Status | ✅ Complete for v1 — 23 of 24 written. `SettingsBilling.md` stays deferred by PRD D-04/D-14 |
+| Status | Existing screen specs are complete; the portal and registration amendments describe planned behavior, not shipped features. `SettingsBilling.md` stays deferred by PRD D-04/D-14 |
 | Prescriptions | [68-BP](../../specs/done/68-BP-online-first-prescriptions.md) defines online issuance and offline desktop draft work and issued viewing. See §3 of that spec for verification evidence. |
 
 ## 1. Rules for this doc set
@@ -59,32 +59,39 @@ A screen file never introduces a route, an endpoint, a table, a column, or a rol
 | Screen doc | Route | Component · `main.rs` | Route status | Screen spec |
 |---|---|---|:---:|:---:|
 | `done/Home.md` | `/` | `Home` · `:1368` | ✅ | ✅ |
-| `done/AuthPage.md` | `/login` | `AuthPage` · `:1633` | ✅ | ✅ |
-| `done/Verify.md` | `/verify/:code` | `Verify` · `:1465` | ✅ | ✅ |
+| `AuthPage.md` | `/login` | `AuthPage` · `:1633` | ✅ | ✅ |
+| `Verify.md` | `/verify/:code` | `Verify` · `:1465` | ✅ | ✅ |
 
 ### 2.3 Authenticated shell (sitemap §1.2)
 
 | Screen doc | Route | Component · `main.rs` | Route status | Screen spec |
 |---|---|---|:---:|:---:|
-| `done/Dashboard.md` | `/dashboard` | `Dashboard` · `:1986` | ✅ | ✅ |
-| `done/Patients.md` | `/patients` | `Patients` · `:3548` | ✅ | ✅ |
-| `done/PatientNew.md` | `/patients/new` | `PatientNew` · `:3761` | ✅ | ✅ |
-| `done/PatientDetail.md` | `/patients/:id` | `PatientDetail` · `:4059` | ✅ | ✅ |
-| `done/PatientEdit.md` | `/patients/:id/edit` | `PatientEdit` · `:4367` | ✅ | ✅ |
-| `done/Prescriptions.md` | `/prescriptions` | `Prescriptions` · `:5642` | ✅ | ✅ |
-| `done/PrescriptionNew.md` | `/prescriptions/new` | `PrescriptionNew` · `:5990` | ✅ | ✅ |
-| `done/PrescriptionDetail.md` | `/prescriptions/:id` | `PrescriptionDetail` · `:7020` | ✅ | ✅ |
-| `done/PrescriptionPreview.md` | `/prescriptions/:id/preview` | `PrescriptionPreview` · `:6544` | ✅ | ✅ |
-| `done/Templates.md` | `/templates` | `Templates` · `:4704` | ✅ | ✅ |
-| `done/TemplateNew.md` | `/templates/new` | `TemplateNew` · `:4862` | ✅ | ✅ |
-| `done/TemplateEdit.md` | `/templates/:id/edit` | `TemplateEdit` · `:5013` | ✅ | ✅ |
-| `done/TemplatePreview.md` | `/templates/:id/preview` | `TemplatePreview` · `:5332` | ✅ | ✅ |
-| `done/Settings.md` | `/settings` | `Settings` · `:2319` | ✅ | ✅ |
-| `done/SettingsClinic.md` | `/settings/clinic` | `SettingsClinic` · `:2399` | ✅ | ✅ |
-| `done/SettingsUsers.md` | `/settings/users` | `SettingsUsers` · `:2706` | ✅ | ✅ |
-| `done/SettingsProfile.md` | `/settings/profile` | `SettingsProfile` · `:3058` | ✅ | ✅ |
+| `Dashboard.md` | `/dashboard` | `Dashboard` · `:1986` | ✅ | ✅ |
+| `Patients.md` | `/patients` | `Patients` · `:3548` | ✅ | ✅ |
+| `PatientNew.md` | `/patients/new` | `PatientNew` · `:3761` | ✅ | ✅ |
+| `PatientDetail.md` | `/patients/:id` | `PatientDetail` · `:4059` | ✅ | ✅ |
+| `PatientEdit.md` | `/patients/:id/edit` | `PatientEdit` · `:4367` | ✅ | ✅ |
+| `Prescriptions.md` | `/prescriptions` | `Prescriptions` · `:5642` | ✅ | ✅ |
+| `PrescriptionNew.md` | `/prescriptions/new` | `PrescriptionNew` · `:5990` | ✅ | ✅ |
+| `PrescriptionDetail.md` | `/prescriptions/:id` | `PrescriptionDetail` · `:7020` | ✅ | ✅ |
+| `PrescriptionPreview.md` | `/prescriptions/:id/preview` | `PrescriptionPreview` · `:6544` | ✅ | ✅ |
+| `Templates.md` | `/templates` | `Templates` · `:4704` | ✅ | ✅ |
+| `TemplateNew.md` | `/templates/new` | `TemplateNew` · `:4862` | ✅ | ✅ |
+| `TemplateEdit.md` | `/templates/:id/edit` | `TemplateEdit` · `:5013` | ✅ | ✅ |
+| `TemplatePreview.md` | `/templates/:id/preview` | `TemplatePreview` · `:5332` | ✅ | ✅ |
+| `Settings.md` | `/settings` | `Settings` · `:2319` | ✅ | ✅ |
+| `SettingsClinic.md` | `/settings/clinic` | `SettingsClinic` · `:2399` | ✅ | ✅ |
+| `SettingsUsers.md` | `/settings/users` | `SettingsUsers` · `:2706` | ✅ | ✅ |
+| `SettingsProfile.md` | `/settings/profile` | `SettingsProfile` · `:3058` | ✅ | ✅ |
 | `SettingsBilling.md` | `/settings/billing` (v1.1) | not routed | ⬜ v1.1 | ⬜ |
-| `done/Audit.md` | `/audit` | `Audit` · `:3409` | ✅ | ✅ |
+| `Audit.md` | `/audit` | `Audit` · `:3409` | ✅ | ✅ |
+
+### 2.4 Planned patient portal and invitation
+
+| Screen doc | Route | Component | Route status | Screen spec |
+|---|---|---|:---:|:---:|
+| `PatientPortal.md` | `/portal`, `/portal/prescriptions/:id` | Planned patient portal | ⬜ | ✅ |
+| `AuthPage.md` | `/invitations/:id` | Planned invitation acceptance surface | ⬜ | ✅ |
 
 ## 3. Where `context/sitemap.md` lags the code
 
@@ -96,15 +103,15 @@ Ordered by the primary flows of `context/sitemap.md` §3, so each file lands bef
 
 **Wave 1 — issue path (flows 1–2, PRD target < 60 s)**
 
-- [x] 1. `done/PrescriptionNew.md` — patient/template pickers from `?patient_id=&template_id=`, draft creation, one primary `Crear borrador`.
-- [x] 2. `PrescriptionDetail.md` — role-scoped draft editing, online issue/correct/void, automatic numbering and read-only issued detail.
-- [x] 3. `PrescriptionPreview.md` — true-scale A4, online issue, issued PDF actions, and offline `BORRADOR — NO EMITIDO` copies with text-only QR and image slots.
-- [x] 4. `done/AuthPage.md` — sign in / sign up, `es-EC` copy from the UI plan; shipped MFA challenge documented, device registration silent.
-- [x] 5. `done/Dashboard.md` — role-aware blocks, drafts, pending-sync widget (desktop), quick actions.
-- [x] 6. `done/Patients.md` — search by name/cédula, clinic scoping, duplicate warnings.
-- [x] 7. `done/PatientNew.md` — create form + deduplication notice.
-- [x] 8. `done/PatientDetail.md` — demographics, role-filtered actions, deep link into `/prescriptions/new`.
-- [x] 9. `done/PatientEdit.md` — same fields, sensitive-read audit note (§6).
+- [x] 1. `PrescriptionNew.md` — draft creation and pickers.
+- [x] 2. `PrescriptionDetail.md` — draft editing and issued detail.
+- [x] 3. `PrescriptionPreview.md` — A4 preview and PDF actions.
+- [x] 4. `AuthPage.md` — shipped authentication and planned registration and invitation.
+- [x] 5. `Dashboard.md` — role-aware blocks and pending sync.
+- [x] 6. `Patients.md` — search and duplicate warnings.
+- [x] 7. `PatientNew.md` — create form.
+- [x] 8. `PatientDetail.md` — demographics and prescription history.
+- [x] 9. `PatientEdit.md` — patient fields.
 
 **Wave 2 — history and retention (flow 5, M2 states)**
 
@@ -112,22 +119,22 @@ Ordered by the primary flows of `context/sitemap.md` §3, so each file lands bef
 
 **Wave 3 — templates (flow 3)**
 
-- [x] 11. `done/Templates.md` — own + clinic master list, status and current version, `Use for prescription` deep link.
-- [x] 12. `done/TemplateNew.md` — create with owner/type hint.
-- [x] 13. `done/TemplateEdit.md` — letterhead/body/footer forms, variable insertion, image slots with the v1 one-image quota prompt, `Publish` pinning `asset_id`s (FR-020–024, FR-080–085).
-- [x] 14. `done/TemplatePreview.md` — A4 preview with sample values and pinned images.
+- [x] 11. `Templates.md` — template list.
+- [x] 12. `TemplateNew.md` — create template.
+- [x] 13. `TemplateEdit.md` — forms and version publishing.
+- [x] 14. `TemplatePreview.md` — A4 preview.
 
 **Wave 4 — public verification (flow 4)**
 
-- [x] 15. `done/Verify.md` — QR target page, four statuses, typed-code form (FR-034), zero PHI, rate-limit and `not found` shapes, no shell chrome beyond `Header`/`Footer`.
+- [x] 15. `Verify.md` — public verification.
 
 **Wave 5 — admin and trust (M0/M3)**
 
-- [x] 16. `done/Settings.md` — hub plus the role redirects; no content beyond the links.
-- [x] 17. `done/SettingsClinic.md` — clinic data, logo, image library (1 × 10 MB in v1), retention dates, `llm_url_template`, export (FR-080–085).
-- [x] 18. `done/SettingsUsers.md` — staff table, role changes, disable/remove, device revocation (§9).
-- [x] 19. `done/SettingsProfile.md` — profile fields, TOTP MFA, password change, no signature/stamp asset (D-06).
-- [x] 20. `done/Audit.md` — filters, actor/action/entity table, sensitive-read and verification logs, 5-year append-only framing (§8).
+- [x] 16. `Settings.md` — settings hub.
+- [x] 17. `SettingsClinic.md` — clinic settings and image library.
+- [x] 18. `SettingsUsers.md` — staff and devices.
+- [x] 19. `SettingsProfile.md` — profile and MFA.
+- [x] 20. `Audit.md` — audit trail.
 
 **Wave 6 — deferred, do not open yet**
 
@@ -139,10 +146,10 @@ Sitemap §1.3 non-routes fold into the screen that hosts them; no separate file,
 
 | Surface | Folded into | Why |
 |---|---|---|
-| *Explain with LLM* per medication | `done/PrescriptionDetail.md` | Opens an external tab from `clinics.llm_url_template` with the medication name only; no PHI, no page |
-| PDF · Open · Print · Share | `PrescriptionPreview.md` (+ issued actions in `Prescriptions.md`) | Web serves issued PDF; desktop reuses its viewer and native actions. Offline draft output belongs to preview and is never issued |
-| Image upload / delete | `done/SettingsClinic.md` and `done/TemplateEdit.md` | Quota, format, and MinIO rules are one set; both hosts restate nothing |
-| Sync / outbox indicator | `done/Header.md` (+ `Dashboard.md`) | FR-043 lives in the shell; `/prescriptions?status=pending_sync` shows pending draft changes, not pending issuance |
+| *Explain with LLM* per medication | `PrescriptionDetail.md` | Opens an external tab with the medication name only; no PHI, no page |
+| PDF · Open · Print · Share | `PrescriptionPreview.md` (+ `Prescriptions.md`) | Web serves issued PDF; desktop reuses its viewer and native actions. Offline draft output belongs to preview and is never issued |
+| Image upload / delete | `SettingsClinic.md` and `TemplateEdit.md` | Both hosts share the same quota, format, and MinIO rules |
+| Sync / outbox indicator | `done/Header.md` (+ `Dashboard.md`) | FR-043 lives in the shell; pending changes are drafts |
 | PayPhone checkout + confirmation | `SettingsBilling.md` (v1.1) | External payment button; no card form in intermed.ec |
 | Renewal / retention / purge jobs | `context/runbook.md`, `context/architecture.md` | In-process scheduler, no surface |
 | Auth API (`/api/auth/*`) | `context/architecture.md` | Endpoints, not Dioxus routes |

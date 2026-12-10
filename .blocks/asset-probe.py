@@ -280,12 +280,12 @@ def probe(base, email, password, name):
     logo_id = logo.get("id") if status == 201 else None
     status, library, _ = http_json(base, "GET", "/api/assets", jar)
     quota = library.get("quota") or {}
-    logos = [asset for asset in library.get("assets", []) if asset.get("kind") == "logo"]
-    if logo_id is None and logos:
-        logo_id = logos[0].get("id")
+    clinic_status, clinic, _ = http_json(base, "GET", "/api/clinic", jar)
+    current_logo = (clinic.get("logo") or {}).get("id")
     checks["logo_excluded_from_quota"] = (
-        status == 200 and quota.get("used") == 1 and quota.get("limit") == 1
-        and len(logos) == 1
+        status == clinic_status == 200 and quota.get("used") == 1 and quota.get("limit") == 1
+        and logo_id is not None and current_logo == logo_id
+        and any(asset.get("kind") == "logo" and asset.get("id") == logo_id for asset in library.get("assets", []))
     )
 
     name_suffix = uuid.uuid4().hex[:8]

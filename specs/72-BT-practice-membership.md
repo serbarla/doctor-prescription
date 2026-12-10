@@ -33,10 +33,14 @@
 - [ ] User-interface verification: execute the header's browser and desktop synthetic workflow, including offline and recovery, and record sanitized evidence.
 - [ ] Every objective in section 1 is checked.
 
+All acceptance criteria remain blocked by the prerequisite divergence in §4.
+
 ## 4. Execution and divergences
 
 Use targeted ranges of the named anchors and relevant amended context. Including system instructions, tools and output reserve, worker input is capped at 300k tokens; target an estimated 200k or less, measured only if a runtime counter exists. If estimated input exceeds 200k, request user approval for a sequential split before execution without weakening scope. Do not copy whole PRDs, source files or preceding specs into worker prompts. For scope mismatch record current state, evidence, attempts, impact, blocker, owner and user decision needed; leave criteria unchecked. Incomplete dependencies block affected work; archive only after verification.
 
 ### Divergences
 
-None.
+- **Blocked: 65-BM is incomplete.** 71-BS is archived with all acceptance criteria checked. 65-BM records a passing fidelity gate, but its desktop PDF boundary, cached reissue, and UI acceptance remain unchecked. Its latest desktop evidence is a pre-cutover online workflow, not the required post-cutover offline workflow.
+- **Impact:** Objective 2 changes the actor used by PDF routes via `api_server::require_actor`. Objective 1 cannot safely remove the profile-only uniqueness constraint while `service::resolve_actor` still looks up membership by profile alone. Objective 3 requires the same authorized switch to verify that pending work returns only in its original practice. No objective can be closed independently.
+- **Attempts and decision:** Reviewed both prerequisite specs and traced actor resolution through `service.rs`, `api_server.rs`, and `pdf_server.rs`. No product code or migration changed. No tests or UI workflows ran. The requesting user, as scope-change approver, chose to wait until 65-BM closes. The 72-BT gate and browser and desktop acceptance remain required.

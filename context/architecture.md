@@ -15,6 +15,19 @@ This document records how the PRD, sitemap, and database design are realized in 
 
 See [68-BP](../specs/done/68-BP-online-first-prescriptions.md) for prescription cutover acceptance and PRD §3 for the prescription vocabulary.
 
+### Approved registration and access target (planned)
+
+The following target supersedes the single-clinic membership and first-account bootstrap decisions in PRD D-03, mandatory doctor/administrator MFA, and the patient-app non-goal only for the requested patient portal. The existing implementation and historical contracts below remain descriptions of shipped behavior, not evidence that these targets have shipped. Other non-goals remain unchanged.
+
+- Registration supports a patient account, a solo doctor establishing a practice, and clinic registration. A solo doctor has owner permissions in that practice; clinic staff join through the appropriate membership process. Doctor invitations are bound to the intended account and cannot grant membership to a different account.
+- An account may hold multiple practice memberships. The session selects an active practice; server authorization checks the selected membership and role for every request. Practice switching requires connectivity. Offline work and its outbox remain bound to the practice where they originated and must never be replayed under another practice.
+- A valid password establishes a session when no factor is enabled. MFA is optional and can be enabled after login. Every login for an account with an enabled factor requires a fresh challenge before normal access, regardless of role. Existing enrolled factors are preserved. A disconnected desktop cannot learn remote MFA changes or revocations; it may only resume an eligible previously authorized session under the offline policy, and must reconcile with the server on reconnect.
+- Unverified identifiers never block clinical access. Registration and access do not claim external identity, professional license, clinic, email or other verification, delivery, or real-world proofing.
+- A clinician initiates a link to a specific patient record; the patient explicitly accepts it before the account receives access. Demographic matches alone never grant access. Patient portal authorization is separate from staff authorization and exposes only the accepted patient's eligible issued prescriptions, never drafts, staff APIs, sync, or desktop caches.
+- Clinic template publication requires clinic approval of an immutable version. Preserve existing entity IDs, ownership, enrolled factors, and history when migrating to these targets; previously issued prescriptions retain their pinned versions.
+
+Detailed routes, UI states and planned verification belong to the sitemap and screen specifications. Dependent implementation specs must define executable contracts and migration details.
+
 ## 1. System shape
 
 The server process is the unit of deployment. There is no separate API service, message broker, or second clinical datastore. Every component that must be transactional with clinical data runs in the same process and writes the same SQLite file (PRD §7, DB §1).

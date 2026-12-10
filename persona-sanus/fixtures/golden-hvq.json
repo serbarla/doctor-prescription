@@ -182,7 +182,10 @@
   ],
   "margin_mm": 8,
   "meta": {
-    "draft_copy": true
+    "rx_number": 1,
+    "verification_code": "HVQ-SYNTHETIC-0001",
+    "issued_at": "26-10-2026 13:19",
+    "draft_copy": false
   },
   "expected_pages": 2,
   "expected_orientation": "landscape",

@@ -557,8 +557,7 @@ async fn online_first_prescriptions_server_refusal_cannot_be_mistaken_for_networ
 }
 
 #[test]
-fn online_first_prescriptions_cached_issued_pdf_requires_current_identity_and_verification_origin()
-{
+fn pdf_fidelity_online_first_prescriptions_cached_issued_pdf_preserves_authorized_inputs() {
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
     assert!(local::offline_pdf_action_input(&mut conn, "issued").is_err());
@@ -588,7 +587,25 @@ fn online_first_prescriptions_cached_issued_pdf_requires_current_identity_and_ve
         .contains("configuración"));
     local::issued_snapshot_tests::trusted_origin(&mut conn);
     let (input, _) = local::offline_pdf_action_input(&mut conn, "issued").unwrap();
-    assert!(crate::pdf::render(&input).unwrap().starts_with(b"%PDF-"));
+    let bytes = crate::pdf::render(&input).unwrap();
+    let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+    let text = pdf
+        .pages
+        .iter()
+        .flat_map(|page| page.extract_text(&pdf.resources))
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in [
+        "Frozen clinical content",
+        "Fixture medicine",
+        "Receta No. 000100",
+        "AAAA-BBBB-CCCC-DDDD",
+    ] {
+        assert!(text.contains(expected), "missing {expected}");
+    }
+    if let Some(directory) = std::env::var_os("PDF_FIDELITY_OUTPUT_DIR") {
+        std::fs::write(std::path::Path::new(&directory).join("cached-issued.pdf"), bytes).unwrap();
+    }
     identity(&mut conn, "doctor-b", "doctor", Some("b"), "clinic");
     assert!(local::offline_pdf_action_input(&mut conn, "issued").is_err());
     assert!(local::issued_snapshot_preview(&mut conn, &row).is_err());
@@ -597,7 +614,7 @@ fn online_first_prescriptions_cached_issued_pdf_requires_current_identity_and_ve
 }
 
 #[test]
-fn online_first_prescriptions_missing_or_corrupt_pinned_image_fails_without_document() {
+fn pdf_fidelity_online_first_prescriptions_missing_or_corrupt_pinned_image_fails_without_document() {
     use sha2::{Digest, Sha256};
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");

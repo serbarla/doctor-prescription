@@ -1992,7 +1992,10 @@ pub async fn upload_asset(
             let mut replaced = Vec::new();
             if kind == AssetKind::Logo {
                 for previous in db::list_assets_by_kind(connection, &ready_clinic, "logo")? {
-                    if previous.id == ready_id {
+                    if previous.id == ready_id
+                        || previous.status != "ready"
+                        || db::count_asset_references(connection, &previous.id)? > 0
+                    {
                         continue;
                     }
                     db::soft_delete_asset(connection, &previous.id, &at)?;
@@ -2053,7 +2056,12 @@ pub async fn delete_asset(
             if db::count_asset_references(connection, &asset.id)? > 0 {
                 return Err(AuthError::AssetInUse);
             }
-            if asset.kind == "logo" {
+            if asset.kind == "logo"
+                && db::find_clinic_by_id(connection, &clinic_id)?
+                    .and_then(|clinic| clinic.logo_asset_id)
+                    .as_deref()
+                    == Some(asset.id.as_str())
+            {
                 db::set_clinic_logo(connection, &clinic_id, None, &at)?;
             }
             db::soft_delete_asset(connection, &asset.id, &at)?;

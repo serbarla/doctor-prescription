@@ -16,6 +16,7 @@
 # password = { type = "str", default = "ProbePass123!", help = "password shared by the probe accounts" }
 # hvq = { type = "bool", default = false, help = "HVQ mode: compose persona-probe --flow hvq and assert landscape MediaBox plus HVQ text" }
 # qr-attempts = { type = "int", default = 10, min = 1, max = 10, help = "maximum QR version tested by the independent decoder" }
+# logo-replacement-mfa = { type = "str", help = "check pinned logo replacement on a disposable loopback stack; path to that fixture's private MFA state file" }
 #
 # [provenance]
 # created = "2026-11-12"
@@ -115,10 +116,15 @@ def post_json(base, path, jar, payload):
     except OSError:
         return None, {}
 
+def load_probe(name):
+    spec = importlib.util.spec_from_file_location(name.replace("-", "_"), Path(__file__).with_name(f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def sign_in(base, email, password):
-    spec = importlib.util.spec_from_file_location("persona_probe", Path(__file__).with_name("persona-probe.py"))
-    persona = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(persona)
+    persona = load_probe("persona-probe")
     jar = http.cookiejar.CookieJar()
     return jar if persona.signin_with_mfa(base, jar, email, password) else None
 
@@ -676,6 +682,95 @@ def run_probe_hvq(base, password):
         return {}
 
 
+def probe_logo_replacement(base, password, mfa_file, attempts):
+    if urllib.parse.urlsplit(base).hostname not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError("logo replacement requires a disposable loopback stack")
+    persona = load_probe("persona-probe")
+    assets = load_probe("asset-probe")
+    Path(mfa_file).touch(mode=0o600, exist_ok=True)
+    persona.MFA_SECRETS_PATH = mfa_file
+    admin, doctor = http.cookiejar.CookieJar(), http.cookiejar.CookieJar()
+    checks = {}
+    if not persona.signup_or_signin(base, admin, "pdf-logo-admin@example.test", password, "Synthetic Logo Admin"):
+        raise ValueError("synthetic administrator sign-in failed")
+    persona.provision_prescription_doctor(base, password, "pdf-logo-doctor@example.test", admin, doctor, checks)
+    run = uuid.uuid4().hex
+    device_status, _ = persona.register_device(base, doctor, run, "Synthetic PDF probe")
+    if not checks.get("doctor_me") or device_status != 200:
+        raise ValueError("synthetic doctor or device setup failed")
+
+    def send(path, jar, payload=None):
+        status, data = open_json(base, path, jar) if payload is None else post_json(base, path, jar, payload)
+        if status != 200:
+            raise ValueError(f"{path} returned {status}: {data.get('code', '')}")
+        return data
+
+    def upload(data, filename, media):
+        status, logo = assets.upload(base, "/api/clinic/logo", admin, data, filename, media)
+        if status != 201:
+            raise ValueError(f"synthetic logo upload returned {status}")
+        return logo
+
+    def publish(template, document):
+        version = send(f"/api/templates/{template}/versions", admin, {"docJson": json.dumps(document)})["id"]
+        current = send(f"/api/templates/{template}/publish", admin, {"versionId": version})["currentVersionId"]
+        if current != version:
+            raise ValueError("synthetic template version was not published")
+        return version
+
+    def capture(path):
+        preview = send(f"{path}/preview", doctor)
+        status, headers, pdf = open_url(base, f"{path}/pdf", doctor)
+        if status != 200 or header_value(headers, "Content-Type") != "application/pdf":
+            raise ValueError(f"issued PDF returned {status}")
+        return preview, extract_pdf_text(pdf), sorted(stream for _, stream in image_objects(pdf)), pdf
+
+    unpinned = upload(assets.PNG, "synthetic-unpinned.png", "image/png")
+    original = upload(assets.JPEG, "synthetic-original.jpg", "image/jpeg")
+    status, _, _ = open_url(base, f"/api/assets/{unpinned['id']}/url", admin)
+    checks["unpinned_removed"] = status == 404 and assets.fetch_asset(unpinned["url"])[0] == 404
+    patient = send("/api/patients", doctor, {"fullName": f"Synthetic PDF {run[:8]}"})["id"]
+    verification_base = send("/api/pdf/config", doctor)["publicBaseUrl"]
+    originals = []
+    for orientation, document in (("portrait", persona.template_document("Paciente: {{patient.name}}")),
+                                  ("landscape", persona.hvq_preset_document())):
+        document["letterhead"]["logo_asset_id"] = original["id"]
+        template = send("/api/templates", admin, {"name": f"Synthetic {orientation} {run}", "ownerType": "clinic"})["id"]
+        version = publish(template, document)
+        draft = send("/api/prescriptions", doctor, {"patientId": patient, "templateVersionId": version,
+                     "clientId": f"{run}-{orientation}", "diagnosis": "Diagnóstico sintético", "validityDays": 3})
+        path = f"/api/prescriptions/{draft['id']}"
+        if not draft["items"]:
+            draft = send(f"{path}/items", doctor, {"expectedRevision": draft["revision"], "medName": "Medicina sintética",
+                         "dose": "10 mg", "route": "oral", "frequency": "diaria", "duration": "3 días", "quantityNumber": 3})
+        signed = send(f"{path}/sign", doctor, persona.issue_fields(draft))
+        qr = f"{verification_base}/verify/{signed['verification']['code']}"
+        originals.append((orientation, document, template, path, qr, capture(path)))
+
+    replacement = upload(assets.PNG, "synthetic-replacement.png", "image/png")
+    clinic = send("/api/clinic", admin)
+    checks["current_logo_replaced"] = clinic["logo"]["id"] == replacement["id"] and original["sha256"] != replacement["sha256"]
+    checks["pinned_logo_still_readable"] = assets.fetch_asset(original["url"])[0] == 200
+    status, _, _ = assets.http_json(base, "DELETE", f"/api/assets/{original['id']}", admin)
+    checks["pinned_logo_delete_refused"] = status == 409
+    checks["pinned_logo_private"] = assets.fetch_asset(original["url"].split("?", 1)[0])[0] == 403
+    for orientation, document, template, path, qr, before in originals:
+        document["letterhead"].update(logo_asset_id=replacement["id"], doctor_details="Nueva plantilla sintética")
+        publish(template, document)
+        preview, text, images, pdf = capture(path)
+        box = media_box(pdf)
+        expected = (A4_WIDTH, A4_HEIGHT) if orientation == "portrait" else (A4_HEIGHT, A4_WIDTH)
+        checks[f"{orientation}_pinned_pdf"] = (
+            preview == before[0] and preview["status"] == "signed" and preview["rxNumber"] > 0
+            and [asset["assetId"] for asset in preview["imageSources"]] == [original["id"]]
+            and text and text == before[1] and len(images) >= 2 and images == before[2]
+            and box and all(abs(x-y) <= 1 for x, y in zip(box, expected))
+            and issued_qr_payload(before[3], qr, attempts) == qr and issued_qr_payload(pdf, qr, attempts) == qr
+        )
+    checks = {key: bool(value) for key, value in checks.items()}
+    return {"ok": True, "checks": checks} if all(checks.values()) else {"ok": False, "checks": checks, "error": "logo replacement checks failed"}
+
+
 def probe(base, email, password, attempts, hvq=False):
     """Run the PDF probe; return the verdict dict."""
     checks = {}
@@ -785,7 +880,10 @@ def main():
     parser.add_argument("--password", default="ProbePass123!")
     parser.add_argument("--qr-attempts", type=int, default=10)
     parser.add_argument("--hvq", action="store_true", default=False)
+    parser.add_argument("--logo-replacement-mfa")
     args = parser.parse_args()
+    if args.logo_replacement_mfa:
+        return probe_logo_replacement(args.base.rstrip("/"), args.password, args.logo_replacement_mfa, args.qr_attempts)
     email = args.email or (
         "probe-hvq-doctor@example.com" if args.hvq else "probe-rx-doctor@example.com"
     )

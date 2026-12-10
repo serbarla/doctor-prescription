@@ -36,6 +36,17 @@
 - [ ] Desktop workflow: on a supported desktop with OS disk encryption, create or edit a synthetic draft offline with warm asset caches, then use the existing A4 preview save, open and print actions. Inspect the draft marker, text-only slots and A4 warning. Reconnect and confirm the draft revision is acknowledged without issuing. Explicitly issue online, sync the server-issued record to desktop, then disconnect and use list and preview to save, open in the managed viewer and open the native print dialog. Confirm pinned content, actual issue metadata and an opaque QR URL without patient data; exercise destination cancellation. Verify an evicted issued record requests connection and that the saved file survives viewer close/relaunch while app-owned temporary files do not persist. Record OS, observations and unverified steps, not PHI. Never claim physical printing unless observed.
 - [ ] Gate passes; user-interface verification is complete; every objective in §1 is checked.
 
+### Verified subchecks
+
+- [x] Desktop Cargo gate passed: 8 `offline_pdf_actions` tests. The `online_first_prescriptions` desktop filter passed 18 tests. This does not close the automated coverage criteria above.
+- [x] Runbook documents disk encryption, the native chooser, the managed viewer lifetime, and recovery from PDF action failures.
+- [x] macOS offline draft A4: draft marker, text-only QR slots, shared-device and A4 guidance, managed viewer open and close, and native Save and Print cancellation.
+- [x] macOS offline issued list and A4 preview: native Save, managed viewer open and close, and native Print preview. Save and print cancellation reported correctly. No print job was submitted.
+- [x] Both saved issued PDFs survived an offline relaunch unchanged. Independent inspection confirmed A4, matching extracted text, the issued number, and a QR containing only the verification URL and opaque code. No PDF appeared under the disposable app data directory.
+- [x] The expired issued cache entry requested connection. After reconnect, the same list action opened the PDF while the cache entry was absent. The outbox remained empty.
+- [ ] Repeat the macOS workflow from offline edit through acknowledgement and explicit issuance with the same synthetic record; verify pinned artwork after replacement.
+- [ ] Verify native viewer document data release and Windows native actions. Complete the outstanding automated coverage above.
+
 ## 4. Execution and divergences
 
 Read applicable project instructions and dependency before execution. If scope, ownership or a dependency differs, record evidence, impact, attempts and owner below, leave affected boxes unchecked and request a scope decision from the project owner; open divergences block completion. Archive only under project conventions.
@@ -51,6 +62,13 @@ Read applicable project instructions and dependency before execution. If scope, 
 - On macOS 27.2.1 arm64 with FileVault enabled, the desktop gate passed 8 tests. The desktop `online_first_prescriptions` filter passed 18 tests. The desktop binary built successfully. The PDF gate now runs draft PDF content assertions and the cached issued snapshot and retention case. A new test proves that an offline cache hit or miss does not invoke HTTP. The online boundary test proves that a refusal does not invoke the cache. Server success in that test is injected, not regeneration against a live server.
 - Orca Computer Use launched the build with a disposable synthetic nursing cache and an unavailable loopback origin. The list showed drafts without PDF actions. A4 showed all three actions, `BORRADOR — NO EMITIDO`, text-only QR labels, and the shared-device and A4 warning. Open displayed one page in the managed viewer; Close removed the viewer from the accessibility tree. Native Save showed the draft filename. Cancel produced `Guardado cancelado.` Native Print displayed a one-page preview and an offline printer. Cancel produced `Impresión cancelada.` No job was submitted. No PDF appeared under the disposable fixture directory.
 - Remaining divergence: the disposable cache contained drafts only. This run did not verify reconnect, issued list and preview action parity, a successful save surviving relaunch, or Windows. The automated gate does not drive actual list and preview clicks, independently decode the issued QR, prove live regeneration after eviction, or measure document release in the native viewer. Leave affected acceptance boxes and objectives unchecked. Owners: implementation maintainer for automated coverage; project owner for Windows access.
+
+#### macOS issued-action follow-up
+
+- On macOS 27.2.1 arm64 with FileVault enabled, the desktop synced real server-issued synthetic records from a disposable loopback server. With the server stopped and the UI showing `Sin conexión`, both the list and A4 preview opened and closed the managed viewer, saved a PDF through the native chooser, and opened a one-page native print preview. Both print dialogs were cancelled; the app reported cancellation. The preview save chooser was also cancelled once and reported cancellation. No print job was submitted.
+- Independent inspection of both saved PDFs found portrait A4, matching extracted text, the issued number and readable verification code, and a decoded QR equal to the configured public verification URL plus the opaque code only. The two separate renders had different file hashes. Both files kept their respective hashes across an offline app relaunch. No PDF was found under the app's disposable data directory; this does not measure heap release or prove secure erasure.
+- Aging the signed cache entry past retention in the disposable store made the still-visible list action request connection instead of opening a viewer. After restoring the loopback server, the same action opened the PDF while the signed cache entry was absent. The outbox stayed empty and the server still held three numbered records with maximum number 3.
+- This follow-up used server-provisioned synthetic records and reused the earlier draft evidence; it did not repeat the offline edit and draft replay with the same record. It did not exercise pinned artwork replacement or Windows. Automated acceptance remains separate from native observations.
 
 #### Pre-cutover evidence (not acceptance of 68-BP or the revised §3 workflows)
 

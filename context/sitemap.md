@@ -8,7 +8,7 @@
 | Router | Dioxus 0.7.1 `router` — single `Route` enum, `#[layout(Navbar)]` for authenticated shell |
 | Status key | ✅ Implemented · 🟡 Partial · ⬜ Planned (PRD target) |
 
-> Scope note: v1 = multi-user clinic (doctors + nursing/secretary staff, shared patients and templates), prescriptions only. No EHR, clinical/medical billing, diagnosis support, or patient app — no routes for those. Text entry everywhere is forms and inputs only (plain-text inputs, textareas, selects, check controls; no rich text — PRD D-21), identical online and offline. Subscription billing (3-month trial, $5/month or $50/year via **PayPhone Tokenization**, `https://docs.payphone.app/tokenizacion`) is **deferred to v1.1**: `/settings/billing` has no v1 surface, but the route stays reserved. The image library is 1 image per clinic in v1 (5 in v1.1 with billing), 10 MB each, surfaced in clinic settings and the template forms.
+> Shipped v1 is a multi-user clinic for prescriptions, without a patient app. The approved registration and patient-portal target below is **planned**, not shipped, and supersedes that patient-app exclusion only for the limited portal. No EHR, clinical/medical billing or diagnosis support is added. Text entry remains plain forms (D-21); subscription billing remains deferred to v1.1, and the shipped clinic image quota remains unchanged.
 
 Prescription routes follow [68-BP](../specs/done/68-BP-online-first-prescriptions.md): issue online; save desktop drafts and view previously synced issued records offline.
 
@@ -102,6 +102,22 @@ All routes below sit under `#[layout(Navbar)]`: persistent nav (Dashboard, Patie
 | `/settings/billing` (v1.1) | Subscription & billing | Administrator | §5.7 FR-060–072, §5.8 FR-080–085, §6 `plans`/`tax_rates`/`payment_methods`/`subscriptions`/`payment_transactions` | ⬜ v1.1 | Not in v1. Trial/status (`trialing`/`active`/`past_due`/`locked`/`canceled`), trial end, next charge, plan picker ($5 monthly / $50 yearly), consent + redirect to the PayPhone payment button (Visa/Mastercard), saved card-token status, transaction history, cancel/reactivate, image-library availability and usage (5 `active`/`past_due`, 1 `trialing`/`locked`, 0 `canceled`). Stores the `ctoken` after consent; later charges use the token; shows the 7-day grace before sync locks. Never blocks clinical work. |
 | `/audit` | Audit log | Administrator | §3, §6 `audit_log`, §8 | ✅ | Filters by action/entity/query; actor/action/entity audit trail, sensitive-read log (who/when/what on patients/prescriptions), verification log (FR-050). Retained 5 years; append-only enforced by DB triggers (§8). |
 
+### 1.2a Approved registration and access target — planned, not shipped
+
+The existing `/login` and staff routes retain their shipped status above; these are target contracts, not evidence of implementation. Server authorization checks the session, enabled-factor assurance and current membership on every protected request. An unverified email, cédula, professional license or clinic identifier never blocks clinical access and is never represented as externally verified.
+
+| Route or surface | Guard and target behavior | Status |
+|---|---|---|
+| `/login` registration modes | Public online registration: `Paciente`, `Médico independiente`, `Clínica`; collect account credentials and relevant self-declared profile or clinic details. Solo doctor owns their practice with doctor and owner administration permissions; clinic registration creates its owner. No first-account bootstrap or mandatory factor. | ⬜ planned |
+| `/invitations/:id` | Online authenticated invitee only; an invitation is bound to the intended existing or newly registered doctor account, not transferable by demographic match. Show clinic and role before explicit acceptance; wrong account, expired or revoked invitation cannot join. | ⬜ planned |
+| Practice selector in authenticated staff shell | Only active memberships; session selects one active practice and server scopes all staff operations to it. Selection and switching require online authorization. Offline work remains bound to its original practice; never transfer queued work or cached data on switching. | ⬜ planned |
+| `/portal` | Authenticated patient only, online; pending clinician-initiated record-link requests and accepted links, with explicit patient accept or decline. No demographic match grants access. | ⬜ planned |
+| `/portal/prescriptions/:id` | Authenticated patient, online; server checks an accepted link and authorization for that issued prescription on every view and PDF request. Never expose drafts, staff APIs, sync or desktop caches. | ⬜ planned |
+| `/settings/profile` security section | After login any account may enable MFA; password-only session is valid unless a factor is enabled. Enabled factors require a fresh challenge at login; factor changes require online authorization. Remote changes cannot be learned offline, so an offline cached session cannot claim current factor status. | ⬜ planned |
+| Template editor, preview and clinic review | A doctor submits a proposed immutable version for clinic review; an authorized clinic owner or administrator approves or rejects it. Only an approved version is available for clinic use; approval never mutates earlier versions or issued prescriptions. | ⬜ planned |
+
+Patient sessions do not enter staff routes, and staff membership alone does not grant access to the patient portal. Signed-out protected navigation goes to `/login`; denied or stale access shows a non-disclosing error, not another person's data. The patient portal uses its own online-only surface rather than staff navigation or offline sync.
+
 ### 1.3 Non-routes (actions, external, print)
 
 | Surface | Trigger | PRD | Notes |
@@ -165,6 +181,9 @@ flowchart LR
 7. **Subscribe / renew (v1.1, not in v1)** — `/settings/billing` → choose $5 monthly / $50 yearly → consent to store a card token → PayPhone payment button/box with a Visa or Mastercard → `ctoken` returned and stored → sync entitlement updates and the local backlog uploads. Each later period is charged with the stored token; a decline gives 7 days of `past_due` with sync, then `locked`. Billing is deferred (PRD D-04, D-14).
 8. **Post-trial free use (v1.1)** — under the deferred lock design, web reads retained data while desktop keeps eligible offline draft and viewing features. Issuance always requires the server; the v1.1 entitlement decision remains open (PRD O-10). No billing gate in v1.
 9. **Image upload** — `/settings/clinic` or `/templates/:id/edit` uploads the single v1 library image (10 MB) → server validates and stores it in the private MinIO bucket → the image is inserted into a template → *Publish* pins it to the immutable version. The five-image state tiers are v1.1.
+10. **Planned registration and invitation** — choose `Paciente`, `Médico independiente` or `Clínica` at `/login`; register online, then select an active practice where applicable. A doctor signs in to the account addressed by `/invitations/:id` and explicitly accepts the displayed clinic membership. Switching practices is online only; offline drafts remain in their originating practice.
+11. **Planned patient consent and prescriptions** — a clinician initiates a link; the authenticated patient reviews and explicitly accepts or declines it at `/portal`. Only an accepted link permits authorized issued prescription and PDF access at `/portal/prescriptions/:id`; drafts and offline caches remain inaccessible.
+12. **Planned security and template review** — optional post-login MFA enrollment; enabled factors require a fresh login challenge. A doctor submits a template version and the authorized clinic reviewer approves or rejects it; published history remains immutable.
 
 ## 4. Current vs. target
 

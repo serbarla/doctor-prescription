@@ -761,6 +761,64 @@ async fn pdf_fidelity_overlong_verification_returns_http_errors() {
 }
 
 #[tokio::test]
+async fn pdf_fidelity_authorized_download_keeps_issued_content_after_publication() {
+    use reqwest::{Method, StatusCode};
+    use serde_json::{json, Value};
+
+    let pool = fixture().await;
+    let code = db::find_verification_code_by_prescription(&mut pool.get().unwrap(), "signed-a")
+        .unwrap()
+        .unwrap()
+        .code;
+    let (base, server) = router_fixture(&pool).await;
+    let download_text = async || {
+        let (status, bytes) = request(
+            &base,
+            "a",
+            Method::GET,
+            "/api/prescriptions/signed-a/pdf",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        pdf.pages
+            .iter()
+            .flat_map(|page| page.extract_text(&pdf.resources))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let original = download_text().await;
+    for expected in ["issued A", "Receta No. 000001", code.as_str()] {
+        assert!(original.contains(expected), "missing {expected}");
+    }
+
+    let mut replacement = crate::forms::TemplateDocument::default();
+    replacement.letterhead.clinic_details = "Nueva plantilla sintética".into();
+    let (status, version) = request(
+        &base,
+        "admin",
+        Method::POST,
+        "/api/templates/t/versions",
+        Some(json!({"docJson": serde_json::to_string(&replacement).unwrap()})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let version: Value = serde_json::from_slice(&version).unwrap();
+    let (status, _) = request(
+        &base,
+        "admin",
+        Method::POST,
+        "/api/templates/t/publish",
+        Some(json!({"versionId": version["id"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(download_text().await, original);
+    server.abort();
+}
+
+#[tokio::test]
 async fn router_dispatch_enforces_reads_filters_and_identity_changes() {
     use reqwest::{Method, StatusCode};
     let pool = fixture().await;

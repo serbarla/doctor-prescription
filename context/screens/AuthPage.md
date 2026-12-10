@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string. `receta`, `cédula` keep Ecuador Spanish spelling. Dates elsewhere use `DD-MM-AAAA`; times use 24-hour. This screen displays no dates or times |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1 ships `/login` for all staff pre-auth ("Sign in / sign up (Diesel-backed auth module)") and ships the MFA step and device registration/revocation (MFA ✅, device registration/revocation ✅ per spec 04-D and sitemap §4). Shipped: email/password sign-in and sign-up, forced enrollment for privileged accounts, the MFA challenge, one-time recovery-code display, recovery-by-code, silent device registration after session success, the signed-in identity card, and sign-out (spec 46-AT). Presentation uses `PageShell`/`PageHeader`/`Card`/`FormGrid`/`TextField`/`ErrorText`/`HintText`/`ActionRow`; no new route. |
 
+> **Approved target, not shipped:** §9 supersedes the current forced-enrollment and fixed-dashboard behavior described below. Those sections remain a record of shipped behavior until implementation changes. The target has password-only sessions unless a factor is enabled, optional post-login enrollment, and a fresh challenge for every enabled-factor login; it also adds registration modes and account-bound invitations.
+
 ## 1. Purpose
 
 `AuthPage` is the staff entrance. It does four jobs, in order:
@@ -363,3 +365,40 @@ Verification, in order:
 | `specs/done/16-P-ui-forms-feedback-and-layout.md` | `16-P` supplies `PageShell`, `PageHeader`, `Card`, `FormGrid`, `TextField`, `DetailGrid`, `ErrorText`, `HintText`, and `LoadingState` the sign-in, sign-up, and MFA forms render. |
 | `specs/done/20-T-shell-auth-home-and-verify.md` | `20-T` adopts `AuthPage`: `PageShell id="auth-page"`, keyboard-usable sign-in/sign-up switch, es-EC copy, MFA-only challenge state with one Primary `Verificar código`. |
 | `specs/done/25-Y-ui-legacy-css-cleanup-and-docs.md` | `25-Y` removes the legacy auth-page selectors so the adopted markup runs only on `.ui-*` classes. |
+
+## 9. Approved registration and access target — planned
+
+The sitemap §1.2a owns routes and guards. Keep the existing login as shipped above; none of the following is implemented by this document.
+
+### 9.1 Registration and invitation structure
+
+| Order | Region | id / class | Band tone | Contents |
+|---|---|---|---|---|
+| 1 | Registration choice | `#registration-choice` | Paper | One labeled choice: patient, independent doctor or clinic; continue to the appropriate plain form |
+| 2 | Account and profile form | `#registration-form` | Paper | Name, email, password and relevant self-declared patient, professional or clinic details; no verification claim |
+| 3 | Invitation review | `#invitation-review` | Paper | `/invitations/:id`: clinic and doctor role, account identity, accept or decline; requires the invited account |
+| 4 | Security | `#account-security` | Paper | After login, optional factor setup and recovery; a fresh login challenge when a factor is enabled |
+
+| Region / state | Copy (`es-EC`) |
+|---|---|
+| Choice | `Crear cuenta`, `Paciente`, `Médico independiente`, `Clínica`, `Continuar` |
+| Account | `Nombre`, `Correo`, `Contraseña`, `Crear cuenta`, `Volver` |
+| Patient | `Datos del paciente`, `Cédula` |
+| Doctor | `Datos profesionales`, `Número de registro profesional`, `Consultorio` |
+| Clinic | `Datos de la clínica`, `Nombre de la clínica`, `Crear clínica` |
+| Self-declaration | `Estos datos son declarados por ti y no han sido verificados.` |
+| Invitation | `Invitación a una clínica`, `Clínica`, `Rol: médico`, `Aceptar invitación`, `Rechazar invitación` |
+| Invitation unavailable | `Esta invitación no está disponible para esta cuenta.` |
+| Security | `Seguridad`, `Activar verificación en dos pasos`, `La verificación en dos pasos es opcional.`, `Código de verificación`, `Verificar código`, `Desactivar verificación en dos pasos` |
+| Loading / offline | `Cargando...`, `Procesando...`, `Necesitas conexión a internet para continuar.` |
+| Validation / error | `Completa los campos obligatorios.`, `Ingresa un correo válido.`, `La contraseña debe tener al menos 8 caracteres.`, `No se pudo completar la solicitud. Inténtalo de nuevo.` |
+
+Registration creates a patient account, a solo practice owned by its doctor with both clinical and owner permissions, or a clinic and its owner respectively. A self-declared identifier is not proof of identity, licensure, clinic ownership or email delivery and its unverified status never blocks clinical access. Do not promise external verification. An account can hold multiple memberships; the session selects an active practice online. A doctor invitation targets one account and must be explicitly accepted after authentication; a different account, revoked, expired or already handled invitation receives the non-disclosing unavailable state. No automatic membership or clinical access follows a matching name, cédula or email alone. Do not put credentials, invitation secrets or PHI in URLs, logs or analytics.
+
+The empty registration state starts with no chosen type and no prefilled sensitive fields; invalid fields retain nonsensitive input and associate errors with the relevant control. While submitting, disable the active action and announce progress; on network failure preserve safe input and allow an explicit retry, never queue registration, invitation acceptance or security changes offline. A password-only login succeeds when no factor is enabled, including for doctors and owners; an enabled factor always triggers a fresh challenge. Optional enrollment happens after login; failed or canceled setup does not silently enable a factor. Factor changes require connectivity. A cached desktop session cannot learn remote MFA changes while offline and must not assert that its factor status is current.
+
+Use Design.md Paper, Ink and Deep Teal tokens, `--font-mint`, `--spacing-24`, form controls and one primary action per state. Keep one `h1`, semantic form groups, visible labels, associated inline errors and an announced status; Tab follows visual order, Enter submits, and focus moves to the new heading on mode or challenge change, to the first invalid field after validation, and back to the invoking control on cancellation. Maintain visible focus and WCAG AA contrast; avoid color-only state cues.
+
+### 9.2 Future verification — synthetic only
+
+Once implemented, in a browser use synthetic accounts and identifiers to exercise each registration mode, empty/invalid fields, unavailable network, password-only login and enabled-factor challenge; verify invitation acceptance with the intended account and denial for another account or expired invitation. Use test-only factors and recovery material, never real secrets or PHI. With keyboard and a screen reader verify labels, announcements, focus on errors and transitions, and visible focus. On desktop repeat online registration and invitation, then disconnect: confirm no auth/security action is queued, no practice switch succeeds, and an existing practice-bound offline draft remains in its original practice. These are future workflows, not observed results.

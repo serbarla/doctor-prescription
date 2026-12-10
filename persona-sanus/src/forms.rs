@@ -2034,6 +2034,38 @@ pub fn paginate_document(
 }
 
 #[component]
+fn A4PreviewFonts() -> Element {
+    static CSS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        #[cfg(not(feature = "desktop"))]
+        let (regular, bold) = (
+            asset!("/assets/fonts/NotoSans-Regular.ttf"),
+            asset!("/assets/fonts/NotoSans-Bold.ttf"),
+        );
+        #[cfg(feature = "desktop")]
+        let (regular, bold) = {
+            use base64::{display::Base64Display, engine::general_purpose::STANDARD};
+            (
+                Base64Display::new(
+                    include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
+                    &STANDARD,
+                ),
+                Base64Display::new(include_bytes!("../assets/fonts/NotoSans-Bold.ttf"), &STANDARD),
+            )
+        };
+        let prefix = if cfg!(feature = "desktop") {
+            "data:font/ttf;base64,"
+        } else {
+            ""
+        };
+        format!(
+            "@font-face{{font-family:'Prescription Noto Sans';src:url('{prefix}{regular}') format('truetype');font-weight:400}}\
+             @font-face{{font-family:'Prescription Noto Sans';src:url('{prefix}{bold}') format('truetype');font-weight:700}}"
+        )
+    });
+    rsx! { document::Style { "{CSS.as_str()}" } }
+}
+
+#[component]
 pub fn A4Preview(
     doc_json: String,
     values: Vec<(String, String)>,
@@ -2122,6 +2154,7 @@ pub fn A4Preview(
     let warning_text = header_warnings.join(", ");
 
     rsx! {
+        A4PreviewFonts {}
         div {
             class: "a4-pages",
             for (index, page) in layout.pages.iter().enumerate() {

@@ -10,6 +10,8 @@
 
 The prescription schema and outbox follow [68-BP](../specs/done/68-BP-online-first-prescriptions.md). Use fresh, disposable development stores for the cutover; see the runbook.
 
+**Status boundary:** the schema and constraints below describe the existing design, including its historical single-membership index and mandatory privileged MFA. The approved registration target in §2.1 supersedes those restrictions only when implemented; it is not a claim that a migration, portal or verification service has shipped.
+
 ## 1. Design decisions
 
 | Decision | Choice | Rationale |
@@ -31,7 +33,7 @@ The prescription schema and outbox follow [68-BP](../specs/done/68-BP-online-fir
 | Payment token (v1.1) | `payment_methods.card_token` (`ctoken`) + `card_holder_enc` | The token is a bearer secret; the name is AES-256-CBC encrypted without IV; one active token per clinic, revoked on cancellation. |
 | Trial (v1.1) | one per clinic, not resettable | `trial_ends_at` is set at clinic creation (+3 calendar months). v1 has no subscription row; retention dates live only on `clinics` (PRD D-09). |
 | Image library | 1 in v1 (free beta); v1.1: 5 while `active` or `past_due`, 1 while `trialing` or `locked`, 0 while `canceled`; ≤10 MiB each | Billing is per clinic. The v1 free beta caps the library at one image; the state tiers arrive with v1.1 (PRD D-04/D-10). |
-| Branding assets | `kind='logo'` only, excluded from the library quota; at most one non-deleted logo per clinic (replacement soft-deletes the previous row and object) | No signature or stamp images exist: the doctor signs the printed prescription (PRD D-06). Logos render until the clinic is `canceled` (v1.1). |
+| Branding assets | `kind='logo'`, excluded from the image-library quota; `clinics.logo_asset_id` identifies the only current logo. Replacing it soft-deletes and removes unreferenced prior logos, but preserves the rows and private objects of logos pinned by published template versions or retained prescriptions. | Historical logos remain available for authorized previews, cache sync, and PDF regeneration. An administrator can delete a retired logo only after its last reference is gone; this does not change the current logo. No signature or stamp images are stored (PRD D-06). |
 | Image rendering (v1.1) | from `past_due` only the logo and one library image render; the rest show a placeholder | A lapsed clinic keeps its single free image and logo but cannot present the full library. `canceled` soft-deletes assets and renders placeholders. Not applicable in v1 (no billing states). |
 | Asset storage | MinIO (Compose stack), private bucket, 15-minute signed URLs | No public objects; object keys carry no PHI; tenant-scoped counting requires `assets.clinic_id`. |
 | Tax (v1.1) | `tax_rates` table, basis points, effective-dated | IVA is 15% today and may change; the rate is data, never a constant, and each transaction snapshots the rate it used. |
@@ -73,6 +75,18 @@ App-owned tables (this design):
 | `payment_events` | Idempotent confirmation payloads (first charge + renewals) | §5.7 FR-064/068 |
 
 The seven billing tables (`tax_rates`, `plans`, `billing_accounts`, `payment_methods`, `payment_transactions`, `payment_events`) are v1.1-only. Desktop-local (not in server DB): `outbox`, `sync_meta`, `asset_cache`, `template_drafts`, `template_server_links`, plus cache mirrors of the clinical tables above. Billing/payment tables are server-only; the desktop caches only entitlement fields in `sync_meta` (v1.1).
+
+### 2.1 Approved registration and access model (planned, not shipped)
+
+- Preserve existing user, profile, clinic, doctor, patient, template, prescription and audit IDs, ownership, enrolled MFA factors and historical records. A future migration removes the single-profile uniqueness constraint `uq_clinic_members_profile` while retaining the `(clinic_id, profile_id)` membership key and each practice's role. It must not reset existing stores or discard history.
+- Patient, solo-doctor and clinic registration no longer require first-account bootstrap. A solo practice owner holds doctor and administrative capabilities in that practice; represent those capabilities without treating all administrators as doctors. A session selects an active practice from the account's authorized memberships. All staff reads and mutations check the current membership and selected practice on the server, not a global role.
+- A doctor invitation identifies the intended account and clinic, records its lifecycle and requires acceptance by that account before membership is created. Email, cédula, name, license and clinic details are self-declared and unverified; no external proofing or email delivery is assumed, and unverified identifiers do not block clinical access.
+- Model clinician-initiated patient-record links separately from clinic-owned patient records, with an explicit patient-account acceptance state and history. Only an accepted link authorizes that account to access eligible issued prescriptions for the linked record; matching demographics, an invitation or a public verification code never creates access. Patient access excludes drafts, staff APIs, sync and desktop caches.
+- Preserve existing TOTP factors and recovery state. The target permits password-only sessions when no factor is enabled, optional enrollment after login, and a fresh challenge for each new session when a factor is enabled, irrespective of role. A cached offline session cannot detect remote factor changes; reconnect must enforce current server state.
+- Model clinic review and approval against a specific immutable template version. Only the approved version is usable in that clinic; approval, subsequent edits and membership changes must not mutate existing version pins or issued prescription snapshots. Solo owners manage their own practice templates.
+- Practice switching is online-only. Persist the originating practice with each offline cache entry, draft and pending operation; switching must neither expose nor relabel another practice's work. Reconnect reauthorizes each operation against its original practice and preserves pending work on denial or conflict.
+
+Future implementation specifications must define concrete schema, constraints, migrations and transactions for these targets. The existing DDL and migration history below remain historical, not a proposed destructive cutover.
 
 ## 3. Entity-relationship diagram
 
@@ -140,7 +154,7 @@ The `tax_rates`, `plans`, `subscriptions`, `payment_methods`, `payment_transacti
 
 State machine (FR-013): `draft → signed → superseded/voided`; every transition out of `draft` and every issued lifecycle change is performed online by the server. A correction atomically issues the new record and sets the old record to `superseded`. Voiding requires `void_reason` and does not reuse the number.
 
-## 5. Schema (SQLite DDL)
+## 5. Schema (existing SQLite DDL)
 
 ```sql
 PRAGMA foreign_keys = ON;
@@ -496,6 +510,8 @@ CREATE INDEX idx_payment_events_tx ON payment_events (transaction_id, created_at
 
 ## 6. Constraints & invariants
 
+The constraints in this section describe existing behavior; the planned registration and access invariants in §2.1 supersede conflicting single-membership and role-based MFA assumptions when implemented.
+
 - **Server-assigned `rx_number` (FR-014, D-22):** within `BEGIN IMMEDIATE`, initialize the clinic counter if absent, increase it by one, and persist the issued prescription, immutable document snapshot, verification code and audit. `uq_prescriptions_rx` enforces uniqueness within the clinic. Drafts have no number, issue time, or code. Failures roll back the increment; replay returns the committed result without allocating a new number. Only the server holds the counter. Retention and lifecycle changes never make a number reusable.
 - **Corrections (FR-013, FR-024):** a supersede uses the same server issuance transaction, assigns the new row its own number and code, and records `supersedes_id`. The replaced row keeps its number, snapshot, and code; verification reports `superseded`.
 - **Draft attribution (FR-010):** `prescriptions.doctor_id` is NULL on a nursing draft and `created_by` records the author; the table CHECK blocks any non-draft row without a doctor. Signing sets `doctor_id` and `signed_at`.
@@ -598,6 +614,8 @@ CREATE TABLE template_server_links (
 
 ## 8. Migrations
 
+The registration target requires a separate, non-destructive migration plan (§2.1); the fresh-store prescription cutover below does not authorize resetting identities, ownership, enrolled factors or history for registration.
+
 - Diesel migrations live under `persona-sanus/migrations/` and are embedded in the server binary with `embed_migrations!`.
 - `src/db.rs` runs `run_pending_migrations` on startup, before the pool serves requests.
 - The initial migration (`20261111000000_create_auth`) replaces the previous RustAuth schema with the app-owned `users` and `sessions` tables.
@@ -619,7 +637,7 @@ CREATE TABLE template_server_links (
 - **Object storage:** MinIO in the Compose stack, private bucket, versioning plus encrypted daily backup, least-privilege credentials, signed GET URLs valid for 15 minutes. The bucket holds template/branding images only; no PHI.
 - **Image policy:** JPEG/PNG only; WebP and SVG rejected; magic-byte validation, dimension decode, EXIF/GPS stripping, 10 MiB cap; no patient photos; no content moderation in v1.
 - **Image packaging and lapse behavior (v1.1):** `active` and `past_due` get 5 library images; `trialing` and `locked` get 1; `canceled` gets 0; v1 is flat 1. The logo is excluded. From `past_due`, only the logo and one library image render and the rest show a placeholder; `locked` keeps that image; `canceled` soft-deletes assets, removes objects (including the logo), and renders placeholders while keeping published-version pins intact (D-05).
-- **Devices and MFA:** `devices` is modeled now and revocation is enforced through `sessions.device_id`. Doctors and administrators require TOTP: password sign-in yields only a purpose-bound ticket until the factor is enrolled and confirmed, every privileged session carries `mfa_verified = 1`, and recovery codes are one-use hashed values. Nursing and secretary retain password-only sign-in (spec 46-AT).
+- **Devices and MFA (shipped historical decision):** `devices` is modeled now and revocation is enforced through `sessions.device_id`. Doctors and administrators require TOTP: password sign-in yields only a purpose-bound ticket until the factor is enrolled and confirmed, every privileged session carries `mfa_verified = 1`, and recovery codes are one-use hashed values. Nursing and secretary retain password-only sign-in (spec 46-AT). The approved target in §2.1 supersedes mandatory role-based enrollment, not existing enrolled factors or recovery state.
 - **Audit retention:** 5 years, append-only, no purge before the window.
 - **Verification rate limiting:** per-IP limit at the HTTP layer (spec 09-I; roadmap M3); verification attempts are audited without storing raw IPs. No schema change.
 - **PayPhone Tokenization (v1.1):** the first charge goes through the PayPhone payment button/box and returns `ctoken`; renewals POST `/api/transaction/web` with the stored token. PayPhone states tokenization is not automatic recurring, so the scheduler owns the cadence. Requires merchant authorization and a 10%/6-month balance hold; Visa/Mastercard only; explicit consent before token storage. None of it ships in v1.

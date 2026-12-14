@@ -472,8 +472,16 @@ Single-node invariant: in-process scheduler + SQLite + a filesystem volume means
 
 ## 14. Configuration
 
+Root `.env.schema` is an optional host-side Varlock 1.26.0 preflight, not a Rust loader. See [local commands](../persona-sanus/README.md#run-locally) and [production commands](runbook.md#1-deploy). It supplies no defaults. `@sensitive` marks credentials, private paths, device identity and proxy configuration; other entries are non-secret. OS `HOME`/`APPDATA`, Dioxus `DIOXUS_DEVSERVER_IP`/`DIOXUS_DEVSERVER_PORT` and test-only `PDF_FIDELITY_OUTPUT_DIR` are not deployment inputs.
+
+Compose interpolates environment, cookies, public URLs, web origins, asset credentials, backup recipient, host backup path, retention and both intervals. It fixes the app bind, database, bucket (`persona-assets`), internal endpoint (`http://minio:9000`), region, TTL and container backup path. Local credentials default to `persona` / `persona-secret` only for synthetic use. Other settings, including proxy CIDRs, limits and update signing, require explicit service mappings to reach a container. Never forward the entire host environment.
+
+Production preflight targets the deployed Compose stack, including storage and encrypted backups. It requires HTTPS DNS bases (no IP literals, localhost, userinfo, query or fragment), secure cookies, non-default credentials and a public age recipient. It does not check DNS, TLS, credential strength, filesystem access, key validity, numeric overflow for seconds, or feature completeness. Rust still handles SQLite paths, CIDRs, origins, storage initialization, update transport/version checks and release startup guards. `age` checks the recipient. Direct local runs may omit all optional features.
+
 | Variable | Default | Scope | Notes |
 |---|---|---|---|
+| `PERSONA_ENV` | unset | server | Compose defaults to `development`; only `development` and `staging` enable the synthetic administrator (§5). Deploy with `production`. |
+| `PERSONA_BACKUP_DIR` | `./backups` | Compose host | bind source for `/backups` |
 | `DATABASE_URL` | `sqlite://app.db` | server | Compose uses `sqlite:///data/app.db` |
 | `PERSONA_COOKIE_SECURE` | `false` | server | `1` or `true`; enable behind TLS |
 | `IP` | `127.0.0.1` | server | Compose sets `0.0.0.0` |
@@ -486,11 +494,11 @@ Single-node invariant: in-process scheduler + SQLite + a filesystem volume means
 | `UPDATE_MANIFEST_URL` | — | desktop | ✅ signed auto-update manifest (D-08); HTTPS-only in release builds, loopback-HTTP dev exception behind `PERSONA_UPDATE_ALLOW_INSECURE_HTTP` — see runbook §6 |
 | `UPDATE_PUBLIC_KEY` | — | desktop | ✅ base64 ed25519 public key that verifies the manifest |
 | `UPDATE_SIGNING_KEY` | — | server | ✅ base64 ed25519 seed that signs the served manifest (`GET /api/updates/manifest`) |
-| `UPDATE_MANIFEST_VERSION` · `UPDATE_MANIFEST_DOWNLOAD_URL` · `UPDATE_MANIFEST_ROLLOUT` · `UPDATE_MANIFEST_SHA256` | — / — / `0` / — | server | ✅ the manifest the server serves; `UPDATE_MANIFEST_SHA256` is the hex SHA-256 of the installer bytes, signed into the manifest and checked by the client after download |
+| `UPDATE_MANIFEST_VERSION` · `UPDATE_MANIFEST_DOWNLOAD_URL` · `UPDATE_MANIFEST_ROLLOUT` · `UPDATE_MANIFEST_SHA256` | — / — / `100` / — | server | Set rollout `0` explicitly before enabling signing. The client checks the signed hex SHA-256 after download. |
 | `PERSONA_UPDATE_ALLOW_INSECURE_HTTP` | unset | desktop | debug builds only: `1` or `true` allows `http` manifest/artifact URLs on loopback hosts; release builds always require HTTPS |
 | `JOBS_INTERVAL_SECONDS` | `3600` | server | ✅ session purge, stale asset cleanup, retention trim cadence |
 | `BACKUP_INTERVAL_SECONDS` | `86400` | server | ✅ daily backup cadence |
-| `BACKUP_DIR` | — | server | Compose mounts `./backups:/backups`; `VACUUM INTO` + `mc mirror` targets |
+| `BACKUP_DIR` | `./backups` | server | Compose sets `/backups`; `VACUUM INTO` + `mc mirror` targets |
 | `BACKUP_AGE_RECIPIENT` | — | server | `age1…` recipient that encrypts each snapshot; unset skips the backup |
 | `PERSONA_DEVICE_ID` | — | desktop | test override for the rollout-bucket identity; when unset or empty the client uses the persisted `device::device_id()` and never passes an empty string into rollout evaluation |
 | `PERSONA_LOCAL_DATA_DIR` | app-data dir | desktop | local cache SQLite + asset cache location |

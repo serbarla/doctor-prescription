@@ -7,14 +7,24 @@
 
 ## 1. Deploy
 
+From the repository root, install `npm install -g varlock@1.26.0` on the deployment host (Node 22). Use a clean deployment shell with only the actual target exports from protected storage. Do not set Varlock overrides or Compose control variables. Never deploy `development` or `staging`: both enable a shared password-only administrator for isolated synthetic data.
+
+Export `PUBLIC_BASE_URL` and `ASSETS_PUBLIC_ENDPOINT` as browser-reachable HTTPS DNS bases, `PERSONA_COOKIE_SECURE=true`, unique `ASSETS_ACCESS_KEY_ID` and `ASSETS_SECRET_ACCESS_KEY` (at least 3 and 8 non-whitespace characters respectively), and the public `BACKUP_AGE_RECIPIENT`. Keep the private key offline. Set `PERSONA_BACKUP_DIR` per §2. Check DNS, TLS and key custody separately. Never log the environment or rendered Compose configuration. Filesystem and process access can expose plaintext even with Varlock redaction.
+
+Immediately before deployment, force production for both validation and launch. Explicit schema-only loading uses exported target values, not local files. Compose reads the validated process environment and its own defaults, not `.env`. Keep service allowlists in `docker-compose.yml`; never bulk-inject secrets. Each `run` revalidates. A passing example or synthetic gate does not validate this host.
+
 ```sh
-docker compose up -d --build
+export PERSONA_ENV=production
+test "$(varlock --version)" = 1.26.0 &&
+varlock load -p .env.schema --agent >/dev/null 2>&1 &&
+varlock run -p .env.schema --inject vars -- docker compose --env-file /dev/null -f docker-compose.yml config --quiet &&
+varlock run -p .env.schema --inject vars -- docker compose --env-file /dev/null -f docker-compose.yml up -d --build &&
 curl -sf http://127.0.0.1:8080/health
 ```
 
 Expected health body: `{"ok":true,"foreign_keys":true,"journal_mode":"wal"}`. The `persona-sanus` service has `restart: unless-stopped` and a 5 s healthcheck; `minio` gates startup on its own healthcheck. Embedded Diesel migrations run at boot before any request is served; a migration failure aborts startup. No manual migration step.
 
-Copy `.env.example` to `.env` and set the production values (`PERSONA_ENV=production`, an HTTPS `PUBLIC_BASE_URL`, `PERSONA_COOKIE_SECURE=true`, the browser-reachable `ASSETS_PUBLIC_ENDPOINT`, MinIO credentials, and `BACKUP_AGE_RECIPIENT`); `docker compose` substitutes them into the stack. The release server fails closed at startup when `PERSONA_ENV=production` and `PUBLIC_BASE_URL` is unset or loopback, the cookie is not secure, or the public asset endpoint is loopback; the localhost fallbacks only apply to `dx serve`/debug and the default local `docker compose up` profile. MinIO ports stay on `127.0.0.1` in the default compose file: do not publish them on a public interface. In production, terminate TLS in front of the app (Caddy/Nginx) and route `PUBLIC_BASE_URL` plus the asset endpoint through that proxy to `:8080` and `127.0.0.1:9000` respectively, so image URLs and QR payloads carry the public host while the MinIO console on `127.0.0.1:9001` remains admin-only. Host-level disk encryption for the Docker volumes is still an external prerequisite.
+Bare Compose bypasses preflight and can substitute development credentials. Rust release startup checks are narrower than preflight. Keep MinIO on loopback. Terminate TLS at Caddy/Nginx and route the public app and asset hosts to `:8080` and `127.0.0.1:9000` respectively. Keep the console on `127.0.0.1:9001` admin-only.
 
 External prerequisites (not provided by this repo): TLS termination in front of the app (Caddy/Nginx) with `PERSONA_COOKIE_SECURE=1` once HTTPS is live, and host-level disk encryption for the Docker volumes.
 Proxy topology: when the external TLS terminator forwards to the app, set `PERSONA_TRUSTED_PROXY_CIDRS` to its source CIDR (e.g. the compose network subnet covering the proxy container). Rate limits (`AUTH_RATE_LIMIT_PER_MINUTE`, `VERIFY_RATE_LIMIT_PER_MINUTE`) then key by the rightmost untrusted `X-Forwarded-For` value. Leave the variable empty for direct-to-app deployments so forwarded headers are ignored and the socket peer is the bucket key. Compose ships no proxy today, so the variable stays empty in Compose.

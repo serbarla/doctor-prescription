@@ -44,6 +44,20 @@ Diesel applies the embedded migrations at startup. The first migration replaces 
 
 ## Run locally
 
+For optional validation, run these commands from the **repository root** with Node 22 and npm. Install the pinned CLI on the host only. Use a clean shell without deployment secrets.
+
+```sh
+npm install -g varlock@1.26.0
+varlock --version
+(umask 077; cp -n .env.example .env.local)
+varlock load -p .env.schema -p .env.local --agent >/dev/null
+varlock run -p .env.schema -p .env.local --inject vars -- sh -c 'cd persona-sanus && exec dx serve --fullstack'
+```
+
+Create `.env.local` only if absent. Edit it privately. Exported variables override `.env.local`, which overrides the schema. Explicit paths skip automatic discovery, including `.env` and environment-specific files. Resolve configuration at the root before changing directories so relative SQLite paths stay under the crate. For desktop, replace `dx serve --fullstack` inside the quotes with `cargo run --no-default-features --features desktop`. Use a separate desktop environment without server credentials. Varlock does not isolate plaintext files or inherited variables from agents or processes with access.
+
+Without the wrapper, run the following direct commands from `persona-sanus/`:
+
 ```bash
 dx serve --fullstack
 ```
@@ -124,7 +138,7 @@ Environment variables (all optional in development; the full table with scopes a
 | `JOBS_INTERVAL_SECONDS` / `RETENTION_TRIM_ENABLED` | `3600` / `true` | Scheduler cadence; retention trim switch |
 | `AUTH_RATE_LIMIT_PER_MINUTE` / `VERIFY_RATE_LIMIT_PER_MINUTE` | `20` / `10` | Per-IP rate limits for auth and public verification |
 | `UPDATE_MANIFEST_URL` / `UPDATE_PUBLIC_KEY` / `UPDATE_SIGNING_KEY` | — | Desktop auto-update client/server keys |
-| `UPDATE_MANIFEST_VERSION` / `UPDATE_MANIFEST_DOWNLOAD_URL` / `UPDATE_MANIFEST_ROLLOUT` | — / — / `0` | Served update manifest fields; rollout `0` is the kill switch |
+| `UPDATE_MANIFEST_VERSION` / `UPDATE_MANIFEST_DOWNLOAD_URL` / `UPDATE_MANIFEST_ROLLOUT` | — / — / `100` | Served update manifest fields; explicitly set rollout `0` to disable |
 | `PERSONA_DEVICE_ID` / `PERSONA_LOCAL_DATA_DIR` | — / app-data dir | Desktop rollout-bucket identity; local cache location |
 
 Object storage (`ASSETS_*`) is required for image features (clinic library, template images, logo). The backup recipient (`BACKUP_AGE_RECIPIENT`) is required for backups: without it the daily backup job skips with an `audit_log` row.
@@ -139,15 +153,18 @@ For the development-only 68-BP cutover, use an unused `DATABASE_URL` and a separ
 
 ## Run with Docker Compose
 
-From the repository root:
+For isolated local development, use the root setup above, then run from the repository root:
 
-```bash
-docker compose up --build
+```sh
+varlock run -p .env.schema -p .env.local --inject vars -- docker compose --env-file /dev/null -f docker-compose.yml config --quiet
+varlock run -p .env.schema -p .env.local --inject vars -- docker compose --env-file /dev/null -f docker-compose.yml up --build
 ```
+
+`--env-file /dev/null` prevents Compose from filling gaps from `.env`. Keep explicit service `environment` mappings; never attach the whole file via `env_file`. Only the app and MinIO share asset credentials. Unset variables retain Compose defaults. Bare `docker compose up --build` bypasses validation and can read `.env`.
 
 Starts the fullstack app on port 8080 with SQLite persisted in the `persona-data` volume (`/data/app.db`). MinIO ports bind to `127.0.0.1` only. The image also carries a standalone bind contract (`IP=0.0.0.0`, `EXPOSE 8080`), so `docker run -p 8080:8080 <image>` reaches `/health` without Compose env.
 
-Production: copy the root `.env.example` to `.env`, set `PERSONA_ENV=production` with an HTTPS `PUBLIC_BASE_URL`, `PERSONA_COOKIE_SECURE=true`, and a browser-reachable `ASSETS_PUBLIC_ENDPOINT`, then terminate TLS in front of the app and route the public host through the proxy. The release server refuses to start when those values are missing, loopback, or insecure under `PERSONA_ENV=production`; the localhost defaults only apply to local development.
+Production: follow [runbook §1](../context/runbook.md) with actual target values. Neither the local example nor `caveman-blocks run varlock-verify --dir .` validates a deployment.
 
 Development and staging inspection: set `PERSONA_ENV=development` or `PERSONA_ENV=staging` in a separate, synthetic-data-only environment. Compose defaults to `development`. Startup provisions `admin@admin.com` / `admin` with full Administrator permissions in its own empty **Staging Demo Clinic**. This shared account alone uses password-only access; ordinary administrators and doctors still require MFA. Existing seed data and changed passwords survive restarts without resetting. An unrelated account using that email or a malformed reserved seed aborts startup with a conflict; resolve it operationally rather than overwriting the account. Unset, `production`, and unknown environment values deny the reserved account and its existing sessions. Never enable this account against production or patient data.
 

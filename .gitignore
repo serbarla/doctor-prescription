@@ -1,4 +1,9 @@
 /backups/
 *.db.age
 .env
+.env.*
+!.env.schema
+!.env.example
+.varlock/
+.varlock-frozen-env
 /div-*/

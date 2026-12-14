@@ -180,7 +180,25 @@ pub async fn get_json(path: &str) -> Result<Value, String> {
 }
 #[cfg(feature = "desktop")]
 pub(crate) async fn prescription_pdf(id: &str) -> Result<(Vec<u8>, String), RequestError> {
-    let response = with_credentials(client().get(url(&format!("/api/prescriptions/{id}/pdf"))))
+    #[cfg(all(test, feature = "server"))]
+    if let Ok(request) = regeneration_tests::ENDPOINT.try_with(|(client, base)| {
+        pdf_request(client, base, id).header(reqwest::header::COOKIE, "persona_session=fixture-token")
+    }) {
+        return prescription_pdf_request(request).await;
+    }
+    prescription_pdf_request(with_credentials(pdf_request(&client(), &api_base(), id))).await
+}
+
+#[cfg(feature = "desktop")]
+fn pdf_request(client: &reqwest::Client, base: &str, id: &str) -> reqwest::RequestBuilder {
+    client.get(format!("{base}/api/prescriptions/{id}/pdf"))
+}
+
+#[cfg(feature = "desktop")]
+async fn prescription_pdf_request(
+    request: reqwest::RequestBuilder,
+) -> Result<(Vec<u8>, String), RequestError> {
+    let response = request
         .send()
         .await
         .map_err(|error| {
@@ -348,4 +366,112 @@ pub fn encode_query(value: &str) -> String {
         }
     }
     encoded
+}
+
+#[cfg(all(test, feature = "desktop", feature = "server"))]
+pub(crate) mod regeneration_tests {
+    use super::*;
+    use diesel::connection::SimpleConnection;
+    use diesel::r2d2::{ConnectionManager, Pool};
+    use diesel::{Connection, RunQueryDsl, SqliteConnection};
+    use diesel_migrations::MigrationHarness;
+    use serde_json::json;
+
+    tokio::task_local! {
+        pub(super) static ENDPOINT: (reqwest::Client, String);
+    }
+
+    tokio::task_local! {
+        pub(crate) static CACHE: std::cell::RefCell<SqliteConnection>;
+    }
+
+    #[tokio::test]
+    async fn offline_pdf_actions_evicted_issued_document_regenerates_from_server() {
+        let pool = Pool::builder()
+            .max_size(1)
+            .build(ConnectionManager::<SqliteConnection>::new(":memory:"))
+            .unwrap();
+        {
+            let mut conn = pool.get().unwrap();
+            conn.run_pending_migrations(crate::db::MIGRATIONS).unwrap();
+            conn.batch_execute("\
+                INSERT INTO clinics(id,name,server_retention_until,created_at,updated_at) VALUES ('clinic','Fixture Clinic','2099','2026','2026');\
+                INSERT INTO users(id,email,password_hash,display_name,created_at,updated_at) VALUES ('actor','actor','x','Fixture Doctor','2026','2026');\
+                INSERT INTO profiles(id,auth_user_id,display_name,created_at,updated_at) VALUES ('actor','actor','Fixture Doctor','2026','2026');\
+                INSERT INTO clinic_members(clinic_id,profile_id,role,created_at,updated_at) VALUES ('clinic','actor','doctor','2026','2026');\
+                INSERT INTO doctors(id,profile_id,created_at,updated_at) VALUES ('doctor','actor','2026','2026');\
+                INSERT INTO patients(id,clinic_id,full_name,created_at,updated_at) VALUES ('patient','clinic','Fixture Patient','2026','2026');\
+                INSERT INTO templates(id,owner_type,owner_id,name,status,created_at,updated_at) VALUES ('parent-template','clinic','clinic','Fixture Template','published','2026','2026');\
+                INSERT INTO devices(id,profile_id,platform,created_at,updated_at) VALUES ('device','actor','web','2026','2026');\
+                INSERT INTO user_mfa(user_id,secret,enabled,created_at,updated_at,last_step) VALUES ('actor','JBSWY3DPEHPK3PXP',1,'2026','2026',0);\
+                INSERT INTO prescriptions(id,patient_id,clinic_id,doctor_id,status,diagnosis,client_id,created_at,updated_at) VALUES ('issued','patient','clinic','doctor','draft','Frozen clinical content','issued','2000-01-01T00:00:00Z','2026');\
+            ").unwrap();
+            diesel::sql_query("INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,status,created_at,updated_at) VALUES ('template','parent-template',1,?,'[]','published','2026','2026')")
+                .bind::<diesel::sql_types::Text, _>(crate::forms::default_document_json())
+                .execute(&mut *conn).unwrap();
+            conn.batch_execute("UPDATE templates SET current_version_id='template' WHERE id='parent-template'; UPDATE prescriptions SET template_version_id='template' WHERE id='issued'").unwrap();
+            diesel::sql_query("INSERT INTO sessions(id,token_hash,user_id,expires_at,created_at,device_id,mfa_pending,mfa_verified) VALUES ('session',?,'actor','2099-01-01T00:00:00Z','2026','device',0,1)")
+                .bind::<diesel::sql_types::Text, _>(crate::auth_server::hash_token("fixture-token"))
+                .execute(&mut *conn).unwrap();
+        }
+        let actor = {
+            let mut conn = pool.get().unwrap();
+            let member = crate::db::find_membership_by_profile(&mut conn, "actor").unwrap();
+            crate::service::ActorContext {
+                user: crate::db::find_user_by_email(&mut conn, "actor").unwrap().unwrap(),
+                session_id: "session".into(),
+                device_id: Some("device".into()),
+                profile: crate::db::find_profile_by_auth_user_id(&mut conn, "actor").unwrap().unwrap(),
+                clinic: crate::db::find_clinic_by_id(&mut conn, "clinic").unwrap(),
+                member,
+                doctor: crate::db::find_doctor_by_profile_id(&mut conn, "actor").unwrap(),
+            }
+        };
+        crate::service::sign_prescription(&pool, &actor, "issued".into(), crate::service::PrescriptionSignInput {
+            expected_revision: 0,
+            acknowledge_warnings: true,
+        }).await.unwrap();
+        let state = crate::auth_server::AppState { pool: pool.clone(), cookie_secure: false, assets: None };
+        let router = crate::api_server::router(state.clone()).merge(crate::pdf_server::router(state));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = reqwest::Client::new();
+        let detail: Value = client.get(format!("{base}/api/prescriptions/issued"))
+            .header(reqwest::header::COOKIE, "persona_session=fixture-token")
+            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+        let number = detail["rxNumber"].as_i64().unwrap();
+        let mut local = SqliteConnection::establish(":memory:").unwrap();
+        crate::desktop_local::initialize_test_db(&mut local);
+        crate::desktop_local::issued_snapshot_tests::seed_render_inputs(&mut local, "actor", "doctor");
+        crate::desktop_local::issued_snapshot_tests::trusted_origin(&mut local);
+        crate::desktop_local::observe_server_draft(&mut local, &detail).unwrap();
+        assert!(crate::desktop_local::offline_pdf_action_input(&mut local, "issued").is_ok());
+        crate::desktop_local::enqueue_outbox(&mut local, "update_patient", "patient", "patient", &json!({"fullName":"Pending"})).unwrap();
+        let outbox = crate::desktop_local::outbox_rows(&mut local).unwrap();
+        assert_eq!(crate::desktop_local::evict_expired(&mut local).unwrap(), 1);
+        assert!(crate::desktop_local::offline_pdf_action_input(&mut local, "issued").is_err());
+        let (bytes, filename) = CACHE.scope(std::cell::RefCell::new(local), async {
+            let miss = crate::desktop_pdf::acquire("issued", None, false).await.unwrap_err();
+            assert!(miss.contains("Conéctate"));
+            let document = ENDPOINT
+                .scope((client, base), crate::desktop_pdf::acquire("issued", None, true))
+                .await
+                .unwrap();
+            CACHE.with(|cache| {
+                let mut local = cache.borrow_mut();
+                assert!(crate::desktop_local::offline_pdf_action_input(&mut local, "issued").is_err());
+                assert_eq!(crate::desktop_local::outbox_rows(&mut local).unwrap(), outbox);
+            });
+            document
+        }).await;
+        assert!(filename.ends_with(".pdf"));
+        let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        let text = pdf.pages.iter().flat_map(|page| page.extract_text(&pdf.resources)).collect::<Vec<_>>().join(" ");
+        assert!(text.contains("Frozen clinical content"));
+        assert!(text.contains(&format!("{number:06}")));
+        let persisted = crate::db::find_prescription_by_id(&mut pool.get().unwrap(), "clinic", "issued").unwrap().unwrap();
+        assert_eq!(persisted.rx_number.map(i64::from), Some(number));
+        server.abort();
+    }
 }

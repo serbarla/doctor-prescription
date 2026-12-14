@@ -98,3 +98,4 @@ server = [
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+quirc = "=0.0.1"

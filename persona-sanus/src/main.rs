@@ -6394,6 +6394,14 @@ fn Prescriptions(status: Option<String>) -> Element {
             navigator.replace(Route::AuthPage {});
             return;
         }
+        #[cfg(all(test, feature = "desktop"))]
+        if let Some(found) = desktop_pdf::tests::list_fixture() {
+            rows.set(found);
+            message.set(String::new());
+            loading.set(false);
+            loaded.set(true);
+            return;
+        }
         let selected_status = status();
         let selected_date = date();
         loading.set(true);
@@ -7651,6 +7659,12 @@ fn PrescriptionPreview(id: String) -> Element {
             return;
         };
         if !current_profile.can_read_prescriptions() {
+            return;
+        }
+        #[cfg(all(test, feature = "desktop"))]
+        if let Some(found) = desktop_pdf::tests::preview_fixture() {
+            preview.set(Some(found));
+            message.set(String::new());
             return;
         }
         let _ = sync();

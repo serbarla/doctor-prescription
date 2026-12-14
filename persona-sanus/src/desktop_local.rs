@@ -3125,6 +3125,9 @@ pub(crate) mod issued_snapshot_tests {
         let mut changed = server;
         changed["issuedSnapshot"]["medications"][0]["name"] = json!("Changed medication");
         assert!(observe_server_draft(&mut conn, &changed).is_err());
+        enqueue_outbox(&mut conn, "update_patient", "patient", "patient", &json!({"fullName": "Pending"})).unwrap();
+        let outbox = outbox_rows(&mut conn).unwrap();
+        assert_eq!(get_prescription(&mut conn, "issued").unwrap().unwrap()["rxNumber"], 100);
         assert_eq!(evict_expired(&mut conn).unwrap(), 0);
         exec(
             &mut conn,
@@ -3134,7 +3137,7 @@ pub(crate) mod issued_snapshot_tests {
         assert_eq!(evict_expired(&mut conn).unwrap(), 1);
         assert!(offline_pdf_action_input(&mut conn, "issued").is_err());
         assert!(issued_snapshot_preview(&mut conn, &row).is_err());
-        assert!(outbox_rows(&mut conn).unwrap().is_empty());
+        assert_eq!(outbox_rows(&mut conn).unwrap(), outbox);
         drop(conn);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(image_path).unwrap();
@@ -4174,6 +4177,79 @@ mod draft_conflict_tests {
     fn remove(path: PathBuf, conn: SqliteConnection) {
         drop(conn);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_pdf_actions_unacknowledged_aged_drafts_remain_renderable_and_unissued() {
+        for status in ["pending", "failed"] {
+            let (path, mut conn, _) = fixture();
+            edit(&mut conn, "draft", "Offline diagnosis");
+            if status == "failed" {
+                let row = outbox_rows(&mut conn).unwrap().remove(0);
+                mark_outbox_failed(&mut conn, row["id"].as_str().unwrap(), "Offline failure")
+                    .unwrap();
+            }
+            exec(
+                &mut conn,
+                "UPDATE prescriptions SET created_at = '2000-01-01T00:00:00Z', synced_at = '2000-01-01T00:00:00Z' WHERE id = 'draft'",
+            )
+            .unwrap();
+            let outbox = outbox_rows(&mut conn).unwrap();
+            assert_eq!(outbox[0]["status"], status);
+            assert!(has_unacknowledged_draft_changes(&mut conn, "draft").unwrap());
+            assert_eq!(evict_expired(&mut conn).unwrap(), 0);
+            drop(conn);
+            let mut conn = SqliteConnection::establish(&path.to_string_lossy()).unwrap();
+            assert_eq!(evict_expired(&mut conn).unwrap(), 0);
+            let draft = get_prescription(&mut conn, "draft").unwrap().unwrap();
+            assert_eq!(draft["status"], "draft");
+            assert_eq!(draft["diagnosis"], "Offline diagnosis");
+            assert!(draft["rxNumber"].is_null());
+            assert!(draft["signedAt"].is_null());
+            assert!(draft["issuedSnapshot"].is_null());
+            assert!(draft["verification"].is_null());
+            assert!(offline_pdf_action_input(&mut conn, "draft").is_err());
+            let profile = crate::api::Me {
+                profile: crate::api::ProfileSummary {
+                    id: "actor".into(),
+                    display_name: "Fixture Doctor".into(),
+                    status: "active".into(),
+                },
+                clinic: None,
+                role: Some("doctor".into()),
+                doctor: None,
+            };
+            let preview = crate::build_local_preview(&mut conn, "draft", &profile)
+                .unwrap()
+                .unwrap();
+            assert_eq!(preview.status, "draft");
+            assert!(preview.rx_number.is_none());
+            assert!(preview.verification_code.is_none());
+            assert!(preview.issued_at.is_empty());
+            assert!(preview.qr_data_url.is_none());
+            assert!(preview.variables.iter().any(|variable| variable.value == "Offline diagnosis"));
+            assert_eq!(preview.medications[0].name, "First");
+            let input = crate::pdf::PdfInput {
+                doc_json: preview.doc_json,
+                values: preview.variables.into_iter().map(|variable| (variable.key, variable.value)).collect(),
+                medications: preview.medications,
+                assets: Vec::new(),
+                margin_mm: preview.margin_mm,
+                rx_number: None,
+                issued_at: None,
+                mode: crate::pdf::RenderMode::Draft,
+                title: "Borrador-receta".to_owned(),
+            };
+            assert!(crate::pdf::render(&input).unwrap().starts_with(b"%PDF-"));
+            assert_eq!(outbox_rows(&mut conn).unwrap(), outbox);
+            let after = get_prescription(&mut conn, "draft").unwrap().unwrap();
+            assert_eq!(after["status"], "draft");
+            assert!(after["rxNumber"].is_null());
+            assert!(after["signedAt"].is_null());
+            assert!(after["issuedSnapshot"].is_null());
+            assert!(after["verification"].is_null());
+            remove(path, conn);
+        }
     }
 
     #[test]

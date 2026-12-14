@@ -853,6 +853,133 @@ mod tests {
     }
 
     #[test]
+    fn offline_pdf_actions_invalid_document_and_required_image_fail_visibly() {
+        let mut document = parse_document(&crate::forms::default_document_json()).unwrap();
+        document.letterhead.logo_asset_id = Some("pinned-logo".into());
+        let mut issued = input(&document, RenderMode::Final {
+            code: "AAAA-BBBB-CCCC-DDDD".into(),
+            verify_url: "https://example.test/verify/AAAA-BBBB-CCCC-DDDD".into(),
+        });
+        assert_eq!(render(&issued).unwrap_err(), "Falta una imagen requerida de la plantilla.");
+        issued.assets.push(("pinned-logo".into(), b"not an image".to_vec()));
+        assert_eq!(render(&issued).unwrap_err(), "No se pudo leer una imagen requerida de la plantilla.");
+        issued.doc_json = "not a document".into();
+        assert_eq!(render(&issued).unwrap_err(), "No se pudo leer la plantilla del documento.");
+    }
+
+    #[test]
+    fn offline_pdf_actions_issued_pdf_decodes_verification_url_independently() {
+        let document = parse_document(&crate::forms::default_document_json()).unwrap();
+        let code = "17B7-C512-6286-493F";
+        for origin in ["http://localhost:8091", "http://127.0.0.1:8092", "https://example.test"] {
+            let url = format!("{origin}/verify/{code}");
+            let issued = input(&document, RenderMode::Final {
+                code: code.into(),
+                verify_url: url.clone(),
+            });
+            let bytes = render(&issued).unwrap();
+            let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+            let mut payloads = Vec::new();
+            for (id, object) in &pdf.resources.xobjects.map {
+                if !pdf.pages.iter().flat_map(|page| &page.ops)
+                    .any(|op| matches!(op, Op::UseXobject { id: used, .. } if used == id)) {
+                    continue;
+                }
+                let printpdf::XObject::External(image) = object else { continue };
+                let Some(printpdf::DictItem::Int(width)) = image.stream.dict.get("Width") else { continue };
+                let Some(printpdf::DictItem::Int(height)) = image.stream.dict.get("Height") else { continue };
+                if image.stream.dict.get("BitsPerComponent") != Some(&printpdf::DictItem::Int(1)) {
+                    continue;
+                }
+                let (width, height) = (*width as usize, *height as usize);
+                let packed = image.stream.decompressed_content();
+                let stride = width.div_ceil(8);
+                assert_eq!(packed.len(), stride * height);
+                let pixels: Vec<u8> = (0..height).flat_map(|y| {
+                    let packed = &packed;
+                    (0..width).map(move |x| if packed[y * stride + x / 8] & (0x80 >> (x % 8)) != 0 { 255 } else { 0 })
+                }).collect();
+                let mut decoder = quirc::QrCoder::new().unwrap();
+                for result in decoder.codes(&pixels, width as u32, height as u32).unwrap() {
+                    payloads.push(result.unwrap().payload);
+                }
+            }
+            assert_eq!(payloads, vec![url.into_bytes()]);
+        }
+    }
+
+    #[test]
+    fn offline_pdf_actions_issued_pdf_preserves_snapshot_content_and_qr() {
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/golden-a4.json")).unwrap();
+        let mut document = parse_document(&fixture["doc_json"].to_string()).unwrap();
+        document.letterhead.logo_asset_id = Some("pinned-logo".into());
+        document.images.push(ImageSlot {
+            asset_id: Some("pinned-image".into()),
+            caption: "Imagen fijada".into(),
+        });
+        let code = "17B7-C512-6286-493F";
+        let url = format!("https://example.test/verify/{code}");
+        let mut issued = input(&document, RenderMode::Final {
+            code: code.into(),
+            verify_url: url.clone(),
+        });
+        issued.values = fixture["variables"].as_object().unwrap().iter()
+            .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
+            .collect();
+        issued.values.iter_mut().find(|(key, _)| key == "patient.name").unwrap().1 =
+            "Paciente sintético".into();
+        issued.medications = serde_json::from_value(fixture["medications"].clone()).unwrap();
+        issued.rx_number = Some(1);
+        issued.issued_at = Some("12-11-2026 19:15".into());
+        let decode = |data| base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+        issued.assets = vec![
+            ("pinned-logo".into(), decode(SYNTHETIC_PNG)),
+            ("pinned-image".into(), decode(SYNTHETIC_JPEG)),
+        ];
+        let bytes = render(&issued).unwrap();
+        let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        let text = pdf.pages.iter()
+            .flat_map(|page| page.extract_text(&pdf.resources))
+            .collect::<Vec<_>>().join(" ");
+        for expected in [
+            "Paciente sintético",
+            "Diagnóstico de prueba", "400 mg", "500 mg", "Imagen fijada",
+            "000001", "12-11-2026 19:15", code,
+        ] {
+            assert!(text.contains(expected), "missing {expected}");
+        }
+        assert!(text.find("Ibuprofeno").unwrap() < text.find("Paracetamol").unwrap());
+        assert!(!text.contains("BORRADOR — NO EMITIDO"));
+
+        let used = |id| pdf.pages.iter().flat_map(|page| &page.ops)
+            .any(|op| matches!(op, Op::UseXobject { id: used_id, .. } if used_id == id));
+        for (_, asset) in &issued.assets {
+            let expected = RawImage::decode_from_bytes(asset, &mut Vec::new()).unwrap();
+            assert!(pdf.resources.xobjects.map.iter().any(|(id, object)| {
+                used(id) && matches!(object, printpdf::XObject::Image(image)
+                    if image.width == expected.width && image.height == expected.height
+                        && image.pixels == expected.pixels)
+            }), "pinned image pixels missing from PDF");
+        }
+        let symbol = Encoder::new(ErrorCorrection::Medium).encode_text(&url).unwrap();
+        let expected_png = Renderer::new(&symbol, 512).to_png_vec().unwrap();
+        let expected = RawImage::decode_from_bytes(&expected_png, &mut Vec::new()).unwrap();
+        let printpdf::RawImageData::U8(pixels) = expected.pixels else { panic!("unexpected QR pixels") };
+        let packed: Vec<u8> = pixels.chunks(expected.width).flat_map(|row| {
+            row.chunks(8).map(|chunk| chunk.iter().enumerate().fold(0u8, |bits, (i, pixel)| {
+                bits | (u8::from(*pixel != 0) << (7 - i))
+            }))
+        }).collect();
+        assert!(pdf.resources.xobjects.map.iter().any(|(id, object)| {
+            used(id) && matches!(object, printpdf::XObject::External(image)
+                if image.stream.dict.get("Width") == Some(&printpdf::DictItem::Int(expected.width as i64))
+                    && image.stream.dict.get("Height") == Some(&printpdf::DictItem::Int(expected.height as i64))
+                    && image.stream.decompressed_content() == packed)
+        }), "verification QR pixels missing from PDF");
+    }
+
+    #[test]
     fn offline_pdf_actions_online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets(
     ) {
         use crate::forms::{Orientation, Panel, Section};

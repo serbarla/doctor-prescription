@@ -4962,6 +4962,7 @@ dependencies = [
  "objc2-pdf-kit",
  "printpdf",
  "qrcode-generator",
+ "quirc",
  "reqwest",
  "rfd",
  "serde",
@@ -5512,6 +5513,15 @@ dependencies = [
  "socket2",
  "tracing",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "quirc"
+version = "0.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "48bd40224ce46642eeac27276a8181663bb2c7e42f3b4fb1196969de4af3558a"
+dependencies = [
+ "cc",
 ]
 
 [[package]]

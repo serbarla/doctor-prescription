@@ -284,6 +284,8 @@ diesel::table! {
         purpose -> Text,
         expires_at -> Text,
         created_at -> Text,
+        session_id -> Nullable<Text>,
+        setup_secret -> Nullable<Text>,
     }
 }
 

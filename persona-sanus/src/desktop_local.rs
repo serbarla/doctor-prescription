@@ -561,102 +561,147 @@ pub fn save_local_session(
     user: &Value,
     profile: Option<&Value>,
     expires_at: &str,
+    assurance: &str,
 ) -> Result<(), String> {
-    let mut conn = open_local_db()?;
-    immediate(&mut conn, |conn| {
+    save_local_session_in(&mut open_local_db()?, token, user, profile, expires_at, assurance)
+}
+
+pub(crate) fn save_local_session_in(
+    conn: &mut SqliteConnection,
+    token: &str,
+    user: &Value,
+    profile: Option<&Value>,
+    expires_at: &str,
+    assurance: &str,
+) -> Result<(), String> {
+    if token.is_empty() || session_user_id(user).is_none() || !unexpired(expires_at) {
+        return Err("Sesión local inválida.".to_owned());
+    }
+    let proof = assurance_proof(assurance, token).ok_or("Sesión local inválida.")?;
+    immediate(conn, |conn| {
         set_meta(conn, "session_token", token)?;
-        set_session_profile(conn, token, user, profile)?;
-        set_meta(conn, "session_expires_at", expires_at)
+        set_meta(conn, "session_user", &user.to_string())?;
+        set_session_profile(conn, profile)?;
+        set_meta(conn, "session_expires_at", expires_at)?;
+        set_meta(conn, "session_assurance", &proof)?;
+        delete_meta(conn, "session_mfa_verified")
     })
 }
 
-fn set_session_profile(
+fn assurance_proof(assurance: &str, token: &str) -> Option<String> {
+    matches!(assurance, "password_only" | "mfa_verified")
+        .then(|| format!("{assurance}:{:x}", Sha256::digest(token.as_bytes())))
+}
+
+fn session_user_id(user: &Value) -> Option<&str> {
+    user["id"].as_str().filter(|id| !id.is_empty())
+}
+
+fn unexpired(expires_at: &str) -> bool {
+    DateTime::parse_from_rfc3339(expires_at).is_ok_and(|when| when > Utc::now())
+}
+
+fn set_session_profile(conn: &mut SqliteConnection, profile: Option<&Value>) -> Result<(), String> {
+    match profile {
+        Some(profile) => set_meta(conn, "session_profile", &profile.to_string()),
+        None => delete_meta(conn, "session_profile"),
+    }
+}
+
+pub fn refresh_local_session(
+    token: &str,
+    user: &Value,
+    profile: Option<&Value>,
+) -> Result<(), String> {
+    refresh_local_session_in(&mut open_local_db()?, token, user, profile)
+}
+
+pub(crate) fn refresh_local_session_in(
     conn: &mut SqliteConnection,
     token: &str,
     user: &Value,
     profile: Option<&Value>,
 ) -> Result<(), String> {
-    set_meta(conn, "session_user", &user.to_string())?;
-    if let Some(profile) = profile {
-        set_meta(conn, "session_profile", &profile.to_string())?;
-    } else {
-        delete_meta(conn, "session_profile")?;
-    }
-    if profile
-        .and_then(|profile| profile.get("role"))
-        .and_then(Value::as_str)
-        .is_some_and(|role| matches!(role, "doctor" | "administrator"))
-    {
-        set_meta(
-            conn,
-            "session_mfa_verified",
-            &hex::encode(Sha256::digest(token.as_bytes())),
-        )
-    } else {
-        delete_meta(conn, "session_mfa_verified")
+    immediate(conn, |conn| {
+        let saved = get_meta(conn, "session_user")?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+        if read_local_session_token_in(conn)?.as_deref() != Some(token)
+            || session_user_id(user).is_none()
+            || saved.as_ref().and_then(session_user_id) != session_user_id(user)
+        {
+            return Err("La sesión cambió durante la sincronización.".to_owned());
+        }
+        set_session_profile(conn, profile)
+    })
+}
+
+pub fn read_local_session_token() -> Option<String> {
+    read_local_session_token_in(&mut open_local_db().ok()?).ok().flatten()
+}
+
+pub(crate) fn read_local_session_token_in(conn: &mut SqliteConnection) -> Result<Option<String>, String> {
+    Ok(get_meta(conn, "session_token")?.filter(|token| !token.is_empty()))
+}
+
+pub fn load_local_session() -> Option<LocalSession> {
+    load_local_session_in(&mut open_local_db().ok()?).ok().flatten()
+}
+
+#[derive(QueryableByName)]
+struct SessionRow {
+    #[diesel(sql_type = Nullable<Text>)]
+    token: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    user_json: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    profile_json: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    expires_at: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    proof: Option<String>,
+}
+
+pub(crate) fn load_local_session_in(
+    conn: &mut SqliteConnection,
+) -> Result<Option<LocalSession>, String> {
+    let row = diesel::sql_query(
+        "SELECT (SELECT value FROM sync_meta WHERE key = 'session_token') AS token, \
+                (SELECT value FROM sync_meta WHERE key = 'session_user') AS user_json, \
+                (SELECT value FROM sync_meta WHERE key = 'session_profile') AS profile_json, \
+                (SELECT value FROM sync_meta WHERE key = 'session_expires_at') AS expires_at, \
+                (SELECT value FROM sync_meta WHERE key = 'session_assurance') AS proof",
+    )
+    .get_result::<SessionRow>(conn)
+    .map_err(|error| error.to_string())?;
+    Ok((|| {
+        let token = row.token.filter(|token| !token.is_empty())?;
+        if !row.expires_at.as_deref().is_some_and(unexpired) {
+            return None;
+        }
+        let proof = row.proof?;
+        let (assurance, _) = proof.split_once(':')?;
+        if assurance_proof(assurance, &token)? != proof {
+            return None;
+        }
+        let user = serde_json::from_str(row.user_json.as_deref()?).ok()?;
+        session_user_id(&user)?;
+        let profile = row.profile_json.as_deref().and_then(|s| serde_json::from_str(s).ok());
+        Some(LocalSession { token, user, profile })
+    })())
+}
+
+pub fn clear_local_session() {
+    if let Ok(mut conn) = open_local_db() {
+        let _ = clear_local_session_in(&mut conn);
     }
 }
 
-pub fn refresh_local_session(user: &Value, profile: Option<&Value>) -> Result<(), String> {
-    let mut conn = open_local_db()?;
-    immediate(&mut conn, |conn| {
-        let token = get_meta(conn, "session_token")?.ok_or("Sesión local no disponible.")?;
-        let saved = get_meta(conn, "session_user")?
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .ok_or("Sesión local no disponible.")?;
-        if saved["id"] != user["id"] {
-            return Err("La sesión cambió durante la sincronización.".to_owned());
-        }
-        set_session_profile(conn, &token, user, profile)
-    })
-}
-pub fn load_local_session() -> Option<LocalSession> {
-    let mut conn = open_local_db().ok()?;
-    let token = get_meta(&mut conn, "session_token").ok().flatten()?;
-    let user_raw = get_meta(&mut conn, "session_user").ok().flatten()?;
-    let user: Value = serde_json::from_str(&user_raw).ok()?;
-    let profile: Option<Value> = get_meta(&mut conn, "session_profile")
-        .ok()
-        .flatten()
-        .and_then(|raw| serde_json::from_str(&raw).ok());
-    let expires_at = get_meta(&mut conn, "session_expires_at")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    if token.is_empty()
-        || chrono::DateTime::parse_from_rfc3339(&expires_at)
-            .map(|when| when.timestamp() <= Utc::now().timestamp())
-            .unwrap_or(true)
-    {
-        return None;
-    }
-    if profile
-        .as_ref()
-        .and_then(|profile| profile.get("role"))
-        .and_then(Value::as_str)
-        .is_some_and(|role| matches!(role, "doctor" | "administrator"))
-        && get_meta(&mut conn, "session_mfa_verified")
-            .ok()
-            .flatten()
-            .as_deref()
-            != Some(hex::encode(Sha256::digest(token.as_bytes())).as_str())
-    {
-        return None;
-    }
-    Some(LocalSession {
-        token,
-        user,
-        profile,
-    })
-}
-pub fn clear_local_session() {
-    if let Ok(mut conn) = open_local_db() {
-        let _ = exec(
-            &mut conn,
-            "DELETE FROM sync_meta WHERE key IN ('session_token', 'session_user', \
-             'session_profile', 'session_expires_at', 'session_mfa_verified')",
-        );
-    }
+pub(crate) fn clear_local_session_in(conn: &mut SqliteConnection) -> Result<(), String> {
+    exec(
+        conn,
+        "DELETE FROM sync_meta WHERE key IN ('session_token', 'session_user', 'session_profile', \
+         'session_expires_at', 'session_assurance', 'session_mfa_verified')",
+    )
 }
 fn delete_meta(conn: &mut SqliteConnection, key: &str) -> Result<(), String> {
     diesel::sql_query("DELETE FROM sync_meta WHERE key = :key")
@@ -1108,58 +1153,39 @@ pub fn list_template_versions(
 }
 
 fn local_identity(conn: &mut SqliteConnection) -> Result<Option<Value>, String> {
-    if get_meta(conn, "session_token")?
-        .filter(|s| !s.is_empty())
-        .is_none()
-        || get_meta(conn, "session_user")?
-            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            .and_then(|u| u.get("id").and_then(Value::as_str).map(str::to_owned))
-            .filter(|s| !s.is_empty())
-            .is_none()
-    {
-        return Ok(None);
-    }
-    let expires = get_meta(conn, "session_expires_at")?.unwrap_or_default();
-    if expires.is_empty()
-        || DateTime::parse_from_rfc3339(&expires)
-            .map(|v| v.timestamp() <= Utc::now().timestamp())
-            .unwrap_or(true)
-    {
-        return Ok(None);
-    }
-    let identity = get_meta(conn, "session_profile")?
-        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
-    Ok(identity.filter(|profile| {
-        let clinic = profile.pointer("/clinic/id").and_then(Value::as_str);
-        clinic.is_some_and(|id| !id.is_empty())
-            && profile
-                .pointer("/profile/id")
-                .and_then(Value::as_str)
-                .is_some_and(|id| !id.is_empty())
-            && profile
-                .pointer("/profile/status")
-                .is_none_or(|status| status == "active")
-            && profile.get("practices").is_none_or(|practices| {
-                practices
-                    .as_array()
-                    .is_some_and(|rows| rows.iter().any(|row| row["id"].as_str() == clinic))
-            })
-            && matches!(
-                profile["role"].as_str(),
-                Some("doctor" | "nursing" | "secretary" | "administrator")
-            )
-    }))
+    Ok(load_local_session_in(conn)?
+        .and_then(|session| session.profile)
+        .filter(valid_session_profile))
+}
+
+fn valid_session_profile(profile: &Value) -> bool {
+    let clinic = profile.pointer("/clinic/id").and_then(Value::as_str);
+    clinic.is_some_and(|id| !id.is_empty())
+        && profile
+            .pointer("/profile/id")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !id.is_empty())
+        && profile
+            .pointer("/profile/status")
+            .is_none_or(|status| status == "active")
+        && profile.get("practices").is_none_or(|practices| {
+            practices
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|row| row["id"].as_str() == clinic))
+        })
+        && matches!(
+            profile["role"].as_str(),
+            Some("doctor" | "nursing" | "secretary" | "administrator")
+        )
 }
 
 fn local_scope(conn: &mut SqliteConnection) -> Result<Option<String>, String> {
-    let Some(identity) = local_identity(conn)? else {
+    let Some(LocalSession { user, profile: Some(identity), .. }) = load_local_session_in(conn)? else {
         return Ok(None);
     };
-    let Some(user) =
-        get_meta(conn, "session_user")?.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-    else {
+    if !valid_session_profile(&identity) {
         return Ok(None);
-    };
+    }
     Ok(Some(
         json!([
             user.get("id"),
@@ -1362,9 +1388,7 @@ fn read_pinned_image(
     .ok_or(missing)?;
     let bytes = std::fs::read(path.value).map_err(|_| missing)?;
     if hex::encode(Sha256::digest(&bytes)) != asset.sha256 {
-        return Err(
-            "La imagen fijada no coincide con la emisión. Descárgala de nuevo.".to_owned(),
-        );
+        return Err("La imagen fijada no coincide con la emisión. Descárgala de nuevo.".to_owned());
     }
     Ok(bytes)
 }
@@ -3348,15 +3372,12 @@ pub(crate) mod issued_snapshot_tests {
     use super::*;
 
     pub(crate) fn seed_render_inputs(conn: &mut SqliteConnection, actor: &str, doctor: &str) {
-        set_meta(conn, "session_token", "fixture-token").unwrap();
-        set_meta(conn, "session_expires_at", "2099-01-01T00:00:00Z").unwrap();
-        set_meta(conn, "session_user", &json!({"id": actor}).to_string()).unwrap();
-        set_meta(conn, "session_profile", &json!({
+        save_local_session_in(conn, "fixture-token", &json!({"id": actor}), Some(&json!({
             "profile": {"id": actor, "displayName": "Fixture Doctor", "status": "active"},
             "role": "doctor", "doctor": {"id": doctor, "specialty": "Fixture specialty",
                 "licenseNo": "FIXTURE", "nationalId": "fixture-doctor", "phone": "fixture-phone", "email": "fixture@example.invalid"},
             "clinic": {"id": "clinic", "name": "Fixture Clinic", "timezone": "America/Guayaquil"}
-        }).to_string()).unwrap();
+        })), "2099-01-01T00:00:00Z", "password_only").unwrap();
         cache_clinic(conn, &json!({
             "id": "clinic", "name": "Fixture Clinic", "address": "Fixture Address", "phone": "Fixture Phone",
             "timezone": "America/Guayaquil", "retention_days": 30,
@@ -3471,8 +3492,10 @@ pub(crate) mod issued_snapshot_tests {
         assert!(offline_pdf_action_input(&mut conn, "issued").is_err());
         let missing = uncached_issued_assets(&mut conn, &row).unwrap();
         assert!(cache_issued_preview_images(&mut conn, &missing, &[], &image_dir).is_err());
-        assert!(cache_issued_preview_images(&mut conn, &missing, &[source(b"wrong")], &image_dir)
-            .is_err());
+        assert!(
+            cache_issued_preview_images(&mut conn, &missing, &[source(b"wrong")], &image_dir)
+                .is_err()
+        );
         let sources = [source(&image)];
         cache_issued_preview_images(&mut conn, &missing, &sources, &image_dir).unwrap();
         let image_path = image_dir.join("pinned-logo.bin");
@@ -3545,9 +3568,19 @@ pub(crate) mod issued_snapshot_tests {
         let mut changed = server;
         changed["issuedSnapshot"]["medications"][0]["name"] = json!("Changed medication");
         assert!(observe_server_draft(&mut conn, &changed).is_err());
-        enqueue_outbox(&mut conn, "update_patient", "patient", "patient", &json!({"fullName": "Pending"})).unwrap();
+        enqueue_outbox(
+            &mut conn,
+            "update_patient",
+            "patient",
+            "patient",
+            &json!({"fullName": "Pending"}),
+        )
+        .unwrap();
         let outbox = outbox_rows(&mut conn).unwrap();
-        assert_eq!(get_prescription(&mut conn, "issued").unwrap().unwrap()["rxNumber"], 100);
+        assert_eq!(
+            get_prescription(&mut conn, "issued").unwrap().unwrap()["rxNumber"],
+            100
+        );
         assert_eq!(evict_expired(&mut conn).unwrap(), 0);
         exec(
             &mut conn,
@@ -4673,11 +4706,18 @@ mod draft_conflict_tests {
             assert!(preview.verification_code.is_none());
             assert!(preview.issued_at.is_empty());
             assert!(preview.qr_data_url.is_none());
-            assert!(preview.variables.iter().any(|variable| variable.value == "Offline diagnosis"));
+            assert!(preview
+                .variables
+                .iter()
+                .any(|variable| variable.value == "Offline diagnosis"));
             assert_eq!(preview.medications[0].name, "First");
             let input = crate::pdf::PdfInput {
                 doc_json: preview.doc_json,
-                values: preview.variables.into_iter().map(|variable| (variable.key, variable.value)).collect(),
+                values: preview
+                    .variables
+                    .into_iter()
+                    .map(|variable| (variable.key, variable.value))
+                    .collect(),
                 medications: preview.medications,
                 assets: Vec::new(),
                 margin_mm: preview.margin_mm,

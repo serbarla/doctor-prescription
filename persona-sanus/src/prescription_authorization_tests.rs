@@ -732,6 +732,51 @@ async fn pdf_fidelity_missing_pinned_image_is_an_authorized_http_error() {
 }
 
 #[tokio::test]
+async fn pdf_fidelity_incomplete_issued_variables_fail_before_delivery() {
+    let pool = fixture().await;
+    let mut snapshot =
+        service::prescription_document(&pool, &actor(&pool, "a"), "signed-a".into(), false)
+            .await
+            .unwrap()
+            .issued_snapshot
+            .unwrap();
+    pool.get()
+        .unwrap()
+        .batch_execute("DROP TRIGGER prescriptions_issued_snapshot_immutable")
+        .unwrap();
+    let (base, server) = router_fixture(&pool).await;
+    snapshot
+        .variables
+        .iter_mut()
+        .find(|(key, _)| key == "patient.name")
+        .unwrap()
+        .1
+        .clear();
+    for empty in [false, true] {
+        if empty {
+            snapshot.variables.clear();
+        }
+        diesel::sql_query("UPDATE prescriptions SET issued_snapshot = ? WHERE id = 'signed-a'")
+            .bind::<diesel::sql_types::Text, _>(serde_json::to_string(&snapshot).unwrap())
+            .execute(&mut *pool.get().unwrap())
+            .unwrap();
+        for suffix in ["pdf", "preview"] {
+            let (status, body) = request(
+                &base,
+                "a",
+                reqwest::Method::GET,
+                &format!("/api/prescriptions/signed-a/{suffix}"),
+                None,
+            )
+            .await;
+            assert_eq!(status, reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+            assert!(String::from_utf8(body).unwrap().contains("incompleto"));
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn pdf_fidelity_overlong_verification_returns_http_errors() {
     let pool = fixture().await;
     diesel::sql_query("UPDATE verification_codes SET code = ? WHERE prescription_id = 'signed-a'")
@@ -781,7 +826,8 @@ async fn pdf_fidelity_authorized_download_keeps_issued_content_after_publication
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        let pdf =
+            printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
         pdf.pages
             .iter()
             .flat_map(|page| page.extract_text(&pdf.resources))

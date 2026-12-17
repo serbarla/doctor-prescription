@@ -361,12 +361,16 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
         payload_a, payload_b = make_draft(id_a), make_draft(id_b)
         token = session_token(doctor_jar)
         status, session = probe_mod.get_json(base, "/api/auth/get-session", doctor_jar)
-        user_json = (session.get("user") if isinstance(session.get("user"), dict) else None) or {
-            "id": (me.get("profile") or {}).get("id", doctor_email),
-            "email": doctor_email,
-            "name": "Probe Reconnect Doctor",
-        }
-        checks["session"] = status == 200 and bool(token)
+        user_json = (session or {}).get("user")
+        session_meta = (session or {}).get("session") or {}
+        assurance = session_meta.get("assurance")
+        expires_at = session_meta.get("expiresAt")
+        checks["session"] = (
+            status == 200 and bool(token) and isinstance(user_json, dict)
+            and assurance in ("password_only", "mfa_verified") and bool(expires_at)
+        )
+        if not checks["session"]:
+            return {"ok": False, "checks": checks, "error": "missing server session assurance", **verdict_extra}
 
         local_db = os.path.join(data_dir, "desktop-local.sqlite")
         gui = launch_gui(binary, base, data_dir, home, app_dir)
@@ -410,10 +414,10 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
             local_db,
             {
                 "session_token": token,
-                "session_mfa_verified": hashlib.sha256(token.encode()).hexdigest(),
+                "session_assurance": f"{assurance}:{hashlib.sha256(token.encode()).hexdigest()}",
                 "session_user": json.dumps(user_json),
                 "session_profile": json.dumps(me),
-                "session_expires_at": rfc3339(time.time() + 30 * 86400),
+                "session_expires_at": expires_at,
             },
             rows, (payload_a, payload_b), edit, item,
         )

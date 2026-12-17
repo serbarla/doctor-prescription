@@ -2,6 +2,9 @@ use crate::desktop_local as local;
 use diesel::prelude::*;
 use diesel::sqlite::SqliteConnection;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const EXPIRES: &str = "2099-01-01T00:00:00Z";
 
 fn database() -> SqliteConnection {
     let mut conn = SqliteConnection::establish(":memory:").unwrap();
@@ -16,19 +19,114 @@ fn identity(
     doctor: Option<&str>,
     clinic: &str,
 ) {
-    local::set_meta(conn, "session_token", "token").unwrap();
-    local::set_meta(conn, "session_expires_at", "2099-01-01T00:00:00Z").unwrap();
-    local::set_meta(conn, "session_user", &json!({"id": user}).to_string()).unwrap();
-    local::set_meta(
+    local::save_local_session_in(
         conn,
-        "session_profile",
-        &json!({
-            "profile": {"id": user}, "role": role, "clinic": {"id": clinic},
-            "doctor": doctor.map(|id| json!({"id": id}))
-        })
-        .to_string(),
+        "token",
+        &json!({"id": user}),
+        Some(&profile(user, role, doctor, clinic)),
+        EXPIRES,
+        "password_only",
     )
     .unwrap();
+}
+
+fn profile(user: &str, role: &str, doctor: Option<&str>, clinic: &str) -> Value {
+    json!({
+        "profile": {"id": user}, "role": role, "clinic": {"id": clinic},
+        "doctor": doctor.map(|id| json!({"id": id}))
+    })
+}
+
+#[test]
+fn offline_assurance_requires_a_known_server_state_for_the_cached_token() {
+    let mut conn = database();
+    let user = json!({"id": "actor"});
+    for role in ["doctor", "administrator", "nursing", "secretary"] {
+        let practice = profile("actor", role, Some("doctor"), "clinic");
+        for assurance in ["password_only", "mfa_verified"] {
+            local::save_local_session_in(&mut conn, "token", &user, Some(&practice), EXPIRES, assurance)
+                .unwrap();
+            assert_eq!(
+                local::load_local_session_in(&mut conn).unwrap().unwrap().profile,
+                Some(practice.clone())
+            );
+            local::set_meta(&mut conn, "session_token", "other-token").unwrap();
+            assert!(local::load_local_session_in(&mut conn).unwrap().is_none());
+        }
+    }
+
+    for expiry in ["", "invalid", "2000-01-01T00:00:00Z"] {
+        local::save_local_session_in(&mut conn, "token", &user, None, EXPIRES, "password_only")
+            .unwrap();
+        local::set_meta(&mut conn, "session_expires_at", expiry).unwrap();
+        assert!(local::load_local_session_in(&mut conn).unwrap().is_none());
+    }
+
+    local::set_meta(&mut conn, "session_expires_at", EXPIRES).unwrap();
+    local::set_meta(
+        &mut conn,
+        "session_assurance",
+        &format!("unknown:{:x}", Sha256::digest(b"token")),
+    )
+    .unwrap();
+    assert!(local::load_local_session_in(&mut conn).unwrap().is_none());
+    assert!(local::save_local_session_in(&mut conn, "token", &user, None, EXPIRES, "unknown").is_err());
+}
+
+#[test]
+fn legacy_token_can_be_revalidated_online_but_cannot_authorize_offline_work() {
+    let mut conn = database();
+    let user = json!({"id": "actor"});
+    let practice = profile("actor", "doctor", Some("doctor"), "clinic");
+    identity(&mut conn, "actor", "doctor", Some("doctor"), "clinic");
+    creation_inputs(&mut conn);
+    let created = local::create_local_prescription(
+        &mut conn, "patient", "template", "clinic", Some("doctor"), "pending", "", "", "actor",
+    )
+    .unwrap();
+    let pending = local::pending_outbox_rows(&mut conn).unwrap();
+
+    diesel::sql_query("DELETE FROM sync_meta WHERE key = 'session_assurance'")
+        .execute(&mut conn)
+        .unwrap();
+    local::set_meta(&mut conn, "session_mfa_verified", &format!("{:x}", Sha256::digest(b"token")))
+        .unwrap();
+    assert_eq!(
+        local::read_local_session_token_in(&mut conn).unwrap().as_deref(),
+        Some("token")
+    );
+    assert!(local::load_local_session_in(&mut conn).unwrap().is_none());
+    assert!(local::get_prescription(&mut conn, &created.id).unwrap().is_none());
+    assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
+    assert!(local::update_local_prescription(
+        &mut conn, &created.id, "denied", "", "", None, "", "", "actor"
+    ).is_err());
+
+    local::refresh_local_session_in(&mut conn, "token", &user, Some(&practice)).unwrap();
+    assert!(local::load_local_session_in(&mut conn).unwrap().is_none());
+
+    local::clear_local_session_in(&mut conn).unwrap();
+    assert!(local::read_local_session_token_in(&mut conn).unwrap().is_none());
+    assert!(local::get_meta(&mut conn, "session_mfa_verified").unwrap().is_none());
+    assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
+
+    local::save_local_session_in(&mut conn, "rotated", &user, Some(&practice), EXPIRES, "mfa_verified")
+        .unwrap();
+    let switched = profile("actor", "administrator", None, "other");
+    assert!(local::refresh_local_session_in(&mut conn, "token", &user, Some(&switched)).is_err());
+    assert!(local::refresh_local_session_in(
+        &mut conn, "rotated", &json!({"id": "other"}), Some(&switched)
+    ).is_err());
+    assert_eq!(local::pending_outbox_rows(&mut conn).unwrap(), pending);
+    local::refresh_local_session_in(&mut conn, "rotated", &user, Some(&switched)).unwrap();
+    assert_eq!(local::load_local_session_in(&mut conn).unwrap().unwrap().profile, Some(switched));
+    assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
+    local::refresh_local_session_in(&mut conn, "rotated", &user, Some(&practice)).unwrap();
+    assert_eq!(
+        local::get_prescription(&mut conn, &created.id).unwrap().unwrap()["diagnosis"],
+        "pending"
+    );
+    assert_eq!(local::pending_outbox_rows(&mut conn).unwrap(), pending);
 }
 
 fn prescription(id: &str, clinic: &str, doctor: Option<&str>, status: &str) -> Value {
@@ -787,7 +885,11 @@ fn pdf_fidelity_online_first_prescriptions_cached_issued_pdf_preserves_authorize
         assert!(text.contains(expected), "missing {expected}");
     }
     if let Some(directory) = std::env::var_os("PDF_FIDELITY_OUTPUT_DIR") {
-        std::fs::write(std::path::Path::new(&directory).join("cached-issued.pdf"), bytes).unwrap();
+        std::fs::write(
+            std::path::Path::new(&directory).join("cached-issued.pdf"),
+            bytes,
+        )
+        .unwrap();
     }
     identity(&mut conn, "doctor-b", "doctor", Some("b"), "clinic");
     assert!(local::offline_pdf_action_input(&mut conn, "issued").is_err());
@@ -797,7 +899,33 @@ fn pdf_fidelity_online_first_prescriptions_cached_issued_pdf_preserves_authorize
 }
 
 #[test]
-fn pdf_fidelity_online_first_prescriptions_missing_or_corrupt_pinned_image_fails_without_document() {
+fn pdf_fidelity_incomplete_identity_cannot_render_cached_issued_document() {
+    let mut conn = database();
+    identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");
+    local::issued_snapshot_tests::trusted_origin(&mut conn);
+    let issued = local::issued_snapshot_tests::server_issued("issued", "a", "signed");
+    let mut row = local::observe_server_draft(&mut conn, &issued).unwrap();
+    let variables = row["issuedSnapshot"]["variables"].as_array_mut().unwrap();
+    let doctor = variables
+        .iter_mut()
+        .find(|pair| pair[0] == "doctor.name")
+        .unwrap();
+    doctor[1] = json!("");
+    diesel::sql_query("UPDATE prescriptions SET issued_snapshot_json = ? WHERE id = 'issued'")
+        .bind::<diesel::sql_types::Text, _>(row["issuedSnapshot"].to_string())
+        .execute(&mut conn)
+        .unwrap();
+    assert!(local::offline_pdf_action_input(&mut conn, "issued")
+        .unwrap_err()
+        .contains("incompleto"));
+    assert!(local::issued_snapshot_preview(&mut conn, &row)
+        .unwrap_err()
+        .contains("incompleto"));
+}
+
+#[test]
+fn pdf_fidelity_online_first_prescriptions_missing_or_corrupt_pinned_image_fails_without_document()
+{
     use sha2::{Digest, Sha256};
     let mut conn = database();
     identity(&mut conn, "doctor-a", "doctor", Some("a"), "clinic");

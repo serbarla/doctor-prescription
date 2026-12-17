@@ -345,6 +345,50 @@ pub async fn select_practice(
         .ok_or_else(|| AuthError::Unauthorized("Se requiere iniciar sesión.".to_owned()))
 }
 
+pub(crate) fn load_live_session(
+    connection: &mut SqliteConnection,
+    token_hash: &str,
+    at: &str,
+) -> Result<Option<(db::SessionRow, db::User, db::Profile)>, AuthError> {
+    let Some(session) = db::find_session_by_token_hash(connection, token_hash)? else {
+        return Ok(None);
+    };
+    if session.expires_at.as_str() <= at {
+        db::delete_session_by_token_hash(connection, token_hash)?;
+        return Ok(None);
+    }
+    if session.mfa_pending != 0 {
+        return Ok(None);
+    }
+    let Some(user) = db::find_user_by_id(connection, &session.user_id)?
+        .filter(auth_server::login_allowed)
+    else {
+        db::delete_session_by_token_hash(connection, token_hash)?;
+        return Ok(None);
+    };
+    let Some(profile) = db::find_profile_by_auth_user_id(connection, &user.id)? else {
+        db::delete_session_by_token_hash(connection, token_hash)?;
+        return Ok(None);
+    };
+    if profile.status != "active" {
+        return Err(AuthError::Forbidden("Perfil deshabilitado.".to_owned()));
+    }
+    if let Some(device_id) = session.device_id.as_deref() {
+        let valid = db::find_device_by_id(connection, device_id)?.is_some_and(|device| {
+            device.profile_id == profile.id && device.revoked_at.is_none()
+        });
+        if !valid {
+            db::delete_session_by_token_hash(connection, token_hash)?;
+            return Ok(None);
+        }
+    }
+    if session.mfa_verified != i32::from(db::has_enabled_mfa(connection, &user.id)?) {
+        db::delete_session_by_token_hash(connection, token_hash)?;
+        return Ok(None);
+    }
+    Ok(Some((session, user, profile)))
+}
+
 async fn resolve_session(
     pool: &DbPool,
     headers: &HeaderMap,
@@ -368,39 +412,11 @@ async fn resolve_session(
     };
     auth_server::with_conn(pool, move |connection| {
         db::immediate_transaction(connection, |connection| {
-            let Some(session) = db::find_session_by_token_hash(connection, &token_hash)? else {
+            let Some((session, user, profile)) =
+                load_live_session(connection, &token_hash, &auth_server::now())?
+            else {
                 return Ok(None);
             };
-            if session.expires_at <= auth_server::now() {
-                db::delete_session_by_token_hash(connection, &token_hash)?;
-                return Ok(None);
-            }
-            if session.mfa_pending != 0 {
-                return Ok(None);
-            }
-            let Some(user) = db::find_user_by_id(connection, &session.user_id)? else {
-                return Ok(None);
-            };
-            if user.id == auth_server::STAGING_ADMIN_USER_ID && !auth_server::staging_admin_enabled() {
-                db::delete_session_by_token_hash(connection, &token_hash)?;
-                return Ok(None);
-            }
-            let Some(profile) = db::find_profile_by_auth_user_id(connection, &user.id)? else {
-                db::delete_session_by_token_hash(connection, &token_hash)?;
-                return Ok(None);
-            };
-            if profile.status != "active" {
-                return Err(AuthError::Forbidden("Perfil deshabilitado.".to_owned()));
-            }
-            if let Some(device_id) = session.device_id.as_deref() {
-                let valid = db::find_device_by_id(connection, device_id)?.is_some_and(|device| {
-                    device.profile_id == profile.id && device.revoked_at.is_none()
-                });
-                if !valid {
-                    db::delete_session_by_token_hash(connection, &token_hash)?;
-                    return Ok(None);
-                }
-            }
             let current = session.active_clinic_id.as_deref();
             if expected
                 .as_ref()
@@ -416,16 +432,6 @@ async fn resolve_session(
                 return Err(AuthError::Forbidden("Sin pertenencia a la clínica.".to_owned()));
             }
             let role = member.as_ref().and_then(|member| Role::parse(&member.role));
-            if matches!(role, Some(Role::Administrator | Role::Doctor))
-                && !(auth_server::staging_admin_enabled() && auth_server::is_staging_admin(&user))
-                && (session.mfa_verified != 1
-                    || !db::find_user_mfa(connection, &user.id)?.is_some_and(|mfa| mfa.enabled == 1))
-            {
-                if selection.is_none() {
-                    db::delete_session_by_token_hash(connection, &token_hash)?;
-                }
-                return Ok(None);
-            }
             let clinic = match &member {
                 Some(member) => db::find_clinic_by_id(connection, &member.clinic_id)?,
                 None => None,

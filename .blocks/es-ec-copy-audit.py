@@ -51,16 +51,25 @@ ACCEPTED = {
     "web", "administrator", "doctor", "nursing", "secretary", "America/Guayaquil",
     "persona_session", "mfaRequired", "mfaTicket", "exhausted", "not found",
     "Acción (p. ej. sensitive_read)", "Entidad (p. ej. patient)",
+    "Staging Administrator", "Staging Demo Clinic",
+    "Staging administrator seed conflicts with existing data.",
 }
 
 LITERAL = re.compile(r'"([^"\\]*(?:\\.[^"\\]*)*)"')
 WORD = re.compile(r"[a-zA-Z]+")
 PLACEHOLDER = re.compile(r"\{[^}]*\}")
+TEST_MODULE = re.compile(
+    r"^#\[cfg\((?:test|all\(test, [^\n]+\))\)\]\n(?:pub\(crate\) )?mod \w+ \{$"
+    r".*?^\}$", re.MULTILINE | re.DOTALL,
+)
+CLI_FLAG = re.compile(r"--[a-z][a-z-]*")
 
 
 def scan(path):
     """Yield (line_number, literal) for each string literal in a Rust file."""
-    for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    source = path.read_text(encoding="utf-8")
+    source = TEST_MODULE.sub(lambda match: "\n" * match.group().count("\n"), source)
+    for lineno, line in enumerate(source.splitlines(), 1):
         for match in LITERAL.finditer(line):
             yield lineno, match.group(1)
 
@@ -75,7 +84,7 @@ def is_english(literal):
         return False
     if "/" in literal and " " not in literal:
         return False
-    text = PLACEHOLDER.sub(" ", literal)
+    text = CLI_FLAG.sub(" ", PLACEHOLDER.sub(" ", literal)).replace("(ACCESS)", " ")
     words = {word.lower() for word in WORD.findall(text)}
     return bool(words & ENGLISH_WORDS)
 

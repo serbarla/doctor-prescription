@@ -25,6 +25,9 @@ pub(crate) fn practice() -> Option<Arc<PracticeScope>> {
     PRACTICE.read().unwrap().clone()
 }
 
+const UNREACHABLE: &str = "No se pudo contactar con el servidor.";
+const UNREADABLE: &str = "No se pudo leer la respuesta del servidor.";
+
 #[cfg(target_arch = "wasm32")]
 pub fn api_base() -> String {
     web_sys::window()
@@ -111,7 +114,7 @@ fn error_message(value: &Value, status: reqwest::StatusCode) -> String {
             return message;
         }
     }
-    format!("La solicitud falló ({status})")
+    format!("La solicitud falló ({})", status.as_u16())
 }
 
 #[derive(Debug, Clone)]
@@ -151,8 +154,12 @@ fn capture_session_cookie(response: &reqwest::Response) {
         if let Some(pair) = value.split(';').next() {
             if let Some((name, token)) = pair.split_once('=') {
                 if name.trim() == "persona_session" {
-                    let token = token.trim().to_owned();
-                    set_session_token(if token.is_empty() { None } else { Some(token) });
+                    let token = (!token.trim().is_empty()).then(|| token.trim().to_owned());
+                    #[cfg(feature = "desktop")]
+                    if token != current_session_token() {
+                        crate::desktop_local::clear_local_session();
+                    }
+                    set_session_token(token);
                 }
             }
         }
@@ -161,20 +168,17 @@ fn capture_session_cookie(response: &reqwest::Response) {
 
 pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value, RequestError> {
     let scope = practice();
-    let response = builder.send().await.map_err(|error| {
-        RequestError::Network(format!("No se pudo contactar con el servidor: {error}"))
-    })?;
+    let response = builder
+        .send()
+        .await
+        .map_err(|_| RequestError::Network(UNREACHABLE.to_owned()))?;
     #[cfg(not(target_arch = "wasm32"))]
     capture_session_cookie(&response);
     let status = response.status();
     let value: Value = match response.text().await {
         Ok(text) => serde_json::from_str(&text).unwrap_or(Value::Null),
         Err(_) if !status.is_success() => Value::Null,
-        Err(error) => {
-            return Err(RequestError::Network(format!(
-                "No se pudo leer la respuesta del servidor: {error}"
-            )))
-        }
+        Err(_) => return Err(RequestError::Network(UNREADABLE.to_owned())),
     };
     if scope != practice() {
         return Err(RequestError::Response("El consultorio activo cambió.".to_owned()));
@@ -212,7 +216,8 @@ pub async fn get_json(path: &str) -> Result<Value, String> {
 pub(crate) async fn prescription_pdf(id: &str) -> Result<(Vec<u8>, String), RequestError> {
     #[cfg(all(test, feature = "server"))]
     if let Ok(request) = regeneration_tests::ENDPOINT.try_with(|(client, base)| {
-        pdf_request(client, base, id).header(reqwest::header::COOKIE, "persona_session=fixture-token")
+        pdf_request(client, base, id)
+            .header(reqwest::header::COOKIE, "persona_session=fixture-token")
     }) {
         return prescription_pdf_request(request).await;
     }
@@ -231,9 +236,7 @@ async fn prescription_pdf_request(
     let response = request
         .send()
         .await
-        .map_err(|error| {
-            RequestError::Network(format!("No se pudo contactar con el servidor: {error}"))
-        })?;
+        .map_err(|_| RequestError::Network(UNREACHABLE.to_owned()))?;
     if !response.status().is_success() {
         let status = response.status();
         let value = response.json::<Value>().await.unwrap_or(Value::Null);
@@ -271,11 +274,7 @@ async fn prescription_pdf_request(
     let bytes = response
         .bytes()
         .await
-        .map_err(|error| {
-            RequestError::Network(format!(
-                "No se pudo leer la respuesta del servidor: {error}"
-            ))
-        })?
+        .map_err(|_| RequestError::Network(UNREADABLE.to_owned()))?
         .to_vec();
     Ok((bytes, filename))
 }
@@ -285,25 +284,28 @@ pub async fn get_bytes(url_str: &str) -> Result<Vec<u8>, String> {
         .get(url_str)
         .send()
         .await
-        .map_err(|error| format!("No se pudo contactar con el servidor: {error}"))?;
+        .map_err(|_| UNREACHABLE.to_owned())?;
     let status = response.status();
     if !status.is_success() {
-        return Err(format!("La solicitud falló ({status}"));
+        return Err(format!("La solicitud falló ({})", status.as_u16()));
     }
     response
         .bytes()
         .await
         .map(|bytes| bytes.to_vec())
-        .map_err(|error| format!("No se pudo leer la respuesta del servidor: {error}"))
+        .map_err(|_| UNREADABLE.to_owned())
 }
 #[cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
 pub async fn sse_response(path: &str) -> Result<reqwest::Response, String> {
     let response = with_credentials(client().get(url(path)))
         .send()
         .await
-        .map_err(|error| format!("No se pudo contactar con el servidor: {error}"))?;
+        .map_err(|_| UNREACHABLE.to_owned())?;
     if !response.status().is_success() {
-        return Err(format!("La solicitud falló ({})", response.status()));
+        return Err(format!(
+            "La solicitud falló ({})",
+            response.status().as_u16()
+        ));
     }
     Ok(response)
 }
@@ -442,59 +444,114 @@ pub(crate) mod regeneration_tests {
             let mut conn = pool.get().unwrap();
             let member = crate::db::find_membership(&mut conn, "clinic", "actor").unwrap();
             crate::service::ActorContext {
-                user: crate::db::find_user_by_email(&mut conn, "actor").unwrap().unwrap(),
+                user: crate::db::find_user_by_email(&mut conn, "actor")
+                    .unwrap()
+                    .unwrap(),
                 session_id: "session".into(),
                 device_id: Some("device".into()),
-                profile: crate::db::find_profile_by_auth_user_id(&mut conn, "actor").unwrap().unwrap(),
+                profile: crate::db::find_profile_by_auth_user_id(&mut conn, "actor")
+                    .unwrap()
+                    .unwrap(),
                 clinic: crate::db::find_clinic_by_id(&mut conn, "clinic").unwrap(),
                 member,
                 doctor: crate::db::find_doctor_by_profile_id(&mut conn, "actor").unwrap(),
             }
         };
-        crate::service::sign_prescription(&pool, &actor, "issued".into(), crate::service::PrescriptionSignInput {
-            expected_revision: 0,
-            acknowledge_warnings: true,
-        }).await.unwrap();
-        let state = crate::auth_server::AppState { pool: pool.clone(), cookie_secure: false, assets: None };
-        let router = crate::api_server::router(state.clone()).merge(crate::pdf_server::router(state));
+        crate::service::sign_prescription(
+            &pool,
+            &actor,
+            "issued".into(),
+            crate::service::PrescriptionSignInput {
+                expected_revision: 0,
+                acknowledge_warnings: true,
+            },
+        )
+        .await
+        .unwrap();
+        let state = crate::auth_server::AppState {
+            pool: pool.clone(),
+            cookie_secure: false,
+            assets: None,
+        };
+        let router =
+            crate::api_server::router(state.clone()).merge(crate::pdf_server::router(state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = reqwest::Client::new();
-        let detail: Value = client.get(format!("{base}/api/prescriptions/issued"))
+        let detail: Value = client
+            .get(format!("{base}/api/prescriptions/issued"))
             .header(reqwest::header::COOKIE, "persona_session=fixture-token")
-            .send().await.unwrap().error_for_status().unwrap().json().await.unwrap();
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
         let number = detail["rxNumber"].as_i64().unwrap();
         let mut local = SqliteConnection::establish(":memory:").unwrap();
         crate::desktop_local::initialize_test_db(&mut local);
-        crate::desktop_local::issued_snapshot_tests::seed_render_inputs(&mut local, "actor", "doctor");
+        crate::desktop_local::issued_snapshot_tests::seed_render_inputs(
+            &mut local, "actor", "doctor",
+        );
         crate::desktop_local::issued_snapshot_tests::trusted_origin(&mut local);
         crate::desktop_local::observe_server_draft(&mut local, &detail).unwrap();
         assert!(crate::desktop_local::offline_pdf_action_input(&mut local, "issued").is_ok());
-        crate::desktop_local::enqueue_outbox(&mut local, "update_patient", "patient", "patient", &json!({"fullName":"Pending"})).unwrap();
+        crate::desktop_local::enqueue_outbox(
+            &mut local,
+            "update_patient",
+            "patient",
+            "patient",
+            &json!({"fullName":"Pending"}),
+        )
+        .unwrap();
         let outbox = crate::desktop_local::outbox_rows(&mut local).unwrap();
         assert_eq!(crate::desktop_local::evict_expired(&mut local).unwrap(), 1);
         assert!(crate::desktop_local::offline_pdf_action_input(&mut local, "issued").is_err());
-        let (bytes, filename) = CACHE.scope(std::cell::RefCell::new(local), async {
-            let miss = crate::desktop_pdf::acquire("issued", None, false).await.unwrap_err();
-            assert!(miss.contains("Conéctate"));
-            let document = ENDPOINT
-                .scope((client, base), crate::desktop_pdf::acquire("issued", None, true))
-                .await
-                .unwrap();
-            CACHE.with(|cache| {
-                let mut local = cache.borrow_mut();
-                assert!(crate::desktop_local::offline_pdf_action_input(&mut local, "issued").is_err());
-                assert_eq!(crate::desktop_local::outbox_rows(&mut local).unwrap(), outbox);
-            });
-            document
-        }).await;
+        let (bytes, filename) = CACHE
+            .scope(std::cell::RefCell::new(local), async {
+                let miss = crate::desktop_pdf::acquire("issued", None, false)
+                    .await
+                    .unwrap_err();
+                assert!(miss.contains("Conéctate"));
+                let document = ENDPOINT
+                    .scope(
+                        (client, base),
+                        crate::desktop_pdf::acquire("issued", None, true),
+                    )
+                    .await
+                    .unwrap();
+                CACHE.with(|cache| {
+                    let mut local = cache.borrow_mut();
+                    assert!(
+                        crate::desktop_local::offline_pdf_action_input(&mut local, "issued")
+                            .is_err()
+                    );
+                    assert_eq!(
+                        crate::desktop_local::outbox_rows(&mut local).unwrap(),
+                        outbox
+                    );
+                });
+                document
+            })
+            .await;
         assert!(filename.ends_with(".pdf"));
-        let pdf = printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
-        let text = pdf.pages.iter().flat_map(|page| page.extract_text(&pdf.resources)).collect::<Vec<_>>().join(" ");
+        let pdf =
+            printpdf::PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        let text = pdf
+            .pages
+            .iter()
+            .flat_map(|page| page.extract_text(&pdf.resources))
+            .collect::<Vec<_>>()
+            .join(" ");
         assert!(text.contains("Frozen clinical content"));
         assert!(text.contains(&format!("{number:06}")));
-        let persisted = crate::db::find_prescription_by_id(&mut pool.get().unwrap(), "clinic", "issued").unwrap().unwrap();
+        let persisted =
+            crate::db::find_prescription_by_id(&mut pool.get().unwrap(), "clinic", "issued")
+                .unwrap()
+                .unwrap();
         assert_eq!(persisted.rx_number.map(i64::from), Some(number));
         server.abort();
     }

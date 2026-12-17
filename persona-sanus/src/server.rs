@@ -338,10 +338,6 @@ pub async fn router() -> Result<Router> {
             "/api/auth/mfa/recovery-codes",
             post(auth_server::mfa_recovery_codes_regenerate),
         )
-        .route(
-            "/api/auth/mfa/setup-status",
-            post(auth_server::mfa_setup_status),
-        )
         .route("/api/auth/mfa/cancel", post(auth_server::mfa_cancel))
         .route("/api/auth/mfa/status", get(auth_server::mfa_status))
         .route(

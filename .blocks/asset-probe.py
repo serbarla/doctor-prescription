@@ -454,15 +454,16 @@ def spec48_probe(base, database, outage_base):
                 status, signin = request(actor, "POST", "/api/auth/sign-in/email", {
                     "email": accounts[actor]["email"], "password": password,
                 })
-                ticket = signin.get("mfaSetupTicket")
-                require("signin_enrollment_" + actor, status == 200 and bool(ticket), status)
-                status, enrollment = request(actor, "POST", "/api/auth/mfa/enroll", {"ticket": ticket})
-                secret = enrollment.get("secret")
-                require("enroll_" + actor, status == 200 and bool(secret), status)
-                status, _ = request(actor, "POST", "/api/auth/mfa/confirm", {
+                assurance = (signin.get("session") or {}).get("assurance")
+                require("signin_enrollment_" + actor, status == 200 and assurance == "password_only", status)
+                status, enrollment = request(actor, "POST", "/api/auth/mfa/enroll", {"password": password})
+                secret, ticket = enrollment.get("secret"), enrollment.get("ticket")
+                require("enroll_" + actor, status == 200 and bool(secret and ticket), status)
+                status, activated = request(actor, "POST", "/api/auth/mfa/confirm", {
                     "ticket": ticket, "code": totp_code(secret),
                 })
-                require("mfa_" + actor, status == 200, status)
+                assurance = (activated.get("session") or {}).get("assurance")
+                require("mfa_" + actor, status == 200 and assurance == "mfa_verified", status)
             else:
                 status, _ = request(actor, "POST", "/api/auth/sign-in/email", {
                     "email": accounts[actor]["email"], "password": password,

@@ -68,8 +68,8 @@ def save(path, value):
 def sign_in(base, email, password):
     client = Client(base)
     value = client.ok('POST', '/api/auth/sign-in/email', {'email': email, 'password': password})
-    if value.get('mfaRequired') or value.get('mfaSetupRequired'):
-        raise RuntimeError('This manual probe requires its synthetic nursing or staging administrator account')
+    if (value.get('session') or {}).get('assurance') != 'password_only':
+        raise RuntimeError('This manual probe requires a synthetic account without an enabled factor')
     return client
 
 

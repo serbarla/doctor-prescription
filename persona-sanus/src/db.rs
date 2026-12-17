@@ -899,21 +899,6 @@ pub fn find_membership(
         .optional()
 }
 
-pub fn has_privileged_membership(
-    connection: &mut SqliteConnection,
-    user_id: &str,
-) -> QueryResult<bool> {
-    diesel::select(diesel::dsl::exists(
-        clinic_members::table
-            .inner_join(profiles::table)
-            .filter(profiles::auth_user_id.eq(user_id))
-            .filter(profiles::status.eq("active"))
-            .filter(clinic_members::status.eq("active"))
-            .filter(clinic_members::role.eq_any(["administrator", "doctor"])),
-    ))
-    .get_result(connection)
-}
-
 pub fn membership_for_admin(
     connection: &mut SqliteConnection,
     clinic_id: &str,
@@ -1083,6 +1068,21 @@ pub struct MfaTicket {
     pub purpose: String,
     pub expires_at: String,
     pub created_at: String,
+    pub session_id: Option<String>,
+    pub setup_secret: Option<String>,
+}
+
+#[derive(Insertable)]
+#[diesel(table_name = mfa_tickets)]
+pub struct NewMfaTicket<'a> {
+    pub id: &'a str,
+    pub token_hash: &'a str,
+    pub user_id: &'a str,
+    pub purpose: &'a str,
+    pub expires_at: &'a str,
+    pub created_at: &'a str,
+    pub session_id: Option<&'a str>,
+    pub setup_secret: Option<&'a str>,
 }
 
 #[allow(dead_code)]
@@ -1107,38 +1107,32 @@ pub fn find_user_mfa(
         .optional()
 }
 
-pub fn upsert_user_mfa(
+pub fn has_enabled_mfa(connection: &mut SqliteConnection, user_id: &str) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        user_mfa::table
+            .filter(user_mfa::user_id.eq(user_id))
+            .filter(user_mfa::enabled.eq(1)),
+    ))
+    .get_result(connection)
+}
+
+pub fn activate_user_mfa(
     connection: &mut SqliteConnection,
     user_id: &str,
     secret: &str,
-    enabled: i32,
+    step: i64,
     now: &str,
 ) -> QueryResult<usize> {
     diesel::sql_query(
-        "INSERT INTO user_mfa (user_id, secret, enabled, created_at, updated_at) \
-         VALUES (:user_id, :secret, :enabled, :now, :now) \
+        "INSERT INTO user_mfa (user_id, secret, enabled, created_at, updated_at, last_step) \
+         VALUES (:user_id, :secret, 1, :now, :now, :step) \
          ON CONFLICT(user_id) DO UPDATE SET secret = excluded.secret, \
-         enabled = excluded.enabled, updated_at = excluded.updated_at",
+         enabled = 1, updated_at = excluded.updated_at, last_step = excluded.last_step",
     )
     .bind::<Text, _>(user_id)
     .bind::<Text, _>(secret)
-    .bind::<diesel::sql_types::Integer, _>(enabled)
     .bind::<Text, _>(now)
-    .execute(connection)
-}
-
-pub fn set_user_mfa_enabled(
-    connection: &mut SqliteConnection,
-    user_id: &str,
-    enabled: i32,
-    now: &str,
-) -> QueryResult<usize> {
-    diesel::sql_query(
-        "UPDATE user_mfa SET enabled = :enabled, updated_at = :now WHERE user_id = :user_id",
-    )
-    .bind::<diesel::sql_types::Integer, _>(enabled)
-    .bind::<Text, _>(now)
-    .bind::<Text, _>(user_id)
+    .bind::<BigInt, _>(step)
     .execute(connection)
 }
 
@@ -1163,24 +1157,11 @@ pub fn mark_user_mfa_step(
 
 pub fn insert_mfa_ticket(
     connection: &mut SqliteConnection,
-    id: &str,
-    token_hash: &str,
-    user_id: &str,
-    purpose: &str,
-    expires_at: &str,
-    created_at: &str,
+    ticket: &NewMfaTicket<'_>,
 ) -> QueryResult<usize> {
-    diesel::sql_query(
-        "INSERT INTO mfa_tickets (id, token_hash, user_id, purpose, expires_at, created_at) \
-         VALUES (:id, :token_hash, :user_id, :purpose, :expires_at, :created_at)",
-    )
-    .bind::<Text, _>(id)
-    .bind::<Text, _>(token_hash)
-    .bind::<Text, _>(user_id)
-    .bind::<Text, _>(purpose)
-    .bind::<Text, _>(expires_at)
-    .bind::<Text, _>(created_at)
-    .execute(connection)
+    diesel::insert_into(mfa_tickets::table)
+        .values(ticket)
+        .execute(connection)
 }
 
 pub fn find_mfa_ticket_by_hash(
@@ -1209,7 +1190,6 @@ pub fn delete_mfa_tickets_by_user(
     diesel::delete(mfa_tickets::table.filter(mfa_tickets::user_id.eq(user_id))).execute(connection)
 }
 
-#[allow(dead_code)]
 pub fn delete_expired_mfa_tickets(
     connection: &mut SqliteConnection,
     at: &str,

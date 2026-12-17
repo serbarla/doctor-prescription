@@ -79,6 +79,29 @@ pub fn last_seen_label(value: Option<&str>) -> String {
     }
 }
 
+pub fn localize_audit_error(row: &mut api::AuditRow) {
+    if let Some(serde_json::Value::String(error)) = row.metadata.get_mut("error") {
+        let message = match row.action.as_str() {
+            "backup_daily" => match error.as_str() {
+                "age encryption failed" => "No se pudo cifrar la copia de seguridad con age.",
+                "BACKUP_AGE_RECIPIENT is not set" => {
+                    "No se configuró el destinatario de la copia de seguridad."
+                }
+                detail if detail.starts_with("stale plaintext backup file(s)") => {
+                    "Se encontraron archivos temporales de una copia anterior. Revisa el directorio y vuelve a ejecutar la copia de seguridad."
+                }
+                detail if detail.starts_with("alias:") || detail.starts_with("mirror:") => {
+                    "No se pudo completar la copia de seguridad de las imágenes."
+                }
+                _ => "No se pudo completar la copia de seguridad.",
+            },
+            "asset_cleanup_failed" => "No se pudo eliminar la imagen pendiente.",
+            _ => return,
+        };
+        message.clone_into(error);
+    }
+}
+
 pub fn format_timestamp(value: &str) -> String {
     match chrono::DateTime::parse_from_rfc3339(value) {
         Ok(parsed) => parsed.format("%d-%m-%Y %H:%M").to_string(),

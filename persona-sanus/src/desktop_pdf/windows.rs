@@ -7,8 +7,8 @@ use hayro::{PixmapSettings, RenderCache, RenderSettings};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{GlobalFree, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{
-    DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    DEVMODEW, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_A4, DM_FORMNAME, DM_IN_BUFFER,
+    DeleteDC, GetDeviceCaps, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DEVMODEW,
+    DIB_RGB_COLORS, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, DMPAPER_A4, DM_FORMNAME, DM_IN_BUFFER,
     DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERLENGTH, DM_PAPERSIZE, DM_PAPERWIDTH, HDC, HORZRES,
     LOGPIXELSX, LOGPIXELSY, SP_USERABORT, SRCCOPY, VERTRES,
 };
@@ -20,8 +20,8 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Controls::Dialogs::{
     PrintDlgExW, DEVNAMES, PD_DISABLEPRINTTOFILE, PD_NOCURRENTPAGE, PD_NOSELECTION, PD_PAGENUMS,
-    PD_RESULT_CANCEL, PD_RESULT_PRINT, PD_RETURNDC, PD_RETURNDEFAULT, PD_USEDEVMODECOPIESANDCOLLATE,
-    PRINTDLGEXW, PRINTPAGERANGE, START_PAGE_GENERAL,
+    PD_RESULT_CANCEL, PD_RESULT_PRINT, PD_RETURNDC, PD_RETURNDEFAULT,
+    PD_USEDEVMODECOPIESANDCOLLATE, PRINTDLGEXW, PRINTPAGERANGE, START_PAGE_GENERAL,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
@@ -195,8 +195,9 @@ fn print_inner(bytes: &[u8]) -> Result<(), PrintError> {
         nStartPage: START_PAGE_GENERAL,
         ..Default::default()
     });
-    unsafe { PrintDlgExW(&mut dialog.0) }
-        .map_err(|_| PrintError::Failed("Windows no devolvió una impresora predeterminada.".into()))?;
+    unsafe { PrintDlgExW(&mut dialog.0) }.map_err(|_| {
+        PrintError::Failed("Windows no devolvió una impresora predeterminada.".into())
+    })?;
     let (page_width, page_height) = pages[0].render_dimensions();
     seed_printer_defaults(&dialog, page_width, page_height)?;
     dialog.0.Flags = PD_RETURNDC

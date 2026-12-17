@@ -830,10 +830,6 @@ fn wrap_preserving_text(text: &str, limit: f32, advance: impl Fn(char) -> f32) -
     lines
 }
 
-pub fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    wrap_preserving_text(text, width.max(1) as f32, |_| 1.0)
-}
-
 pub fn quantity_in_words(n: i32) -> String {
     if !(0..=9999).contains(&n) {
         return n.to_string();
@@ -1051,19 +1047,22 @@ pub enum TextColor {
 
 const PRESCRIBER_TEMPLATE: &str = "APELLIDOS Y NOMBRES: {{doctor.name}}\nNÚMERO DE REGISTRO(ACCESS): {{doctor.license_no}}\nNÚMERO DE CONTACTO-PRESCRIPTOR: {{doctor.contact}}";
 
-fn text_width_chars(width_mm: f32, size_pt: f32) -> usize {
-    (width_mm / (1.95 * size_pt / 10.0)).floor().max(8.0) as usize
-}
 pub(crate) const TABLE_HEADER_SIZE: f32 = 6.5;
 pub(crate) const TABLE_BODY_SIZE: f32 = 7.0;
 pub(crate) const TEXT_LINE_MM_PER_PT: f32 = 0.52;
 
 pub(crate) fn wrap_table_text(text: &str, width_mm: f32, size_pt: f32) -> Vec<String> {
+    wrap_text(text, width_mm - 2.0, size_pt)
+}
+
+fn wrap_text(text: &str, width_mm: f32, size_pt: f32) -> Vec<String> {
     fn advance(ch: char) -> f32 {
         match ch {
             ' ' => 0.32,
             'i' | 'j' | 'l' | 'I' => 0.45,
-            'M' | 'W' | 'm' | 'w' => 1.0,
+            'W' | '@' | '%' => 1.1,
+            'M' | 'm' | 'w' => 1.0,
+            'á' | 'é' | 'í' | 'ó' | 'ú' | 'ü' | 'ñ' => 0.72,
             'A'..='Z' => 0.85,
             'a'..='z' => 0.72,
             '0'..='9' => 0.65,
@@ -1071,7 +1070,7 @@ pub(crate) fn wrap_table_text(text: &str, width_mm: f32, size_pt: f32) -> Vec<St
             _ => 1.2,
         }
     }
-    let limit = ((width_mm - 2.0).max(0.0) * 2.834_646 / size_pt - 0.1).max(0.1);
+    let limit = (width_mm * 2.834_646 / size_pt - 0.1).max(0.1);
     wrap_preserving_text(text, limit, advance)
 }
 
@@ -1215,13 +1214,10 @@ fn make_letterhead_blocks(
     } else {
         width_mm
     };
-    let doctor_lines = wrap_text(&doctor, text_width_chars(text_width, 13.0));
-    let mut clinic_lines = wrap_text(&clinic, text_width_chars(text_width, 8.0));
+    let doctor_lines = wrap_text(&doctor, text_width, 13.0);
+    let mut clinic_lines = wrap_text(&clinic, text_width, 8.0);
     if let Some(form_code) = document.letterhead.form_code.as_deref() {
-        clinic_lines.extend(wrap_text(
-            &format!("Código: {form_code}"),
-            text_width_chars(text_width, 8.0),
-        ));
+        clinic_lines.extend(wrap_text(&format!("Código: {form_code}"), text_width, 8.0));
     }
     blocks.push(text_block(doctor_lines, 13.0, true, TextColor::Primary));
     blocks.push(text_block(clinic_lines, 8.0, false, TextColor::Muted));
@@ -1257,7 +1253,7 @@ fn make_patient_fields_blocks(
                 .collect::<Vec<_>>()
                 .join("    ");
             text_block_prefix(
-                wrap_text(&line, text_width_chars(width_mm, 8.5)),
+                wrap_text(&line, width_mm, 8.5),
                 8.5,
                 TextColor::Ink,
                 field_label(&pair[0]).to_owned(),
@@ -1290,7 +1286,7 @@ fn make_validity_block(
     };
     let line = format!("VIGENCIA: {check_1} {label_1_day}  {check_3} {label_3_days}");
     text_block_prefix(
-        wrap_text(&line, text_width_chars(width_mm, 8.5)),
+        wrap_text(&line, width_mm, 8.5),
         8.5,
         TextColor::Ink,
         "VIGENCIA: ".to_owned(),
@@ -1450,7 +1446,7 @@ fn make_section_blocks(
                 TextColor::Ink,
             ));
             blocks.push(text_block(
-                wrap_text(&diagnosis, text_width_chars(width_mm, 8.5)),
+                wrap_text(&diagnosis, width_mm, 8.5),
                 8.5,
                 false,
                 TextColor::Ink,
@@ -1464,7 +1460,7 @@ fn make_section_blocks(
                     TextColor::Ink,
                 ));
                 blocks.push(text_block(
-                    wrap_text(&allergies, text_width_chars(width_mm, 8.5)),
+                    wrap_text(&allergies, width_mm, 8.5),
                     8.5,
                     false,
                     TextColor::Ink,
@@ -1477,7 +1473,7 @@ fn make_section_blocks(
             let resolved_title = resolve(title, values);
             if !resolved_title.trim().is_empty() {
                 blocks.push(text_block(
-                    wrap_text(&resolved_title, text_width_chars(width_mm, 9.0)),
+                    wrap_text(&resolved_title, width_mm, 9.0),
                     9.0,
                     true,
                     TextColor::Primary,
@@ -1486,7 +1482,7 @@ fn make_section_blocks(
             let resolved_text = resolve(text, values);
             if !resolved_text.is_empty() {
                 blocks.push(text_block(
-                    wrap_text(&resolved_text, text_width_chars(width_mm, 9.0)),
+                    wrap_text(&resolved_text, width_mm, 9.0),
                     9.0,
                     false,
                     TextColor::Ink,
@@ -1523,12 +1519,7 @@ fn make_section_blocks(
                     true,
                     TextColor::Ink,
                 ),
-                text_block(
-                    wrap_text(&value, text_width_chars(width_mm, 8.5)),
-                    8.5,
-                    false,
-                    TextColor::Ink,
-                ),
+                text_block(wrap_text(&value, width_mm, 8.5), 8.5, false, TextColor::Ink),
             ]
         }
         Section::Recommendations => {
@@ -1540,12 +1531,7 @@ fn make_section_blocks(
                     true,
                     TextColor::Ink,
                 ),
-                text_block(
-                    wrap_text(&value, text_width_chars(width_mm, 8.5)),
-                    8.5,
-                    false,
-                    TextColor::Ink,
-                ),
+                text_block(wrap_text(&value, width_mm, 8.5), 8.5, false, TextColor::Ink),
             ]
         }
         Section::PrescriberBlock => {
@@ -1557,7 +1543,7 @@ fn make_section_blocks(
                 TextColor::Ink,
             ));
             let text = resolve(PRESCRIBER_TEMPLATE, values);
-            let lines = wrap_text(&text, text_width_chars(width_mm, 8.5));
+            let lines = wrap_text(&text, width_mm, 8.5);
             for line in lines {
                 if line.starts_with("APELLIDOS Y NOMBRES: ") {
                     blocks.push(text_block_prefix(
@@ -1640,7 +1626,7 @@ fn make_signature_qr_blocks(meta: &DocumentMeta, width_mm: f32) -> Vec<LayoutBlo
     let mut blocks = Vec::new();
     let footer_lines = footer_text(meta)
         .iter()
-        .flat_map(|line| wrap_text(line, text_width_chars(width_mm, 7.5)))
+        .flat_map(|line| wrap_text(line, width_mm, 7.5))
         .collect();
     blocks.push(text_block(footer_lines, 7.5, false, TextColor::Muted));
     blocks.push(LayoutBlock::Qr {
@@ -1670,7 +1656,7 @@ fn make_image_blocks(
         });
         if !image.caption.trim().is_empty() {
             blocks.push(text_block(
-                wrap_text(&image.caption, text_width_chars(width_mm, 8.0)),
+                wrap_text(&image.caption, width_mm, 8.0),
                 8.0,
                 false,
                 TextColor::Muted,
@@ -1736,7 +1722,7 @@ pub fn paginate_document(
                 && !section_blocks.is_empty()
             {
                 blocks.push(text_block(
-                    wrap_text(&panel.title, text_width_chars(*width, 10.0)),
+                    wrap_text(&panel.title, *width, 10.0),
                     10.0,
                     true,
                     TextColor::Primary,
@@ -1753,7 +1739,7 @@ pub fn paginate_document(
         }
         if !panel.title.trim().is_empty() && !table_title_emitted {
             blocks.push(text_block(
-                wrap_text(&panel.title, text_width_chars(*width, 10.0)),
+                wrap_text(&panel.title, *width, 10.0),
                 10.0,
                 true,
                 TextColor::Primary,
@@ -2049,7 +2035,10 @@ fn A4PreviewFonts() -> Element {
                     include_bytes!("../assets/fonts/NotoSans-Regular.ttf"),
                     &STANDARD,
                 ),
-                Base64Display::new(include_bytes!("../assets/fonts/NotoSans-Bold.ttf"), &STANDARD),
+                Base64Display::new(
+                    include_bytes!("../assets/fonts/NotoSans-Bold.ttf"),
+                    &STANDARD,
+                ),
             )
         };
         let prefix = if cfg!(feature = "desktop") {
@@ -3759,7 +3748,7 @@ mod pdf_fidelity_pagination_tests {
 #[test]
 fn pdf_fidelity_wrap_preserves_spacing() {
     let text = "  uno  dos\ttres largo";
-    assert_eq!(wrap_text(text, 5).concat(), text);
+    assert_eq!(wrap_text(text, 10.0, 9.0).concat(), text);
     assert_eq!(wrap_table_text(text, 18.0, TABLE_BODY_SIZE).concat(), text);
-    assert_eq!(wrap_text("a\n\nb\n", 20), vec!["a", "", "b", ""]);
+    assert_eq!(wrap_text("a\n\nb\n", 20.0, 9.0), vec!["a", "", "b", ""]);
 }

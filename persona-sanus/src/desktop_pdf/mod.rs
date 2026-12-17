@@ -324,21 +324,31 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn list_fixture() -> Option<Vec<crate::api::Prescription>> {
-        PAGE.with(|page| page.get()).map(|_| vec![serde_json::from_value(serde_json::json!({
-            "id": "issued-id", "patientId": "patient-id", "patientName": "Synthetic patient",
-            "clinicId": "clinic-id", "status": "signed", "clientId": "client-id",
-            "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
-        })).unwrap()])
+        PAGE.with(|page| page.get()).map(|_| {
+            vec![serde_json::from_value(serde_json::json!({
+                "id": "issued-id", "patientId": "patient-id", "patientName": "Synthetic patient",
+                "clinicId": "clinic-id", "status": "signed", "clientId": "client-id",
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-01T00:00:00Z"
+            }))
+            .unwrap()]
+        })
     }
 
     pub(crate) fn preview_fixture() -> Option<crate::api::PrescriptionPreview> {
-        PAGE.with(|page| page.get()).map(|_| crate::api::PrescriptionPreview {
-            id: "issued-id".to_owned(), status: "signed".to_owned(), rx_number: None,
-            verification_code: None, issued_at: String::new(),
-            doc_json: crate::forms::default_document_json(), margin_mm: 15,
-            variables: Vec::new(), medications: Vec::new(), qr_data_url: None,
-            image_sources: Vec::new(),
-        })
+        PAGE.with(|page| page.get())
+            .map(|_| crate::api::PrescriptionPreview {
+                id: "issued-id".to_owned(),
+                status: "signed".to_owned(),
+                rx_number: None,
+                verification_code: None,
+                issued_at: String::new(),
+                doc_json: crate::forms::default_document_json(),
+                margin_mm: 15,
+                variables: Vec::new(),
+                medications: Vec::new(),
+                qr_data_url: None,
+                image_sources: Vec::new(),
+            })
     }
 
     #[derive(Clone, Debug, PartialEq, Routable)]
@@ -396,37 +406,47 @@ pub(crate) mod tests {
         {
             return Some(result);
         }
-        BOUNDARY.with(|slot| slot.borrow().as_ref().map(|state| {
-            let mut state = state.borrow_mut();
-            state.calls.push(format!("local:{id}"));
-            cached_pdf(state.cache.as_mut().expect("unexpected cache access"), id)
-        }))
+        BOUNDARY.with(|slot| {
+            slot.borrow().as_ref().map(|state| {
+                let mut state = state.borrow_mut();
+                state.calls.push(format!("local:{id}"));
+                cached_pdf(state.cache.as_mut().expect("unexpected cache access"), id)
+            })
+        })
     }
 
-    pub(super) fn remote_override(id: &str) -> Option<Result<(Vec<u8>, String), crate::http::RequestError>> {
-        BOUNDARY.with(|slot| slot.borrow().as_ref().map(|state| {
-            let mut state = state.borrow_mut();
-            state.calls.push(format!("remote:{id}"));
-            state.document.clone()
-        }))
+    pub(super) fn remote_override(
+        id: &str,
+    ) -> Option<Result<(Vec<u8>, String), crate::http::RequestError>> {
+        BOUNDARY.with(|slot| {
+            slot.borrow().as_ref().map(|state| {
+                let mut state = state.borrow_mut();
+                state.calls.push(format!("remote:{id}"));
+                state.document.clone()
+            })
+        })
     }
 
     pub(super) fn save_override(bytes: &[u8], filename: &str) -> Option<Result<bool, String>> {
-        BOUNDARY.with(|slot| slot.borrow().as_ref().map(|state| {
-            let mut state = state.borrow_mut();
-            state.calls.push(format!("save:{filename}"));
-            state.delivered.push(bytes.to_vec());
-            state.save.clone()
-        }))
+        BOUNDARY.with(|slot| {
+            slot.borrow().as_ref().map(|state| {
+                let mut state = state.borrow_mut();
+                state.calls.push(format!("save:{filename}"));
+                state.delivered.push(bytes.to_vec());
+                state.save.clone()
+            })
+        })
     }
 
     pub(super) fn print_override(bytes: &[u8]) -> Option<Result<PrintOutcome, String>> {
-        BOUNDARY.with(|slot| slot.borrow().as_ref().map(|state| {
-            let mut state = state.borrow_mut();
-            state.calls.push("print".to_owned());
-            state.delivered.push(bytes.to_vec());
-            state.print.clone()
-        }))
+        BOUNDARY.with(|slot| {
+            slot.borrow().as_ref().map(|state| {
+                let mut state = state.borrow_mut();
+                state.calls.push("print".to_owned());
+                state.delivered.push(bytes.to_vec());
+                state.print.clone()
+            })
+        })
     }
 
     pub(super) fn viewer_opened(bytes: &Rc<Vec<u8>>, image: &Rc<String>) {
@@ -439,23 +459,40 @@ pub(crate) mod tests {
     }
 
     fn action_test_root() -> Element {
-        let sync = use_signal(|| crate::ui::SyncStatus { online: true, ..Default::default() });
+        let sync = use_signal(|| crate::ui::SyncStatus {
+            online: true,
+            ..Default::default()
+        });
         use_context_provider(|| sync);
         rsx! { DesktopPdfActions { id: "issued-id".to_owned() } }
     }
 
     fn click(dom: &VirtualDom, id: dioxus::core::ElementId) {
         dioxus::html::set_event_converter(Box::new(dioxus::html::SerializedHtmlEventConverter));
-        let data = dioxus::html::PlatformEventData::new(Box::new(dioxus::html::SerializedMouseData::default()));
-        dom.runtime().handle_event("click", dioxus::core::Event::new(Rc::new(data), true).into_any(), id);
+        let data = dioxus::html::PlatformEventData::new(Box::new(
+            dioxus::html::SerializedMouseData::default(),
+        ));
+        dom.runtime().handle_event(
+            "click",
+            dioxus::core::Event::new(Rc::new(data), true).into_any(),
+            id,
+        );
     }
 
     fn button(mutations: &dioxus::core::Mutations, class: &str) -> dioxus::core::ElementId {
-        let id = mutations.edits.iter().find_map(|edit| match edit {
-            dioxus::core::Mutation::SetAttribute { name: "class", value: dioxus::core::AttributeValue::Text(value), id, .. }
-                if value.split_whitespace().any(|part| part == class) => Some(*id),
-            _ => None,
-        }).unwrap();
+        let id = mutations
+            .edits
+            .iter()
+            .find_map(|edit| match edit {
+                dioxus::core::Mutation::SetAttribute {
+                    name: "class",
+                    value: dioxus::core::AttributeValue::Text(value),
+                    id,
+                    ..
+                } if value.split_whitespace().any(|part| part == class) => Some(*id),
+                _ => None,
+            })
+            .unwrap();
         assert!(mutations.edits.iter().any(|edit| matches!(edit,
             dioxus::core::Mutation::NewEventListener { name, id: listener } if name == "click" && *listener == id
         )));
@@ -477,10 +514,15 @@ pub(crate) mod tests {
             desktop_local::observe_server_draft(&mut cache, &row).unwrap();
             PAGE.with(|page| page.set(Some(preview)));
             let state = Rc::new(RefCell::new(Boundary {
-                online, cache: Some(cache), raster: Weak::new(),
+                online,
+                cache: Some(cache),
+                raster: Weak::new(),
                 document: Err(RequestError::Network("disconnected".into())),
-                save: Ok(true), print: Err("No se pudo imprimir".to_owned()),
-                calls: Vec::new(), delivered: Vec::new(), viewer: Weak::new(),
+                save: Ok(true),
+                print: Err("No se pudo imprimir".to_owned()),
+                calls: Vec::new(),
+                delivered: Vec::new(),
+                viewer: Weak::new(),
             }));
             BOUNDARY.with(|slot| *slot.borrow_mut() = Some(state.clone()));
             let mut dom = VirtualDom::new(page_test_root);
@@ -498,7 +540,10 @@ pub(crate) mod tests {
                 }
                 assert_eq!(calls.next(), Some("local:issued-id"));
                 match action {
-                    "pdf-action-save" => assert!(calls.next().unwrap().starts_with("save:Fixture Patient-receta-01-01-2026")),
+                    "pdf-action-save" => assert!(calls
+                        .next()
+                        .unwrap()
+                        .starts_with("save:Fixture Patient-receta-01-01-2026")),
                     "pdf-action-print" => {
                         assert_eq!(calls.next(), Some("print"));
                         assert!(format!("{:?}", changes.edits).contains("No se pudo imprimir"));
@@ -507,10 +552,19 @@ pub(crate) mod tests {
                         let viewer = state.borrow().viewer.upgrade().unwrap();
                         assert!(viewer.starts_with(b"%PDF-"));
                         drop(viewer);
-                        assert!(state.borrow().raster.upgrade().unwrap().starts_with("data:image/png;base64,"));
+                        assert!(state
+                            .borrow()
+                            .raster
+                            .upgrade()
+                            .unwrap()
+                            .starts_with("data:image/png;base64,"));
                         click(&dom, button(&changes, "pdf-viewer-close"));
                         let closed = dom.render_immediate_to_vec();
-                        assert!(closed.edits.iter().any(|edit| matches!(edit, dioxus::core::Mutation::Remove { .. } | dioxus::core::Mutation::ReplaceWith { .. })));
+                        assert!(closed.edits.iter().any(|edit| matches!(
+                            edit,
+                            dioxus::core::Mutation::Remove { .. }
+                                | dioxus::core::Mutation::ReplaceWith { .. }
+                        )));
                         assert!(state.borrow().viewer.upgrade().is_none());
                         assert!(state.borrow().raster.upgrade().is_none());
                     }
@@ -519,7 +573,8 @@ pub(crate) mod tests {
             }
             assert_eq!(state.borrow().delivered.len(), 2);
             for bytes in &state.borrow().delivered {
-                let pdf = printpdf::PdfDocument::parse(bytes, &Default::default(), &mut Vec::new()).unwrap();
+                let pdf = printpdf::PdfDocument::parse(bytes, &Default::default(), &mut Vec::new())
+                    .unwrap();
                 let text = pdf.pages[0].extract_text(&pdf.resources).join(" ");
                 assert!(text.contains("000100") && text.contains("Fixture medicine"));
             }
@@ -541,21 +596,35 @@ pub(crate) mod tests {
     fn offline_pdf_actions_buttons_dispatch_only_on_click_and_release_viewer_document() {
         let input = crate::pdf::PdfInput {
             doc_json: crate::forms::default_document_json(),
-            values: Vec::new(), medications: Vec::new(), assets: Vec::new(), margin_mm: 15,
-            rx_number: None, issued_at: None, mode: crate::pdf::RenderMode::Draft,
+            values: Vec::new(),
+            medications: Vec::new(),
+            assets: Vec::new(),
+            margin_mm: 15,
+            rx_number: None,
+            issued_at: None,
+            mode: crate::pdf::RenderMode::Draft,
             title: "Synthetic".to_owned(),
         };
         let bytes = crate::pdf::render(&input).unwrap();
         let state = Rc::new(RefCell::new(Boundary {
             document: Ok((bytes.clone(), "issued.pdf".to_owned())),
-            online: true, cache: None, raster: Weak::new(),
-            save: Ok(true), print: Ok(PrintOutcome::Submitted), calls: Vec::new(),
-            delivered: Vec::new(), viewer: Weak::new(),
+            online: true,
+            cache: None,
+            raster: Weak::new(),
+            save: Ok(true),
+            print: Ok(PrintOutcome::Submitted),
+            calls: Vec::new(),
+            delivered: Vec::new(),
+            viewer: Weak::new(),
         }));
         BOUNDARY.with(|slot| *slot.borrow_mut() = Some(state.clone()));
         let mut dom = VirtualDom::new(action_test_root);
         let edits = dom.rebuild_to_vec();
-        let buttons = [button(&edits, "pdf-action-save"), button(&edits, "pdf-action-open"), button(&edits, "pdf-action-print")];
+        let buttons = [
+            button(&edits, "pdf-action-save"),
+            button(&edits, "pdf-action-open"),
+            button(&edits, "pdf-action-print"),
+        ];
         dom.render_immediate_to_vec();
         assert!(state.borrow().calls.is_empty());
         click(&dom, buttons[0]);
@@ -564,7 +633,16 @@ pub(crate) mod tests {
         dom.render_immediate_to_vec();
         click(&dom, buttons[1]);
         let viewer_edits = dom.render_immediate_to_vec();
-        assert_eq!(state.borrow().calls, ["remote:issued-id", "save:issued.pdf", "remote:issued-id", "print", "remote:issued-id"]);
+        assert_eq!(
+            state.borrow().calls,
+            [
+                "remote:issued-id",
+                "save:issued.pdf",
+                "remote:issued-id",
+                "print",
+                "remote:issued-id"
+            ]
+        );
         assert_eq!(state.borrow().delivered, [bytes.clone(), bytes.clone()]);
         assert_eq!(state.borrow().viewer.upgrade().as_deref(), Some(&bytes));
         click(&dom, button(&viewer_edits, "pdf-viewer-close"));
@@ -576,15 +654,26 @@ pub(crate) mod tests {
     #[test]
     fn offline_pdf_actions_buttons_show_boundary_failures_without_further_handoff() {
         let state = Rc::new(RefCell::new(Boundary {
-            document: Err(crate::http::RequestError::Response("No autorizado".to_owned())),
-            online: true, cache: None, raster: Weak::new(),
-            save: Err("No se pudo guardar".to_owned()), print: Err("No se pudo imprimir".to_owned()),
-            calls: Vec::new(), delivered: Vec::new(), viewer: Weak::new(),
+            document: Err(crate::http::RequestError::Response(
+                "No autorizado".to_owned(),
+            )),
+            online: true,
+            cache: None,
+            raster: Weak::new(),
+            save: Err("No se pudo guardar".to_owned()),
+            print: Err("No se pudo imprimir".to_owned()),
+            calls: Vec::new(),
+            delivered: Vec::new(),
+            viewer: Weak::new(),
         }));
         BOUNDARY.with(|slot| *slot.borrow_mut() = Some(state.clone()));
         let mut dom = VirtualDom::new(action_test_root);
         let edits = dom.rebuild_to_vec();
-        let buttons = [button(&edits, "pdf-action-save"), button(&edits, "pdf-action-open"), button(&edits, "pdf-action-print")];
+        let buttons = [
+            button(&edits, "pdf-action-save"),
+            button(&edits, "pdf-action-open"),
+            button(&edits, "pdf-action-print"),
+        ];
         click(&dom, buttons[0]);
         let edits = dom.render_immediate_to_vec();
         assert!(format!("{:?}", edits.edits).contains("No autorizado"));
@@ -778,7 +867,10 @@ pub(crate) mod tests {
             )
             .unwrap();
         }
-        assert_eq!(*delivered.borrow(), vec![bytes.clone(), bytes.clone(), bytes.clone()]);
+        assert_eq!(
+            *delivered.borrow(),
+            vec![bytes.clone(), bytes.clone(), bytes.clone()]
+        );
         assert_eq!(std::fs::read(&target).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_file(target).unwrap();

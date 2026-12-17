@@ -856,38 +856,69 @@ mod tests {
     fn offline_pdf_actions_invalid_document_and_required_image_fail_visibly() {
         let mut document = parse_document(&crate::forms::default_document_json()).unwrap();
         document.letterhead.logo_asset_id = Some("pinned-logo".into());
-        let mut issued = input(&document, RenderMode::Final {
-            code: "AAAA-BBBB-CCCC-DDDD".into(),
-            verify_url: "https://example.test/verify/AAAA-BBBB-CCCC-DDDD".into(),
-        });
-        assert_eq!(render(&issued).unwrap_err(), "Falta una imagen requerida de la plantilla.");
-        issued.assets.push(("pinned-logo".into(), b"not an image".to_vec()));
-        assert_eq!(render(&issued).unwrap_err(), "No se pudo leer una imagen requerida de la plantilla.");
+        let mut issued = input(
+            &document,
+            RenderMode::Final {
+                code: "AAAA-BBBB-CCCC-DDDD".into(),
+                verify_url: "https://example.test/verify/AAAA-BBBB-CCCC-DDDD".into(),
+            },
+        );
+        assert_eq!(
+            render(&issued).unwrap_err(),
+            "Falta una imagen requerida de la plantilla."
+        );
+        issued
+            .assets
+            .push(("pinned-logo".into(), b"not an image".to_vec()));
+        assert_eq!(
+            render(&issued).unwrap_err(),
+            "No se pudo leer una imagen requerida de la plantilla."
+        );
         issued.doc_json = "not a document".into();
-        assert_eq!(render(&issued).unwrap_err(), "No se pudo leer la plantilla del documento.");
+        assert_eq!(
+            render(&issued).unwrap_err(),
+            "No se pudo leer la plantilla del documento."
+        );
     }
 
     #[test]
     fn offline_pdf_actions_issued_pdf_decodes_verification_url_independently() {
         let document = parse_document(&crate::forms::default_document_json()).unwrap();
         let code = "17B7-C512-6286-493F";
-        for origin in ["http://localhost:8091", "http://127.0.0.1:8092", "https://example.test"] {
+        for origin in [
+            "http://localhost:8091",
+            "http://127.0.0.1:8092",
+            "https://example.test",
+        ] {
             let url = format!("{origin}/verify/{code}");
-            let issued = input(&document, RenderMode::Final {
-                code: code.into(),
-                verify_url: url.clone(),
-            });
+            let issued = input(
+                &document,
+                RenderMode::Final {
+                    code: code.into(),
+                    verify_url: url.clone(),
+                },
+            );
             let bytes = render(&issued).unwrap();
             let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
             let mut payloads = Vec::new();
             for (id, object) in &pdf.resources.xobjects.map {
-                if !pdf.pages.iter().flat_map(|page| &page.ops)
-                    .any(|op| matches!(op, Op::UseXobject { id: used, .. } if used == id)) {
+                if !pdf
+                    .pages
+                    .iter()
+                    .flat_map(|page| &page.ops)
+                    .any(|op| matches!(op, Op::UseXobject { id: used, .. } if used == id))
+                {
                     continue;
                 }
-                let printpdf::XObject::External(image) = object else { continue };
-                let Some(printpdf::DictItem::Int(width)) = image.stream.dict.get("Width") else { continue };
-                let Some(printpdf::DictItem::Int(height)) = image.stream.dict.get("Height") else { continue };
+                let printpdf::XObject::External(image) = object else {
+                    continue;
+                };
+                let Some(printpdf::DictItem::Int(width)) = image.stream.dict.get("Width") else {
+                    continue;
+                };
+                let Some(printpdf::DictItem::Int(height)) = image.stream.dict.get("Height") else {
+                    continue;
+                };
                 if image.stream.dict.get("BitsPerComponent") != Some(&printpdf::DictItem::Int(1)) {
                     continue;
                 }
@@ -895,10 +926,18 @@ mod tests {
                 let packed = image.stream.decompressed_content();
                 let stride = width.div_ceil(8);
                 assert_eq!(packed.len(), stride * height);
-                let pixels: Vec<u8> = (0..height).flat_map(|y| {
-                    let packed = &packed;
-                    (0..width).map(move |x| if packed[y * stride + x / 8] & (0x80 >> (x % 8)) != 0 { 255 } else { 0 })
-                }).collect();
+                let pixels: Vec<u8> = (0..height)
+                    .flat_map(|y| {
+                        let packed = &packed;
+                        (0..width).map(move |x| {
+                            if packed[y * stride + x / 8] & (0x80 >> (x % 8)) != 0 {
+                                255
+                            } else {
+                                0
+                            }
+                        })
+                    })
+                    .collect();
                 let mut decoder = quirc::QrCoder::new().unwrap();
                 for result in decoder.codes(&pixels, width as u32, height as u32).unwrap() {
                     payloads.push(result.unwrap().payload);
@@ -920,57 +959,96 @@ mod tests {
         });
         let code = "17B7-C512-6286-493F";
         let url = format!("https://example.test/verify/{code}");
-        let mut issued = input(&document, RenderMode::Final {
-            code: code.into(),
-            verify_url: url.clone(),
-        });
-        issued.values = fixture["variables"].as_object().unwrap().iter()
+        let mut issued = input(
+            &document,
+            RenderMode::Final {
+                code: code.into(),
+                verify_url: url.clone(),
+            },
+        );
+        issued.values = fixture["variables"]
+            .as_object()
+            .unwrap()
+            .iter()
             .map(|(key, value)| (key.clone(), value.as_str().unwrap().to_owned()))
             .collect();
-        issued.values.iter_mut().find(|(key, _)| key == "patient.name").unwrap().1 =
-            "Paciente sintético".into();
+        issued
+            .values
+            .iter_mut()
+            .find(|(key, _)| key == "patient.name")
+            .unwrap()
+            .1 = "Paciente sintético".into();
         issued.medications = serde_json::from_value(fixture["medications"].clone()).unwrap();
         issued.rx_number = Some(1);
         issued.issued_at = Some("12-11-2026 19:15".into());
-        let decode = |data| base64::engine::general_purpose::STANDARD.decode(data).unwrap();
+        let decode = |data| {
+            base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .unwrap()
+        };
         issued.assets = vec![
             ("pinned-logo".into(), decode(SYNTHETIC_PNG)),
             ("pinned-image".into(), decode(SYNTHETIC_JPEG)),
         ];
         let bytes = render(&issued).unwrap();
         let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
-        let text = pdf.pages.iter()
+        let text = pdf
+            .pages
+            .iter()
             .flat_map(|page| page.extract_text(&pdf.resources))
-            .collect::<Vec<_>>().join(" ");
+            .collect::<Vec<_>>()
+            .join(" ");
         for expected in [
             "Paciente sintético",
-            "Diagnóstico de prueba", "400 mg", "500 mg", "Imagen fijada",
-            "000001", "12-11-2026 19:15", code,
+            "Diagnóstico de prueba",
+            "400 mg",
+            "500 mg",
+            "Imagen fijada",
+            "000001",
+            "12-11-2026 19:15",
+            code,
         ] {
             assert!(text.contains(expected), "missing {expected}");
         }
         assert!(text.find("Ibuprofeno").unwrap() < text.find("Paracetamol").unwrap());
         assert!(!text.contains("BORRADOR — NO EMITIDO"));
 
-        let used = |id| pdf.pages.iter().flat_map(|page| &page.ops)
-            .any(|op| matches!(op, Op::UseXobject { id: used_id, .. } if used_id == id));
+        let used = |id| {
+            pdf.pages
+                .iter()
+                .flat_map(|page| &page.ops)
+                .any(|op| matches!(op, Op::UseXobject { id: used_id, .. } if used_id == id))
+        };
         for (_, asset) in &issued.assets {
             let expected = RawImage::decode_from_bytes(asset, &mut Vec::new()).unwrap();
-            assert!(pdf.resources.xobjects.map.iter().any(|(id, object)| {
-                used(id) && matches!(object, printpdf::XObject::Image(image)
+            assert!(
+                pdf.resources.xobjects.map.iter().any(|(id, object)| {
+                    used(id)
+                        && matches!(object, printpdf::XObject::Image(image)
                     if image.width == expected.width && image.height == expected.height
                         && image.pixels == expected.pixels)
-            }), "pinned image pixels missing from PDF");
+                }),
+                "pinned image pixels missing from PDF"
+            );
         }
-        let symbol = Encoder::new(ErrorCorrection::Medium).encode_text(&url).unwrap();
+        let symbol = Encoder::new(ErrorCorrection::Medium)
+            .encode_text(&url)
+            .unwrap();
         let expected_png = Renderer::new(&symbol, 512).to_png_vec().unwrap();
         let expected = RawImage::decode_from_bytes(&expected_png, &mut Vec::new()).unwrap();
-        let printpdf::RawImageData::U8(pixels) = expected.pixels else { panic!("unexpected QR pixels") };
-        let packed: Vec<u8> = pixels.chunks(expected.width).flat_map(|row| {
-            row.chunks(8).map(|chunk| chunk.iter().enumerate().fold(0u8, |bits, (i, pixel)| {
-                bits | (u8::from(*pixel != 0) << (7 - i))
-            }))
-        }).collect();
+        let printpdf::RawImageData::U8(pixels) = expected.pixels else {
+            panic!("unexpected QR pixels")
+        };
+        let packed: Vec<u8> = pixels
+            .chunks(expected.width)
+            .flat_map(|row| {
+                row.chunks(8).map(|chunk| {
+                    chunk.iter().enumerate().fold(0u8, |bits, (i, pixel)| {
+                        bits | (u8::from(*pixel != 0) << (7 - i))
+                    })
+                })
+            })
+            .collect();
         assert!(pdf.resources.xobjects.map.iter().any(|(id, object)| {
             used(id) && matches!(object, printpdf::XObject::External(image)
                 if image.stream.dict.get("Width") == Some(&printpdf::DictItem::Int(expected.width as i64))
@@ -980,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn offline_pdf_actions_online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets(
+    fn pdf_fidelity_offline_pdf_actions_online_first_prescriptions_draft_pdf_uses_text_slots_without_cached_assets(
     ) {
         use crate::forms::{Orientation, Panel, Section};
 
@@ -1173,13 +1251,51 @@ mod tests {
             10.0,
             200.0,
             100.0,
-            &["CANTIDAD".to_owned()],
-            &[],
-            &[1.0],
+            &["CANTIDAD".to_owned(), "DOSIS".to_owned()],
+            &[
+                TableRow {
+                    cells: vec!["Medicación".into(), "10 mg".into()],
+                    ..Default::default()
+                },
+                TableRow {
+                    cells: vec!["Medicación".into(), "20 mg".into()],
+                    bold: true,
+                    span_all: false,
+                },
+                TableRow {
+                    cells: vec!["Observación clínica".into()],
+                    bold: true,
+                    span_all: true,
+                },
+            ],
+            &[0.5, 0.5],
         );
         pdf.with_pages(vec![PdfPage::new(Mm(210.0), Mm(297.0), ops)]);
         let bytes = pdf.save(&Default::default(), &mut Vec::new());
+        if let Some(directory) = std::env::var_os("PDF_FIDELITY_OUTPUT_DIR") {
+            std::fs::write(
+                std::path::Path::new(&directory).join("table-weights.pdf"),
+                &bytes,
+            )
+            .unwrap();
+        }
         let parsed = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        let mut active_font = None;
+        let mut runs = Vec::new();
+        for op in &parsed.pages[0].ops {
+            match op {
+                Op::SetFont { font, .. } => active_font = Some(font),
+                Op::ShowText { .. } => runs.push(active_font.unwrap()),
+                _ => {}
+            }
+        }
+        let [_, _, first, second, third, fourth, spanning] = runs.as_slice() else {
+            panic!("unexpected table text runs: {runs:?}");
+        };
+        assert_eq!(first, second);
+        assert_ne!(first, third);
+        assert_eq!(third, fourth);
+        assert_eq!(third, spanning);
         let x = parsed.pages[0]
             .ops
             .iter()
@@ -1189,7 +1305,7 @@ mod tests {
             })
             .unwrap();
         let width = text_width_mm(&fonts.regular_metrics, TABLE_HEADER_SIZE, "CANTIDAD");
-        assert!((x + width / 2.0 - 60.0).abs() < 0.1);
+        assert!((x + width / 2.0 - 35.0).abs() < 0.1);
     }
 
     #[test]
@@ -1355,6 +1471,67 @@ mod tests {
     }
 
     #[test]
+    fn pdf_fidelity_asymmetric_landscape_preserves_long_text_in_pdf() {
+        use crate::forms::{Orientation, Panel, Section};
+
+        let mut document = TemplateDocument::default();
+        document.page.orientation = Orientation::Landscape;
+        document.page.panel_count = 2;
+        let word = "ñ".repeat(4000);
+        let lines = (0..160).map(|i| format!("línea{i:03}")).collect::<Vec<_>>();
+        document.panels = [format!("{}\n{word}", lines.join("\n")), "único".into()]
+            .into_iter()
+            .map(|text| Panel {
+                title: String::new(),
+                sections: vec![Section::FreeText {
+                    title: String::new(),
+                    text,
+                }],
+            })
+            .collect();
+        let regular = ParsedFont::from_bytes(FONT_REGULAR_BYTES, 0, &mut Vec::new()).unwrap();
+        let meta = DocumentMeta {
+            draft_copy: true,
+            ..Default::default()
+        };
+        let layout = paginate_document(&document, &[], 15, &[], &meta).unwrap();
+        for page in &layout.pages {
+            for panel in &page.panels {
+                for block in &panel.blocks {
+                    if let LayoutBlock::Text { lines, size_pt, .. } = block {
+                        for line in lines {
+                            assert!(text_width_mm(&regular, *size_pt, line) <= panel.width_mm);
+                        }
+                    }
+                }
+            }
+        }
+        let bytes = render(&input(&document, RenderMode::Draft)).unwrap();
+        if let Some(directory) = std::env::var_os("PDF_FIDELITY_OUTPUT_DIR") {
+            std::fs::write(
+                std::path::Path::new(&directory).join("long-text.pdf"),
+                &bytes,
+            )
+            .unwrap();
+        }
+        let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        assert!(pdf.pages.len() > 1);
+        let text = pdf
+            .pages
+            .iter()
+            .flat_map(|page| page.extract_text(&pdf.resources))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(text.matches("único").count(), 1);
+        assert_eq!(text.matches('ñ').count(), 4000);
+        let actual: Vec<_> = text
+            .split_whitespace()
+            .filter(|s| s.starts_with("línea"))
+            .collect();
+        assert_eq!(actual, lines);
+    }
+
+    #[test]
     fn pdf_fidelity_empty_values_do_not_invent_sample_identity() {
         let document = TemplateDocument::default();
         let bytes = render(&input(&document, RenderMode::Draft)).unwrap();
@@ -1368,6 +1545,28 @@ mod tests {
         assert!(text.contains("Paciente:"));
         assert!(!text.contains("María Fernanda Ruiz"));
         assert!(!text.contains("Dr. Carlos Pérez"));
+    }
+
+    #[test]
+    fn pdf_fidelity_optional_contact_stays_blank_without_sample_values() {
+        use crate::forms::{Panel, Section};
+
+        let mut document = TemplateDocument::default();
+        document.panels = vec![Panel {
+            title: String::new(),
+            sections: vec![Section::FreeText {
+                title: String::new(),
+                text: "Inicio[{{doctor.contact}}]Fin".into(),
+            }],
+        }];
+        let mut issued = input(&document, RenderMode::Final {
+            code: "opaque".into(),
+            verify_url: "https://example.test/verify/opaque".into(),
+        });
+        issued.values.push(("doctor.contact".into(), String::new()));
+        let bytes = render(&issued).unwrap();
+        let pdf = PdfDocument::parse(&bytes, &Default::default(), &mut Vec::new()).unwrap();
+        assert!(pdf.pages[0].extract_text(&pdf.resources).join(" ").contains("Inicio[]Fin"));
     }
 
     #[test]

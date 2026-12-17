@@ -50,11 +50,11 @@ import hmac
 import time
 import re
 
-FULL = ["home", "login", "dashboard", "signup", "session", "signout", "session_after_signout", "signin"]
+FULL = ["home", "login", "dashboard", "signup", "enroll", "session", "signout", "session_after_signout", "signin"]
 SIGNIN = ["signin", "session"]
 ROLES = [
     "signup_admin", "admin_me", "signup_member", "member_no_clinic",
-    "assign_role", "member_forbidden", "member_role",
+    "assign_role", "member_session_revoked", "member_signin", "member_forbidden", "member_role",
 ]
 PATIENTS = [
     "signup_admin", "admin_me", "assign_roles", "doctor_me", "secretary_me",
@@ -226,21 +226,6 @@ def complete_mfa(base, jar, email, ticket):
     return False
 
 
-def setup_mfa(base, jar, email, ticket):
-    status, data = http_post(base, "/api/auth/mfa/enroll", jar, {"ticket": ticket})
-    secret = data.get("secret")
-    if status != 200 or not secret:
-        return False
-    status, data = http_post(
-        base, "/api/auth/mfa/confirm", jar,
-        {"ticket": ticket, "code": totp_code(secret, -1)},
-    )
-    if not cookie_session_ok(status, data, jar):
-        return False
-    store_mfa_secret(email, secret)
-    return True
-
-
 def signin_with_mfa(base, jar, email, password):
     """Sign in, completing MFA when the account requires it."""
     status, data = http_post(
@@ -249,33 +234,25 @@ def signin_with_mfa(base, jar, email, password):
     )
     if data.get("mfaRequired"):
         return complete_mfa(base, jar, email, data.get("mfaTicket", ""))
-    if data.get("mfaSetupRequired"):
-        return setup_mfa(base, jar, email, data["mfaSetupTicket"])
     return cookie_session_ok(status, data, jar)
 
 
-def enroll_mfa(base, jar, email):
+def enroll_mfa(base, jar, email, password):
     """Enroll and confirm TOTP for the signed-in account; True on success."""
-    status, data = http_post(base, "/api/auth/mfa/enroll", jar, {})
-    secret = data.get("secret", "") if status == 200 else ""
-    if not secret:
+    status, data = http_post(base, "/api/auth/mfa/enroll", jar, {"password": password})
+    secret, ticket = data.get("secret"), data.get("ticket")
+    if status != 200 or not secret or not ticket:
+        return False
+    status, data = http_post(
+        base, "/api/auth/mfa/confirm", jar,
+        {"ticket": ticket, "code": totp_code(secret, -1)},
+    )
+    if not cookie_session_ok(status, data, jar):
+        return False
+    if (data.get("session") or {}).get("assurance") != "mfa_verified":
         return False
     store_mfa_secret(email, secret)
-    status, _ = http_post(
-        base, "/api/auth/mfa/confirm", jar, {"code": totp_code(secret)}
-    )
-    return status == 200
-
-
-def maybe_enroll_mfa(base, jar, email):
-    """Enroll MFA for Administrator/Doctor accounts not yet enrolled."""
-    _, me = get_json(base, "/api/me", jar)
-    if me.get("role") not in ("administrator", "doctor"):
-        return False
-    status, data = get_json(base, "/api/auth/mfa/status", jar)
-    if status == 200 and data.get("enabled"):
-        return True
-    return enroll_mfa(base, jar, email)
+    return True
 
 def role_accounts(flow):
     """Return the deterministic admin/member emails for the roles flow."""
@@ -288,10 +265,7 @@ def signup_or_signin(base, jar, email, password, name):
         base, "/api/auth/sign-up/email", jar,
         {"name": name, "email": email, "password": password, "rememberMe": True},
     )
-    if data.get("mfaSetupRequired"):
-        return setup_mfa(base, jar, email, data["mfaSetupTicket"])
     if cookie_session_ok(status, data, jar):
-        maybe_enroll_mfa(base, jar, email)
         return True
     if status == 409:
         return signin_with_mfa(base, jar, email, password)
@@ -334,6 +308,7 @@ def probe_roles(base, password, flow):
             base, "/api/settings/users/remove", admin_jar,
             {"profileId": member_profile},
         )
+        signin_with_mfa(base, member_jar, member_email, password)
     status, member_me = get_json(base, "/api/me", member_jar)
     checks["member_no_clinic"] = (
         status == 200
@@ -346,12 +321,15 @@ def probe_roles(base, password, flow):
         {"profileId": member_profile, "role": "secretary"},
     )
     checks["assign_role"] = status == 200
+    status, _ = get_json(base, "/api/me", member_jar)
+    checks["member_session_revoked"] = status == 401
+    checks["member_signin"] = signin_with_mfa(base, member_jar, member_email, password)
 
     status, _ = http_post(
         base, "/api/settings/users/role", member_jar,
         {"profileId": member_profile, "role": "doctor"},
     )
-    checks["member_forbidden"] = status in (401, 403)
+    checks["member_forbidden"] = status == 403
 
     status, member_me = get_json(base, "/api/me", member_jar)
     checks["member_role"] = (
@@ -2078,14 +2056,13 @@ def probe(base, email, password, name, flow, db_path=""):
             base, "/api/auth/sign-up/email", jar,
             {"name": name, "email": email, "password": password, "rememberMe": True},
         )
-        if data.get("mfaSetupRequired"):
-            checks["signup"] = setup_mfa(base, jar, email, data["mfaSetupTicket"])
-        else:
-            checks["signup"] = cookie_session_ok(status, data, jar)
-            if checks["signup"]:
-                maybe_enroll_mfa(base, jar, email)
+        checks["signup"] = (
+            cookie_session_ok(status, data, jar)
+            and (data.get("session") or {}).get("assurance") == "password_only"
+        )
+        checks["enroll"] = checks["signup"] and enroll_mfa(base, jar, email, password)
         status, data = get_json(base, "/api/auth/get-session", jar)
-        checks["session"] = status == 200 and bool(data.get("session"))
+        checks["session"] = status == 200 and (data.get("session") or {}).get("assurance") == "mfa_verified"
         status, data = http_post(base, "/api/auth/sign-out", jar, {})
         checks["signout"] = status == 200 and data.get("success") is True
         status, data = get_json(base, "/api/auth/get-session", jar)

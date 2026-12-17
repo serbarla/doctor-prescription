@@ -6,7 +6,7 @@
 | Component | `Audit` — `persona-sanus/src/main.rs:2634-2756` (`#[component]` at `:2633`, `fn` at `:2634`). Reads `actor: Signal<Option<Me>>` and `checked: Signal<bool>`; holds `action`, `entity`, `q`, `rows: Signal<Vec<api::AuditRow>>`, `message`, `generation: Signal<u32>`. Target composes planned `src/ui/` primitives; that directory is not shipped |
 | Route | `/audit` (`Route::Audit {}`, `main.rs:74-75`) — authenticated shell, Administrator only. No session replaces `/login` (`Route::AuthPage {}`); a non-Administrator paints `Acceso denegado`. The API independently returns `403` for a non-Administrator. No path or query parameter; filters are local signals |
 | Layout | Inside `#[layout(Navbar)]` (`main.rs:51`, never closed). `PageShell id="audit-page"` → `div#audit-page.ui-page > .ui-container.ui-stack`; Paper canvas, 48px top / 80px bottom / 24px inline, 24px stack gap; `PageHeader`, `FilterBar`, feedback line, one `DataTable`; no full-bleed band, sidebar, drawer, modal, or per-row expansion |
-| Locale | `es-EC` on every label and date. `Auditoría`, `Acción`, `Entidad`, `Buscar`, `Filtrar`, `Fecha`, `Actor`, `Metadatos`. Timestamps `DD-MM-AAAA HH:MM`; 24-hour. Metadata is machine JSON, not translated |
+| Locale | `es-EC` on labels, dates and job error messages. Timestamps `DD-MM-AAAA HH:MM`; 24-hour. Machine tokens and JSON keys stay unchanged. |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: Administrator audit surface, retained 5 years, append-only. Shipped: Administrator gate, `FilterBar` with three free-text filters, generation-driven fetch, `DataTable` with `format_timestamp`, monospace metadata, `loaded`/`LoadingState`, `EmptyState` that does not flash; no pagination/export |
 
 ## 1. Purpose
@@ -85,7 +85,7 @@ The filter values never enter the URL, history, analytics, or a log line. The re
 | `Acción` | `row.action` | verbatim machine token, e.g. `sensitive_read`, `create_patient`, `verification_attempt`, `set_member_role`; do not prettify or translate |
 | `Entidad` | `row.entity` | verbatim machine token, e.g. `patient`, `prescription`, `clinic_member`, `verification` |
 | `ID entidad` | `row.entity_id` | opaque text; wrap long ids; no link, no lookup |
-| `Metadatos` | `row.metadata` (`serde_json::Value`) | serialized JSON in `<code class="ui-mono">`; escaped text, never HTML; wrap anywhere; `{}` renders as `—`? State the shipped truth: the stored value is painted as text |
+| `Metadatos` | `row.metadata` (`serde_json::Value`) | Escaped JSON in `<code class="ui-mono">`. Only the displayed `error` text of `backup_daily` and `asset_cleanup_failed` is localized. Searches and `/api/audit` use the original record. |
 | Empty table | no rows | `EmptyState` `Sin eventos`; caption is not painted with zero rows if the empty state replaces the table |
 
 Metadata may contain `patient_id`, `prescription_id`, `email`, `via`, `found`, `status`, `clinic_id`, `role`, or `event_hash`. Those are identifiers and audit facts, not a chart; the page does not join them to a patient or template. It never renders a JSON object as interactive fields.
@@ -138,6 +138,12 @@ No date range, actor select, event-type multi-select, “clear filters” button
 | Column 6 | `Metadatos` |
 | Missing actor | `—` |
 | Missing metadata | `—` or the stored empty object; never an invented sentence |
+| Backup encryption failure | `No se pudo cifrar la copia de seguridad con age.` |
+| Missing backup recipient | `No se configuró el destinatario de la copia de seguridad.` |
+| Stale backup files | `Se encontraron archivos temporales de una copia anterior. Revisa el directorio y vuelve a ejecutar la copia de seguridad.` |
+| Image backup failure | `No se pudo completar la copia de seguridad de las imágenes.` |
+| Other backup failure | `No se pudo completar la copia de seguridad.` |
+| Pending image cleanup failure | `No se pudo eliminar la imagen pendiente.` |
 
 ### 3.4 Gates and feedback
 
@@ -178,7 +184,7 @@ The endpoint is `GET /api/audit?action=&entity=&q=`. `api::fetch_audit` builds o
 ### 4.2 Hard rules
 
 - Server-side authorization is the boundary. The page gate hides the UI from a non-Administrator, and `/api/audit` independently requires the Administrator role and returns `403` for anyone else. A direct request must fail, not inherit a client omission.
-- Append-only: no create, edit, delete, purge, trim, restore, or “mark reviewed” control exists here. The 5-year retention and trimming belong to the server job/runbook, not this screen. Hiding a row or rewriting metadata here would break the audit trail.
+- Append-only: no create, edit, delete, purge, trim, restore, or “mark reviewed” control exists here. Never hide a row or rewrite stored evidence. Job error translations are display-only; the original diagnostic remains available to administrators through `/api/audit`.
 - The 5-year subtitle is policy, not a client TTL. Do not compute an age badge, do not filter rows by a local clock, and do not offer “delete expired”.
 - Sensitive reads are recorded server-side with actor/action/entity/entity id/metadata. The page displays those rows; it does not generate a sensitive-read event by opening itself. Filtering the log is not reading a patient chart.
 - The verification log (FR-050) appears as its own action/entity rows. Do not expose the raw IP; the server keeps only what the law allows. Do not add a public-code lookup here.

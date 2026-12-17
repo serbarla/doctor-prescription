@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::http::{get_json, post_json, string_field};
+use crate::http::{get_json, get_json_typed, post_json, string_field, RequestError};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionUser {
@@ -24,11 +24,8 @@ pub fn parse_session_user(value: &Value) -> Option<SessionUser> {
     Some(SessionUser { id, email, name })
 }
 
-pub async fn fetch_session() -> Option<SessionUser> {
-    match get_json("/api/auth/get-session").await {
-        Ok(value) => parse_session_user(&value),
-        Err(_) => None,
-    }
+pub async fn fetch_session() -> Result<Value, RequestError> {
+    get_json_typed("/api/auth/get-session").await
 }
 
 pub async fn sign_up(name: &str, email: &str, password: &str) -> Result<Value, String> {
@@ -70,17 +67,6 @@ pub fn mfa_ticket(value: &Value) -> Option<String> {
     string_field(value, &["mfaTicket"])
 }
 
-pub fn is_mfa_setup_required(value: &Value) -> bool {
-    value
-        .get("mfaSetupRequired")
-        .and_then(|flag| flag.as_bool())
-        .unwrap_or(false)
-}
-
-pub fn mfa_setup_ticket(value: &Value) -> Option<String> {
-    string_field(value, &["mfaSetupTicket"])
-}
-
 pub fn recovery_codes(value: &Value) -> Vec<String> {
     value
         .get("recoveryCodes")
@@ -102,8 +88,8 @@ pub async fn verify_mfa(ticket: &str, code: &str) -> Result<Value, String> {
     .await
 }
 
-pub async fn enroll_mfa(ticket: &str) -> Result<Value, String> {
-    post_json("/api/auth/mfa/enroll", json!({ "ticket": ticket })).await
+pub async fn enroll_mfa(password: &str) -> Result<Value, String> {
+    post_json("/api/auth/mfa/enroll", json!({ "password": password })).await
 }
 
 pub async fn confirm_mfa(ticket: &str, code: &str) -> Result<Value, String> {

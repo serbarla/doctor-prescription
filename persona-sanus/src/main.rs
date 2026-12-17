@@ -190,21 +190,28 @@ fn local_failed_count() -> i64 {
         .unwrap_or(0)
 }
 #[cfg(feature = "desktop")]
-fn persist_local_session(token: Option<String>, user: &SessionUser, profile: Option<&Me>) {
-    let Some(token) = token else {
+fn persist_local_session(token: Option<&str>, value: &Value, profile: Option<&Me>) {
+    if http::current_session_token().as_deref() != token {
+        return;
+    }
+    let Some(token) = token else { return };
+    let Some((expires_at, assurance)) = value["session"]["expiresAt"]
+        .as_str()
+        .zip(value["session"]["assurance"].as_str())
+    else {
+        desktop_local::clear_local_session();
         return;
     };
-    http::set_session_token(Some(token.clone()));
-    let user_value = serde_json::json!({
-        "id": user.id,
-        "email": user.email,
-        "name": user.name,
-    });
     let profile_value = profile.and_then(|profile| serde_json::to_value(profile).ok());
-    let expires_at = (chrono::Utc::now() + chrono::Duration::days(30))
-        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    let _ =
-        desktop_local::save_local_session(&token, &user_value, profile_value.as_ref(), &expires_at);
+    if desktop_local::save_local_session(
+        token,
+        &value["user"],
+        profile_value.as_ref(),
+        expires_at,
+        assurance,
+    ).is_err() {
+        desktop_local::clear_local_session();
+    }
 }
 #[cfg(feature = "desktop")]
 fn restore_local_session() -> Option<(SessionUser, Option<Me>)> {
@@ -219,13 +226,14 @@ fn restore_local_session() -> Option<(SessionUser, Option<Me>)> {
 }
 #[cfg(feature = "desktop")]
 fn refresh_local_profile(user: &SessionUser, profile: Option<&Me>) {
+    let Some(token) = http::current_session_token() else { return };
     let user_value = serde_json::json!({
         "id": user.id,
         "email": user.email,
         "name": user.name,
     });
     let profile_value = profile.and_then(|profile| serde_json::to_value(profile).ok());
-    let _ = desktop_local::refresh_local_session(&user_value, profile_value.as_ref());
+    let _ = desktop_local::refresh_local_session(&token, &user_value, profile_value.as_ref());
 }
 #[cfg(feature = "desktop")]
 async fn open_cache_for_network_error(
@@ -704,15 +712,7 @@ async fn drain_outbox() {
             .and_then(|text| serde_json::from_str(text).ok())
             .unwrap_or(serde_json::Value::Null);
         if operation.contains("prescription") {
-            let profile = desktop_local::get_meta(&mut conn, "session_profile")
-                .ok()
-                .flatten()
-                .and_then(|value| serde_json::from_str::<Value>(&value).ok());
-            let actor = profile
-                .as_ref()
-                .and_then(|value| value.pointer("/profile/id"))
-                .and_then(Value::as_str);
-            if actor.is_none() || actor != payload.get("createdBy").and_then(Value::as_str) {
+            if Some(me.profile.id.as_str()) != payload.get("createdBy").and_then(Value::as_str) {
                 let _ = desktop_local::mark_outbox_failed(
                     &mut conn,
                     &id,
@@ -846,14 +846,16 @@ async fn sync_prescription_cache(
         if !same_session(conn) {
             return Err("La sesión cambió durante la sincronización.".to_owned());
         }
-        let result = preview.map_err(|error| error.to_string()).and_then(|preview| {
-            desktop_local::cache_issued_preview_images(
-                conn,
-                &missing,
-                &preview.image_sources,
-                &desktop_local::cache_dir(),
-            )
-        });
+        let result = preview
+            .map_err(|error| error.to_string())
+            .and_then(|preview| {
+                desktop_local::cache_issued_preview_images(
+                    conn,
+                    &missing,
+                    &preview.image_sources,
+                    &desktop_local::cache_dir(),
+                )
+            });
         if let Err(error) = result {
             asset_error.get_or_insert(error);
         }
@@ -1557,37 +1559,52 @@ fn App() -> Element {
 
     use_effect(move || {
         spawn(async move {
-            let persisted = restore_local_session();
-            let reachable = http::is_server_reachable().await;
-            let (session, profile) = if reachable {
-                let live = auth::fetch_session().await;
-                match live {
-                    Some(found) => {
-                        let live_profile = api::fetch_me().await.ok();
-                        http::set_practice(live_profile.as_ref());
-                        if http::practice().is_some() {
-                            let _ = api::register_current_device().await;
-                        }
-                        #[cfg(feature = "desktop")]
-                        refresh_local_profile(&found, live_profile.as_ref());
-                        (Some(found), live_profile)
+            #[cfg(feature = "desktop")]
+            let token = {
+                let token = desktop_local::read_local_session_token();
+                http::set_session_token(token.clone());
+                token
+            };
+            let live = auth::fetch_session().await.map(|value| {
+                auth::parse_session_user(&value).map(|user| (value, user))
+            });
+            let offline = matches!(&live, Err(http::RequestError::Network(_)));
+            let (session, profile) = match live {
+                Ok(Some((value, user))) => {
+                    let profile = api::fetch_me().await.ok();
+                    http::set_practice(profile.as_ref());
+                    if http::practice().is_some() {
+                        let _ = api::register_current_device().await;
                     }
-                    None => {
-                        #[cfg(feature = "desktop")]
-                        clear_persisted_session();
-                        (None, None)
+                    #[cfg(feature = "desktop")]
+                    persist_local_session(token.as_deref(), &value, profile.as_ref());
+                    #[cfg(not(feature = "desktop"))]
+                    let _ = value;
+                    (Some(user), profile)
+                }
+                Err(http::RequestError::Network(_)) => {
+                    match restore_local_session() {
+                        Some((found, profile)) => {
+                            http::set_practice(profile.as_ref());
+                            (Some(found), profile)
+                        }
+                        None => {
+                            #[cfg(feature = "desktop")]
+                            http::set_session_token(None);
+                            (None, None)
+                        }
                     }
                 }
-            } else {
-                match persisted {
-                    Some((found, found_profile)) => {
-                        http::set_practice(found_profile.as_ref());
-                        (Some(found), found_profile)
-                    }
-                    None => (None, None),
+                _ => {
+                    clear_persisted_session();
+                    (None, None)
                 }
             };
-            let status = probe_sync_status().await;
+            let status = if offline {
+                SyncStatus { online: false, pending: local_pending_count(), failed: local_failed_count() }
+            } else {
+                probe_sync_status().await
+            };
             sync.set(status);
             actor.set(profile);
             user.set(session);
@@ -1599,30 +1616,43 @@ fn App() -> Element {
     use_future(move || async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if user.peek().is_some() {
-                if !sync.peek().online && http::is_server_reachable().await {
-                    let Some(session) = user.peek().clone() else { continue };
-                    match api::fetch_me().await {
-                        Ok(profile) => {
-                            http::set_practice(Some(&profile));
-                            refresh_local_profile(&session, Some(&profile));
-                            sync.write().online = true;
-                            actor.set(Some(profile));
-                        }
-                        Err(_) => {
-                            if auth::fetch_session().await.is_none() && http::is_server_reachable().await {
-                                clear_persisted_session();
-                                actor.set(None);
-                                user.set(None);
-                            }
+            if user.peek().is_none() {
+                continue;
+            }
+            let token = http::current_session_token();
+            let scope = http::practice();
+            let live = auth::fetch_session().await;
+            if token != http::current_session_token() || scope != http::practice() {
+                continue;
+            }
+            let online = match live {
+                Ok(value) if auth::parse_session_user(&value).is_some() => {
+                    if !sync.peek().online {
+                        let Ok(profile) = api::fetch_me().await else { continue };
+                        if token != http::current_session_token() || scope != http::practice() {
                             continue;
                         }
+                        persist_local_session(token.as_deref(), &value, Some(&profile));
+                        http::set_practice(Some(&profile));
+                        actor.set(Some(profile));
                     }
+                    if http::practice().is_some() {
+                        ensure_sync_loop();
+                        drain_outbox().await;
+                    }
+                    true
                 }
-                let status = probe_sync_status().await;
-                if *sync.peek() != status {
-                    sync.set(status);
+                Err(http::RequestError::Network(_)) => false,
+                _ => {
+                    clear_persisted_session();
+                    actor.set(None);
+                    user.set(None);
+                    true
                 }
+            };
+            let status = SyncStatus { online, pending: local_pending_count(), failed: local_failed_count() };
+            if *sync.peek() != status {
+                sync.set(status);
             }
         }
     });
@@ -1893,13 +1923,17 @@ fn AuthPage() -> Element {
     let mut submitting = use_signal(|| false);
     let mut mfa_ticket = use_signal(String::new);
     let mut mfa_code = use_signal(String::new);
-    let mut mfa_setup_ticket = use_signal(String::new);
-    let mut mfa_secret = use_signal(String::new);
-    let mut mfa_uri = use_signal(String::new);
     let mut recovery_codes = use_signal(Vec::<String>::new);
+    let mut recovered = use_signal(|| false);
     let mut recovery_mode = use_signal(|| false);
     let mut recovery_code = use_signal(String::new);
     let current = user();
+
+    if !checked() {
+        return rsx! {
+            PageShell { id: "auth-page".to_owned(), LoadingState {} }
+        };
+    }
 
     if !recovery_codes().is_empty() {
         return rsx! {
@@ -1910,7 +1944,7 @@ fn AuthPage() -> Element {
                     }
                     Card {
                         div { class: "ui-stack",
-                            HintText { text: "Estos códigos se muestran una sola vez. Guárdalos en un lugar seguro y sin conexión. Si los pierdes, la recuperación requiere verificación de identidad fuera de línea.".to_owned() }
+                            HintText { text: "Estos códigos se muestran una sola vez. Guárdalos en un lugar seguro y sin conexión.".to_owned() }
                             pre { class: "ui-break",
                                 for code in recovery_codes() {
                                     "{code}\n"
@@ -1975,12 +2009,8 @@ fn AuthPage() -> Element {
     let apply_session = move |value: Value| async move {
         #[cfg(feature = "desktop")]
         let token = http::current_session_token();
-        #[cfg(not(feature = "desktop"))]
-        let token: Option<String> = None;
         let codes = auth::recovery_codes(&value);
-        let from_response = auth::parse_session_user(&value);
-        let refreshed = auth::fetch_session().await;
-        let session = refreshed.or(from_response);
+        let session = auth::parse_session_user(&value);
         let profile = match session {
             Some(_) => api::fetch_me().await.ok(),
             None => None,
@@ -1989,14 +2019,9 @@ fn AuthPage() -> Element {
         if http::practice().is_some() {
             let _ = api::register_current_device().await;
         }
-        if let Some(found) = &session {
-            #[cfg(feature = "desktop")]
-            persist_local_session(token.clone(), found, profile.as_ref());
-            #[cfg(not(feature = "desktop"))]
-            {
-                let _ = found;
-                let _ = &token;
-            }
+        #[cfg(feature = "desktop")]
+        if session.is_some() {
+            persist_local_session(token.as_deref(), &value, profile.as_ref());
         }
         actor.set(profile);
         user.set(session.clone());
@@ -2009,7 +2034,6 @@ fn AuthPage() -> Element {
         if !codes.is_empty() {
             recovery_codes.set(codes);
             mfa_ticket.set(String::new());
-            mfa_setup_ticket.set(String::new());
             return;
         }
         navigator.push(Route::Dashboard {});
@@ -2039,19 +2063,10 @@ fn AuthPage() -> Element {
             };
             match result {
                 Ok(value) => {
-                    if auth::is_mfa_setup_required(&value) {
-                        if let Some(ticket) = auth::mfa_setup_ticket(&value) {
-                            mfa_setup_ticket.set(ticket);
-                            mfa_secret.set(String::new());
-                            mfa_uri.set(String::new());
-                            mfa_code.set(String::new());
-                        }
-                        submitting.set(false);
-                        return;
-                    }
                     if auth::is_mfa_required(&value) {
                         if let Some(ticket) = auth::mfa_ticket(&value) {
                             mfa_ticket.set(ticket);
+                            mfa_code.set(String::new());
                         }
                         submitting.set(false);
                         return;
@@ -2091,74 +2106,6 @@ fn AuthPage() -> Element {
         });
     };
 
-    let start_enrollment = move |_| {
-        if submitting() {
-            return;
-        }
-        let ticket = mfa_setup_ticket();
-        if ticket.is_empty() {
-            return;
-        }
-        error.set(String::new());
-        submitting.set(true);
-        spawn(async move {
-            match auth::enroll_mfa(&ticket).await {
-                Ok(value) => {
-                    if let Some(secret) = http::string_field(&value, &["secret"]) {
-                        mfa_secret.set(secret);
-                    }
-                    if let Some(uri) = http::string_field(&value, &["uri"]) {
-                        mfa_uri.set(uri);
-                    }
-                    submitting.set(false);
-                }
-                Err(message) => {
-                    submitting.set(false);
-                    error.set(message);
-                }
-            }
-        });
-    };
-
-    let confirm_enrollment = move |_| {
-        if submitting() {
-            return;
-        }
-        let ticket = mfa_setup_ticket();
-        let code = mfa_code().trim().to_string();
-        if ticket.is_empty() || code.is_empty() {
-            error.set("Ingresa el código de verificación.".to_string());
-            return;
-        }
-        error.set(String::new());
-        submitting.set(true);
-        spawn(async move {
-            match auth::confirm_mfa(&ticket, &code).await {
-                Ok(value) => {
-                    apply_session(value).await;
-                }
-                Err(message) => {
-                    submitting.set(false);
-                    error.set(message);
-                }
-            }
-        });
-    };
-
-    let cancel_enrollment = move |_| {
-        let ticket = mfa_setup_ticket();
-        if !ticket.is_empty() {
-            spawn(async move {
-                let _ = auth::cancel_mfa(&ticket).await;
-            });
-        }
-        mfa_setup_ticket.set(String::new());
-        mfa_secret.set(String::new());
-        mfa_uri.set(String::new());
-        mfa_code.set(String::new());
-        error.set(String::new());
-    };
-
     let recover = move |_| {
         if submitting() {
             return;
@@ -2174,16 +2121,14 @@ fn AuthPage() -> Element {
         submitting.set(true);
         spawn(async move {
             match auth::recover_mfa(&email_value, &password_value, &code_value).await {
-                Ok(value) => {
-                    if let Some(ticket) = auth::mfa_setup_ticket(&value) {
-                        mfa_setup_ticket.set(ticket);
-                    }
+                Ok(_) => {
+                    clear_persisted_session();
                     recovery_mode.set(false);
                     recovery_code.set(String::new());
                     password.set(String::new());
-                    mfa_secret.set(String::new());
-                    mfa_uri.set(String::new());
+                    mfa_ticket.set(String::new());
                     mfa_code.set(String::new());
+                    recovered.set(true);
                     submitting.set(false);
                 }
                 Err(message) => {
@@ -2205,8 +2150,8 @@ fn AuthPage() -> Element {
             div { class: "ui-auth-shell",
                 div { class: "ui-auth-head",
                     h1 { class: "ui-auth-title",
-                        if !mfa_setup_ticket().is_empty() || recovery_mode() {
-                            "Protege tu cuenta"
+                        if recovery_mode() {
+                            "Recupera tu cuenta"
                         } else if sign_up_mode() {
                             "Crea tu cuenta"
                         } else {
@@ -2214,70 +2159,7 @@ fn AuthPage() -> Element {
                         }
                     }
                 }
-                if !mfa_setup_ticket().is_empty() {
-                    Card {
-                        div { class: "ui-stack",
-                            HintText { text: "La verificación en dos pasos es obligatoria para tu rol. Debes configurarla antes de continuar.".to_owned() }
-                            if mfa_secret().is_empty() {
-                                ActionRow {
-                                    Button {
-                                        variant: ButtonVariant::Primary,
-                                        disabled: submitting(),
-                                        loading: submitting(),
-                                        onclick: start_enrollment,
-                                        if submitting() { "Procesando..." } else { "Comenzar configuración" }
-                                    }
-                                    Button {
-                                        variant: ButtonVariant::Secondary,
-                                        disabled: submitting(),
-                                        onclick: cancel_enrollment,
-                                        "Cancelar"
-                                    }
-                                }
-                            } else {
-                                p { class: "ui-break", "Secreto: {mfa_secret}" }
-                                p { class: "ui-break", "URI: {mfa_uri}" }
-                                HintText { text: "Escanea el URI o copia el secreto en tu aplicación de autenticación. Estos datos se muestran una sola vez.".to_owned() }
-                                TextField {
-                                    label: "Código de verificación".to_owned(),
-                                    value: mfa_code(),
-                                    oninput: move |next| mfa_code.set(next),
-                                    placeholder: String::new(),
-                                    hint: None,
-                                    error: None,
-                                    autocomplete: "one-time-code".to_owned(),
-                                    spellcheck: false,
-                                    required: false,
-                                    disabled: false,
-                                    readonly: false,
-                                    min: None,
-                                    max: None,
-                                    step: None,
-                                    wide: true,
-                                    hide_label: false,
-                                }
-                                ActionRow {
-                                    Button {
-                                        variant: ButtonVariant::Primary,
-                                        disabled: submitting() || mfa_code().trim().is_empty(),
-                                        loading: submitting(),
-                                        onclick: confirm_enrollment,
-                                        if submitting() { "Procesando..." } else { "Confirmar activación" }
-                                    }
-                                    Button {
-                                        variant: ButtonVariant::Secondary,
-                                        disabled: submitting(),
-                                        onclick: cancel_enrollment,
-                                        "Cancelar"
-                                    }
-                                }
-                            }
-                            if !error().is_empty() {
-                                ErrorText { text: error() }
-                            }
-                        }
-                    }
-                } else if !mfa_ticket().is_empty() {
+                if !mfa_ticket().is_empty() {
                     Card {
                         FormGrid { columns: FormColumns::One,
                             TextField {
@@ -2323,12 +2205,23 @@ fn AuthPage() -> Element {
                                 },
                                 "Volver"
                             }
+                            Button {
+                                variant: ButtonVariant::Ghost,
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    mfa_ticket.set(String::new());
+                                    mfa_code.set(String::new());
+                                    error.set(String::new());
+                                    recovery_mode.set(true);
+                                },
+                                "¿Perdiste tu autenticador?"
+                            }
                         }
                     }
                 } else if recovery_mode() {
                     Card {
                         div { class: "ui-stack",
-                            HintText { text: "Usa uno de los códigos de recuperación que guardaste al activar la verificación. Se consumirá y deberás configurar un nuevo autenticador.".to_owned() }
+                            HintText { text: "Usa tu contraseña y un código de recuperación. Se desactivará la verificación en dos pasos y tendrás que iniciar sesión de nuevo.".to_owned() }
                             FormGrid { columns: FormColumns::One,
                                 TextField {
                                     label: "Correo".to_owned(),
@@ -2376,6 +2269,9 @@ fn AuthPage() -> Element {
                         }
                     }
                 } else {
+                    if recovered() {
+                        HintText { text: "Verificación en dos pasos desactivada. Inicia sesión con tu contraseña.".to_owned() }
+                    }
                     div { class: "ui-segmented", aria_label: "Tipo de acceso",
                         Button {
                             variant: ButtonVariant::Ghost,
@@ -3571,6 +3467,8 @@ fn SettingsUsers() -> Element {
 fn SettingsProfile() -> Element {
     let mut actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
+    let sync = use_context::<Signal<SyncStatus>>();
+    let online = use_memo(move || sync().online);
     let navigator = use_navigator();
     let mut initialized = use_signal(|| false);
     let mut display_name = use_signal(String::new);
@@ -3581,13 +3479,16 @@ fn SettingsProfile() -> Element {
     let mut email = use_signal(String::new);
     let mut message = use_signal(String::new);
     let mut saving = use_signal(|| false);
-    let mut mfa_enabled = use_signal(|| false);
+    let mut mfa_enabled = use_signal(|| None::<bool>);
+    let mut mfa_password = use_signal(String::new);
+    let mut mfa_setup = use_signal(|| None::<(String, String)>);
+    let mut mfa_code = use_signal(String::new);
     let mut mfa_message = use_signal(String::new);
     let mut mfa_codes = use_signal(Vec::<String>::new);
     let mut current_password = use_signal(String::new);
     let mut new_password = use_signal(String::new);
     let mut password_message = use_signal(String::new);
-    let mut mfa_busy = use_signal(String::new);
+    let mut mfa_busy = use_signal(|| false);
     let mut password_busy = use_signal(|| false);
     let mut message_error = use_signal(|| false);
     let mut mfa_message_error = use_signal(|| false);
@@ -3612,12 +3513,22 @@ fn SettingsProfile() -> Element {
             phone.set(doctor.phone.unwrap_or_default());
             email.set(doctor.email.unwrap_or_default());
         }
-        spawn(async move {
-            if let Ok(enabled) = auth::mfa_status().await {
-                mfa_enabled.set(enabled);
-            }
-        });
         initialized.set(true);
+    });
+
+    use_effect(move || {
+        if online() && initialized() {
+            spawn(async move {
+                match auth::mfa_status().await {
+                    Ok(enabled) => mfa_enabled.set(Some(enabled)),
+                    Err(error) => {
+                        mfa_enabled.set(None);
+                        mfa_message.set(error);
+                        mfa_message_error.set(true);
+                    }
+                }
+            });
+        }
     });
 
     let current = actor();
@@ -3636,7 +3547,6 @@ fn SettingsProfile() -> Element {
         };
     };
     let is_doctor = profile.is_doctor();
-    let is_admin = profile.is_administrator();
     let subtitle = match profile.clinic {
         Some(clinic) => format!(
             "Clínica: {} · Rol: {}",
@@ -3734,39 +3644,65 @@ fn SettingsProfile() -> Element {
                 }
             }
             div { class: "ui-columns",
-                if is_doctor || is_admin {
-                    SectionCard { title: "Verificación en dos pasos".to_owned(), description: None,
-                        HintText {
-                            text: if mfa_enabled() {
-                                "Activada. Es obligatoria para tu rol y se pedirá el código en cada inicio de sesión.".to_owned()
-                            } else {
-                                "Obligatoria para tu rol. Cierra sesión y vuelve a entrar para configurarla antes de usar la aplicación.".to_owned()
+                SectionCard { title: "Verificación en dos pasos".to_owned(), description: None,
+                    if !online() {
+                        HintText { text: "Conéctate a internet para consultar o cambiar la verificación en dos pasos.".to_owned() }
+                    } else if mfa_enabled() == Some(true) {
+                        HintText { text: "Activada. Usa tu autenticador cada vez que inicies sesión.".to_owned() }
+                        HintText { text: "Si pierdes el autenticador, usa tu contraseña y un código de recuperación. Regenerarlos invalida los códigos anteriores.".to_owned() }
+                        ActionRow {
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                disabled: mfa_busy(),
+                                onclick: move |_| {
+                                    mfa_busy.set(true);
+                                    spawn(async move {
+                                        match auth::regenerate_recovery_codes().await {
+                                            Ok(codes) => {
+                                                mfa_codes.set(codes);
+                                                mfa_message.set("Nuevos códigos de recuperación generados.".to_owned());
+                                                mfa_message_error.set(false);
+                                            }
+                                            Err(error) => {
+                                                mfa_message.set(error);
+                                                mfa_message_error.set(true);
+                                            }
+                                        }
+                                        mfa_busy.set(false);
+                                    });
+                                },
+                                "Regenerar códigos de recuperación"
                             }
                         }
-                        if mfa_enabled() {
-                            HintText { text: "Los códigos de recuperación permiten volver a entrar si pierdes el autenticador. Regenerarlos invalida todos los códigos anteriores.".to_owned() }
-                            if !mfa_codes().is_empty() {
-                                pre { class: "ui-break",
-                                    for code in mfa_codes() {
-                                        "{code}\n"
-                                    }
-                                }
-                                HintText { text: "Se muestran una sola vez. Guárdalos sin conexión y no los compartas.".to_owned() }
-                            }
-                            ActionRow {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    disabled: mfa_busy() == "codes",
-                                    onclick: move |_| {
-                                        if mfa_busy() == "codes" {
-                                            return;
-                                        }
-                                        mfa_busy.set("codes".to_string());
+                    } else if let Some((ticket, secret)) = mfa_setup() {
+                        HintText { text: "Agrega esta clave a tu aplicación de autenticación. Luego ingresa el código que genera.".to_owned() }
+                        p { class: "ui-break", "Clave del autenticador: {secret}" }
+                        TextField {
+                            label: "Código de verificación".to_owned(),
+                            value: mfa_code(),
+                            oninput: move |next| mfa_code.set(next),
+                            autocomplete: "one-time-code".to_owned(),
+                            spellcheck: false,
+                        }
+                        ActionRow {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                disabled: mfa_busy() || mfa_code().trim().is_empty(),
+                                onclick: {
+                                    let ticket = ticket.clone();
+                                    move |_| {
+                                        mfa_busy.set(true);
+                                        let ticket = ticket.clone();
                                         spawn(async move {
-                                            match auth::regenerate_recovery_codes().await {
-                                                Ok(codes) => {
-                                                    mfa_codes.set(codes);
-                                                    mfa_message.set("Nuevos códigos de recuperación generados.".to_string());
+                                            match auth::confirm_mfa(&ticket, &mfa_code()).await {
+                                                Ok(value) => {
+                                                    #[cfg(feature = "desktop")]
+                                                    persist_local_session(http::current_session_token().as_deref(), &value, actor.peek().as_ref());
+                                                    mfa_setup.set(None);
+                                                    mfa_code.set(String::new());
+                                                    mfa_codes.set(auth::recovery_codes(&value));
+                                                    mfa_enabled.set(Some(true));
+                                                    mfa_message.set("Verificación en dos pasos activada.".to_owned());
                                                     mfa_message_error.set(false);
                                                 }
                                                 Err(error) => {
@@ -3774,19 +3710,85 @@ fn SettingsProfile() -> Element {
                                                     mfa_message_error.set(true);
                                                 }
                                             }
-                                            mfa_busy.set(String::new());
+                                            mfa_busy.set(false);
                                         });
-                                    },
-                                    if mfa_busy() == "codes" { "Generando..." } else { "Regenerar códigos de recuperación" }
-                                }
+                                    }
+                                },
+                                "Confirmar activación"
+                            }
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                disabled: mfa_busy(),
+                                onclick: move |_| {
+                                    mfa_setup.set(None);
+                                    mfa_code.set(String::new());
+                                    mfa_message.set(String::new());
+                                    let ticket = ticket.clone();
+                                    spawn(async move {
+                                        let _ = auth::cancel_mfa(&ticket).await;
+                                    });
+                                },
+                                "Cancelar"
                             }
                         }
-                        if !mfa_message().is_empty() {
-                            if mfa_message_error() {
-                                ErrorText { text: mfa_message() }
-                            } else {
-                                HintText { text: mfa_message() }
+                    } else if mfa_enabled() == Some(false) {
+                        HintText { text: "Desactivada. Puedes agregar un autenticador para proteger tu cuenta.".to_owned() }
+                        TextField {
+                            label: "Contraseña para activar la verificación".to_owned(),
+                            value: mfa_password(),
+                            oninput: move |next| mfa_password.set(next),
+                            input_type: "password".to_owned(),
+                            autocomplete: "current-password".to_owned(),
+                        }
+                        ActionRow {
+                            Button {
+                                variant: ButtonVariant::Primary,
+                                disabled: mfa_password().is_empty() || mfa_busy(),
+                                onclick: move |_| {
+                                    mfa_busy.set(true);
+                                    mfa_message.set(String::new());
+                                    let password = mfa_password();
+                                    mfa_password.set(String::new());
+                                    spawn(async move {
+                                        let setup = auth::enroll_mfa(&password).await.and_then(|value| {
+                                            http::string_field(&value, &["ticket"])
+                                                .zip(http::string_field(&value, &["secret"]))
+                                                .ok_or_else(|| "No se pudo iniciar la configuración.".to_owned())
+                                        });
+                                        match setup {
+                                            Ok(setup) => mfa_setup.set(Some(setup)),
+                                            Err(error) => {
+                                                mfa_message.set(error);
+                                                mfa_message_error.set(true);
+                                            }
+                                        }
+                                        mfa_busy.set(false);
+                                    });
+                                },
+                                "Configurar verificación en dos pasos"
                             }
+                        }
+                    }
+                    if !mfa_codes().is_empty() {
+                        HintText { text: "Los códigos se muestran una sola vez. Guárdalos sin conexión y no los compartas.".to_owned() }
+                        pre { class: "ui-break",
+                            for code in mfa_codes() {
+                                "{code}\n"
+                            }
+                        }
+                        ActionRow {
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                onclick: move |_| mfa_codes.set(Vec::new()),
+                                "He guardado mis códigos"
+                            }
+                        }
+                    }
+                    if !mfa_message().is_empty() {
+                        if mfa_message_error() {
+                            ErrorText { text: mfa_message() }
+                        } else {
+                            HintText { text: mfa_message() }
                         }
                     }
                 }
@@ -3819,7 +3821,11 @@ fn SettingsProfile() -> Element {
                                 password_busy.set(true);
                                 spawn(async move {
                                     match auth::change_password(&current_password(), &new_password()).await {
-                                        Ok(_) => {
+                                        Ok(value) => {
+                                            #[cfg(feature = "desktop")]
+                                            persist_local_session(http::current_session_token().as_deref(), &value, actor.peek().as_ref());
+                                            #[cfg(not(feature = "desktop"))]
+                                            let _ = value;
                                             current_password.set(String::new());
                                             new_password.set(String::new());
                                             password_message.set("Contraseña cambiada. Sesión renovada.".to_string());
@@ -3883,7 +3889,10 @@ fn Audit() -> Element {
         loaded.set(false);
         spawn(async move {
             match api::fetch_audit(&action_value, &entity_value, &q_value).await {
-                Ok(found) => {
+                Ok(mut found) => {
+                    for row in &mut found {
+                        ui::localize_audit_error(row);
+                    }
                     message.set(String::new());
                     rows.set(found);
                 }
@@ -6524,16 +6533,8 @@ fn Prescriptions(status: Option<String>) -> Element {
                         rows.set(mapped);
                         let mut errors = Vec::new();
                         if let Ok(all) = desktop_local::outbox_rows(&mut conn) {
-                            let actor = desktop_local::get_meta(&mut conn, "session_profile")
-                                .ok()
-                                .flatten()
-                                .and_then(|value| serde_json::from_str::<Value>(&value).ok())
-                                .and_then(|value| {
-                                    value
-                                        .pointer("/profile/id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                });
+                            let scope = http::practice();
+                            let actor = scope.as_ref().map(|scope| scope.profile_id.as_str());
                             for value in all {
                                 if value.get("status").and_then(serde_json::Value::as_str)
                                     == Some("failed")

@@ -555,6 +555,13 @@ pub(crate) async fn require_actor(
     headers: &HeaderMap,
 ) -> Result<ActorContext, AuthError> {
     let actor = session_actor(state, headers).await?;
+    if actor.profile.account_kind.as_deref() == Some("patient") {
+        auth_server::with_conn(&state.pool, move |conn| {
+            crate::patient_portal::record_denial(conn, &actor.profile.id, &auth_server::now())
+        })
+        .await?;
+        return Err(AuthError::Forbidden("Sin pertenencia a una clínica.".to_owned()));
+    }
     let clinic_id = actor.clinic_id()?;
     if headers.get("x-practice-id").is_some_and(|id| id != clinic_id)
         || headers.get("x-profile-id").is_some_and(|id| id != actor.profile.id.as_str())
@@ -1429,6 +1436,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/devices/revoke", post(revoke_device))
         .route("/api/settings/users", get(list_users))
         .merge(crate::doctor_invitations::router())
+        .merge(crate::patient_portal::router())
         .route("/api/settings/users/role", post(set_role))
         .route("/api/settings/users/remove", post(remove_member))
         .route("/api/settings/users/disable", post(disable_profile))

@@ -86,6 +86,10 @@ fn with_credentials(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder
             .header("X-Profile-Id", &scope.profile_id),
         None => builder,
     };
+    with_session(builder)
+}
+
+fn with_session(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     #[cfg(target_arch = "wasm32")]
     return builder.fetch_credentials_include();
     #[cfg(not(target_arch = "wasm32"))]
@@ -232,6 +236,36 @@ pub async fn get_json_typed(path: &str) -> Result<Value, RequestError> {
 pub async fn get_json(path: &str) -> Result<Value, String> {
     send(with_credentials(client().get(url(path)))).await
 }
+
+pub(crate) fn opaque_segment(id: &str) -> Result<&str, RequestError> {
+    if !id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        Ok(id)
+    } else {
+        Err(RequestError::Response("Identificador no válido.".to_owned()))
+    }
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn portal_pdf(id: &str) -> Result<impl AsRef<[u8]>, RequestError> {
+    let path = crate::api::portal_pdf_path(id)?;
+    let response = pdf_response(with_session(client().get(url(&path)))).await?;
+    if !response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/pdf"))
+    {
+        return Err(RequestError::Response("La respuesta no contiene un PDF.".to_owned()));
+    }
+    response
+        .bytes()
+        .await
+        .map_err(|_| RequestError::Network(UNREADABLE.to_owned()))
+}
+
 #[cfg(feature = "desktop")]
 pub(crate) async fn prescription_pdf(id: &str) -> Result<(Vec<u8>, String), RequestError> {
     #[cfg(all(test, feature = "server"))]
@@ -250,9 +284,7 @@ fn pdf_request(client: &reqwest::Client, base: &str, id: &str) -> reqwest::Reque
 }
 
 #[cfg(feature = "desktop")]
-async fn prescription_pdf_request(
-    request: reqwest::RequestBuilder,
-) -> Result<(Vec<u8>, String), RequestError> {
+async fn pdf_response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, RequestError> {
     let response = request
         .send()
         .await
@@ -262,6 +294,14 @@ async fn prescription_pdf_request(
         let value = response.json::<Value>().await.unwrap_or(Value::Null);
         return Err(RequestError::Response(error_message(&value, status)));
     }
+    Ok(response)
+}
+
+#[cfg(feature = "desktop")]
+async fn prescription_pdf_request(
+    request: reqwest::RequestBuilder,
+) -> Result<(Vec<u8>, String), RequestError> {
+    let response = pdf_response(request).await?;
     let header = response
         .headers()
         .get(reqwest::header::CONTENT_DISPOSITION)

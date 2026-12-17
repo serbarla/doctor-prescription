@@ -19,7 +19,7 @@ pub(super) async fn fixture() -> db::DbPool {
     .await
 }
 
-async fn fixture_with_pool(pool: db::DbPool) -> db::DbPool {
+pub(super) async fn fixture_with_pool(pool: db::DbPool) -> db::DbPool {
     {
         let mut conn = pool.get().unwrap();
         conn.run_pending_migrations(db::MIGRATIONS).unwrap();
@@ -640,11 +640,38 @@ async fn public_verification_remains_minimal() {
     assert!(!text.contains("signed-a"));
 }
 
-pub(super) async fn router_fixture(pool: &db::DbPool) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) fn http_router(pool: &db::DbPool) -> axum::Router {
     let state = state(pool);
-    let router = crate::api_server::router(state.clone())
+    crate::api_server::router(state.clone())
         .merge(crate::pdf_server::router(state.clone()))
-        .merge(crate::sync_server::router(state));
+        .merge(crate::sync_server::router(state))
+}
+
+pub(super) async fn dispatch(
+    app: &axum::Router,
+    who: Option<&str>,
+    method: axum::http::Method,
+    path: &str,
+    data: Option<serde_json::Value>,
+) -> axum::response::Response {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+
+    let mut request = Request::builder().method(method).uri(path);
+    if let Some(who) = who {
+        request = request.header(axum::http::header::COOKIE, format!("persona_session={who}"));
+    }
+    let payload = if let Some(data) = data {
+        request = request.header(axum::http::header::CONTENT_TYPE, "application/json");
+        Body::from(data.to_string())
+    } else {
+        Body::empty()
+    };
+    app.clone().oneshot(request.body(payload).unwrap()).await.unwrap()
+}
+
+pub(super) async fn router_fixture(pool: &db::DbPool) -> (String, tokio::task::JoinHandle<()>) {
+    let router = http_router(pool);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -668,6 +695,99 @@ pub(super) async fn request(
     let response = req.send().await.unwrap();
     let status = response.status();
     (status, response.bytes().await.unwrap().to_vec())
+}
+
+#[tokio::test]
+async fn linked_patients_cannot_use_staff_prescription_sync_or_cache_routes() {
+    use axum::http::{header, Method, StatusCode};
+    use serde_json::{json, Value};
+
+    use crate::schema::audit_log;
+
+    let pool = fixture().await;
+    crate::patient_prescription_access_tests::seed_portal_accounts(&pool);
+    let app = http_router(&pool);
+    crate::patient_prescription_access_tests::link_record(&app, "a", "p").await;
+
+    let portal = dispatch(
+        &app,
+        Some("portal-a"),
+        Method::GET,
+        "/api/portal/prescriptions/signed-a",
+        None,
+    )
+    .await;
+    assert_eq!(portal.status(), StatusCode::OK);
+    assert_eq!(portal.headers()[header::CACHE_CONTROL], "no-store");
+
+    let denials = || {
+        audit_log::table
+            .filter(audit_log::action.eq("deny_patient_portal_access"))
+            .select((audit_log::entity, audit_log::entity_id, audit_log::metadata_json))
+            .load::<(String, String, Option<String>)>(&mut *pool.get().unwrap())
+            .unwrap()
+    };
+    let before = denials().len();
+    let reads = [
+        "/api/patients",
+        "/api/patients/p",
+        "/api/patients/p/portal-links",
+        "/api/prescriptions",
+        "/api/prescriptions/signed-a",
+        "/api/prescriptions/signed-a/preview",
+        "/api/prescriptions/signed-a/pdf",
+        "/api/pdf/config",
+        "/api/devices",
+        "/api/sync/state",
+        "/api/sync/events",
+    ];
+    for path in &reads {
+        let response = dispatch(&app, Some("portal-a"), Method::GET, path, None).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "GET {path}");
+    }
+
+    let writes = [
+        (
+            Method::POST,
+            "/api/devices/register",
+            json!({"deviceId":"portal-device","platform":"desktop"}),
+        ),
+        (
+            Method::PUT,
+            "/api/prescriptions/draft-a",
+            json!({"expectedRevision":0,"diagnosis":"portal write"}),
+        ),
+    ];
+    let expected = reads.len() + writes.len();
+    for (method, path, payload) in writes {
+        let response = dispatch(&app, Some("portal-a"), method.clone(), path, Some(payload)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{method} {path}");
+    }
+    let audit = denials();
+    assert_eq!(audit.len(), before + expected);
+    assert!(audit.iter().all(|event| event == &audit[0]), "{audit:?}");
+    for (entity, id, metadata) in audit {
+        assert_eq!((&entity[..], &id[..]), ("patient_portal", "denied"));
+        if let Some(metadata) = metadata {
+            for private in ["/api/", "signed-a", "draft-a", "portal-device", "portal write"] {
+                assert!(!metadata.contains(private), "denial disclosed {private}: {metadata}");
+            }
+        }
+    }
+
+    let profile = dispatch(&app, Some("portal-a"), Method::GET, "/api/me", None).await;
+    assert_eq!(profile.status(), StatusCode::OK);
+    let profile: Value = serde_json::from_slice(&body(profile).await).unwrap();
+    assert_eq!(profile["accountKind"], "patient");
+    assert_eq!(profile["practices"], json!([]));
+    for key in ["clinic", "role", "doctor"] {
+        assert_eq!(profile[key], Value::Null, "{key}");
+    }
+
+    let staff = dispatch(&app, Some("a"), Method::GET, "/api/prescriptions/draft-a", None).await;
+    assert_eq!(staff.status(), StatusCode::OK);
+    let staff: Value = serde_json::from_slice(&body(staff).await).unwrap();
+    assert_eq!(staff["diagnosis"], "private A");
 }
 
 #[tokio::test]

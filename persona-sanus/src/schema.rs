@@ -128,6 +128,20 @@ diesel::table! {
 }
 
 diesel::table! {
+    patient_portal_links (id) {
+        id -> Text,
+        patient_id -> Text,
+        clinic_id -> Text,
+        profile_id -> Text,
+        created_by -> Nullable<Text>,
+        status -> Text,
+        created_at -> Text,
+        expires_at -> Text,
+        decided_at -> Nullable<Text>,
+    }
+}
+
+diesel::table! {
     patients (id) {
         id -> Text,
         clinic_id -> Text,
@@ -326,6 +340,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     devices,
     doctors,
     patients,
+    patient_portal_links,
     templates,
     template_versions,
     template_version_assets,

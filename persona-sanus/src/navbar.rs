@@ -151,11 +151,12 @@ pub(crate) fn Navbar() -> Element {
         if !checked() || matches!(route, Route::AuthPage {}) {
             return None;
         }
+        let portal = matches!(route, Route::Portal {} | Route::PortalPrescription { .. });
         match actor().as_ref() {
-            Some(me) if me.is_patient() && !matches!(route, Route::Portal {}) => Some(Route::Portal {}),
+            Some(me) if me.is_patient() && !portal => Some(Route::Portal {}),
             Some(me) if me.needs_onboarding() => Some(Route::AuthPage {}),
-            Some(me) if !me.is_patient() && matches!(route, Route::Portal {}) => Some(Route::Dashboard {}),
-            None if user().is_some() || matches!(route, Route::Portal {}) => Some(Route::AuthPage {}),
+            Some(me) if !me.is_patient() && portal => Some(Route::Dashboard {}),
+            None if user().is_some() || portal => Some(Route::AuthPage {}),
             _ => None,
         }
     };

@@ -1,5 +1,8 @@
 use crate::device;
-use crate::http::{delete_json, encode_query, get_json, post_file, post_json, put_json};
+use crate::http::{
+    delete_json, encode_query, get_json, get_json_typed, opaque_segment, post_file, post_json,
+    post_json_typed, put_json, RequestError,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -147,6 +150,156 @@ pub enum PatientCreateOutcome {
 #[derive(Debug, Deserialize)]
 struct PatientsResponse {
     patients: Vec<Patient>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PortalLinkStatus {
+    Pending,
+    Accepted,
+    Revoked,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PortalLink {
+    pub id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub clinic_name: String,
+    pub status: PortalLinkStatus,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PortalLinkAction {
+    Accept,
+    Reject,
+    Revoke,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PortalPrescriptionSummary {
+    pub id: String,
+    pub clinic_name: String,
+    pub status: String,
+    pub rx_number: Option<i32>,
+    pub issued_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PortalPrescription {
+    #[serde(flatten)]
+    pub summary: PortalPrescriptionSummary,
+    pub diagnosis: Option<String>,
+    pub instructions: Option<String>,
+    pub warning_signs: Option<String>,
+    pub medications: Vec<crate::forms::MedicationBlock>,
+}
+
+async fn portal_get<T: serde::de::DeserializeOwned>(path: &str) -> Result<T, RequestError> {
+    serde_json::from_value(get_json_typed(path).await?)
+        .map_err(|_| RequestError::Response("No se pudo leer la respuesta del portal.".to_owned()))
+}
+
+fn record_portal_path(patient_id: &str) -> Result<String, RequestError> {
+    Ok(format!(
+        "/api/patients/{}/portal-links",
+        opaque_segment(patient_id)?
+    ))
+}
+
+pub(crate) async fn fetch_record_portal_links(
+    patient_id: &str,
+) -> Result<Vec<PortalLink>, RequestError> {
+    portal_get(&record_portal_path(patient_id)?).await
+}
+
+pub(crate) async fn request_record_portal_link(
+    patient_id: &str,
+    email: &str,
+    identity_verified: bool,
+) -> Result<(), RequestError> {
+    post_json_typed(
+        &record_portal_path(patient_id)?,
+        json!({"email": email.trim(), "identityVerified": identity_verified}),
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) async fn revoke_record_portal_link(
+    patient_id: &str,
+    link_id: &str,
+) -> Result<(), RequestError> {
+    let path = record_portal_path(patient_id)?;
+    let link_id = opaque_segment(link_id)?;
+    post_json_typed(&format!("{path}/{link_id}/revoke"), json!({}))
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn fetch_portal_links() -> Result<Vec<PortalLink>, RequestError> {
+    portal_get("/api/portal/links").await
+}
+
+pub(crate) async fn update_portal_link(
+    link_id: &str,
+    action: PortalLinkAction,
+) -> Result<(), RequestError> {
+    let id = opaque_segment(link_id)?;
+    let action = match action {
+        PortalLinkAction::Accept => "accept",
+        PortalLinkAction::Reject => "reject",
+        PortalLinkAction::Revoke => "revoke",
+    };
+    post_json_typed(&format!("/api/portal/links/{id}/{action}"), json!({}))
+        .await
+        .map(|_| ())
+}
+
+pub(crate) async fn fetch_portal_prescriptions(
+    limit: u32,
+    offset: u32,
+) -> Result<Vec<PortalPrescriptionSummary>, RequestError> {
+    portal_get(&format!(
+        "/api/portal/prescriptions?limit={limit}&offset={offset}"
+    ))
+    .await
+}
+
+fn portal_prescription_path(id: &str) -> Result<String, RequestError> {
+    Ok(format!("/api/portal/prescriptions/{}", opaque_segment(id)?))
+}
+
+pub(crate) async fn fetch_portal_prescription(id: &str) -> Result<PortalPrescription, RequestError> {
+    portal_get(&portal_prescription_path(id)?).await
+}
+
+#[cfg(any(feature = "desktop", target_arch = "wasm32", test))]
+pub(crate) fn portal_pdf_path(id: &str) -> Result<String, RequestError> {
+    Ok(format!("{}/pdf", portal_prescription_path(id)?))
+}
+
+#[cfg(test)]
+mod portal_path_tests {
+    use super::*;
+
+    #[test]
+    fn direct_route_id_cannot_retarget_a_portal_request() {
+        for id in [
+            "", ".", "..", ".%2e", "%2e%2e", "../staff", "a/b", "a\\b", "%2F",
+            "%252f", "a?limit=1", "a#b", " a", "a\tb", "á",
+        ] {
+            assert!(portal_pdf_path(id).is_err(), "{id:?}");
+            assert!(record_portal_path(id).is_err(), "{id:?}");
+        }
+        assert_eq!(
+            portal_pdf_path("0192a11b-4ad8-772b-bcae-3a5578a2fea8").unwrap(),
+            "/api/portal/prescriptions/0192a11b-4ad8-772b-bcae-3a5578a2fea8/pdf"
+        );
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

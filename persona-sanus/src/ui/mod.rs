@@ -21,6 +21,7 @@ mod icon;
 mod layout;
 #[allow(dead_code)]
 mod marketing;
+pub(crate) mod portal;
 pub(crate) mod registration;
 
 #[cfg(debug_assertions)]

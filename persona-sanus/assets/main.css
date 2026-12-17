@@ -2437,6 +2437,11 @@ input[type="file"]:focus-visible {
   grid-template-columns: minmax(0, 1fr);
 }
 
+.ui-portal-copy {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .ui-auth-shell > .ui-error {
   margin: var(--spacing-12) 0 0;
 }

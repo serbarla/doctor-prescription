@@ -35,10 +35,17 @@ pub async fn prescription_pdf(
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
     let document = service::prescription_document(&state.pool, &actor, id, false).await?;
+    render_prescription_pdf(&state, document).await
+}
+
+pub(crate) async fn render_prescription_pdf(
+    state: &AppState,
+    document: PrescriptionDocument,
+) -> Result<Response, AuthError> {
     let code = document.verification_code.clone().ok_or_else(|| {
         AuthError::Unprocessable("La receta no tiene un código de verificación.".to_owned())
     })?;
-    let pinned = pinned_assets(&state, &document).await?;
+    let pinned = pinned_assets(state, &document).await?;
     let base = public_base_url();
     let verify_url = format!("{base}/verify/{code}");
     let filename = pdf_filename(&document);

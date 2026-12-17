@@ -1,0 +1,4 @@
+DROP TRIGGER patient_portal_links_delete_record;
+DROP TRIGGER patient_portal_links_disable_profile;
+DROP TABLE patient_portal_links;
+DROP INDEX patient_portal_record_clinic;

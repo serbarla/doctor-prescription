@@ -15,6 +15,10 @@ mod doctor_invitations;
 mod doctor_invitation_tests;
 #[cfg(all(test, feature = "server"))]
 mod mfa_enforcement_tests;
+#[cfg(feature = "server")]
+mod patient_portal;
+#[cfg(all(test, feature = "server"))]
+mod patient_prescription_access_tests;
 #[cfg(all(test, feature = "server"))]
 mod practice_membership_tests;
 #[cfg(all(test, feature = "server"))]
@@ -95,6 +99,8 @@ enum Route {
     AuthPage {},
     #[route("/portal")]
     Portal {},
+    #[route("/portal/prescriptions/:id")]
+    PortalPrescription { id: String },
     #[route("/dashboard")]
     Dashboard {},
     #[route("/patients")]
@@ -2516,27 +2522,12 @@ fn AuthPage() -> Element {
 
 #[component]
 fn Portal() -> Element {
-    let actor = use_context::<Signal<Option<Me>>>();
-    let checked = use_context::<Signal<bool>>();
-    let sync = use_context::<Signal<SyncStatus>>();
-    if !checked() || !actor.read().as_ref().is_some_and(Me::is_patient) {
-        return rsx! {
-            PageShell { id: "patient-portal".to_owned(), LoadingState {} }
-        };
-    }
+    rsx! { ui::portal::PatientPortal {} }
+}
 
-    rsx! {
-        PageShell { id: "patient-portal".to_owned(),
-            div { class: "ui-portal-shell ui-stack",
-                PageHeader { title: "Portal del paciente".to_owned(), subtitle: None, focus: true }
-                if sync().online {
-                    AccountSecurity {}
-                } else {
-                    HintText { text: "Necesitas conexión a internet para continuar.".to_owned() }
-                }
-            }
-        }
-    }
+#[component]
+fn PortalPrescription(id: String) -> Element {
+    rsx! { ui::portal::PatientPortal { key: "{id}", prescription_id: Some(id) } }
 }
 
 #[component]
@@ -4993,6 +4984,18 @@ fn PatientExport(id: String) -> Element {
 
 #[component]
 fn PatientDetail(id: String) -> Element {
+    if http::opaque_segment(&id).is_err() {
+        return rsx! {
+            PageShell { id: "patients-page".to_owned(),
+                ErrorText { text: "Ficha del paciente no disponible.".to_owned() }
+            }
+        };
+    }
+    rsx! { PatientRecord { key: "{id}", id } }
+}
+
+#[component]
+fn PatientRecord(id: String) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
@@ -5169,6 +5172,16 @@ fn PatientDetail(id: String) -> Element {
             }
             if profile.is_administrator() {
                 PatientExport { key: "{patient.id}", id: patient.id.clone() }
+            }
+            if profile.can_write_patients() && patient.id == id {
+                if let Some(clinic) = profile.clinic.as_ref() {
+                    ui::portal::StaffPortalLinks {
+                        key: "{patient.id}",
+                        patient_id: patient.id.clone(),
+                        patient_name: patient.full_name.clone(),
+                        clinic_name: clinic.name.clone(),
+                    }
+                }
             }
             SectionCard { title: "Historial de recetas".to_owned(), description: None,
                 if !history_loaded() {

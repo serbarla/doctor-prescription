@@ -4093,13 +4093,7 @@ pub async fn prescription_document(
         let document = if prescription.status == "draft" {
             live_document_locked(connection, prescription, clinic_id, actor_name)?
         } else {
-            let snapshot = read_issued_snapshot(&prescription)?;
-            frozen_document(
-                &prescription,
-                snapshot,
-                db::find_verification_code_by_prescription(connection, &prescription.id)?
-                    .map(|code| code.code),
-            )
+            issued_prescription_document(connection, &prescription)?
         };
         record_audit(
             connection,
@@ -4113,6 +4107,16 @@ pub async fn prescription_document(
         Ok(document)
     })
     .await
+}
+
+pub(crate) fn issued_prescription_document(
+    connection: &mut SqliteConnection,
+    prescription: &db::Prescription,
+) -> Result<PrescriptionDocument, AuthError> {
+    let snapshot = read_issued_snapshot(prescription)?;
+    let code = db::find_verification_code_by_prescription(connection, &prescription.id)?
+        .map(|code| code.code);
+    Ok(frozen_document(prescription, snapshot, code))
 }
 
 fn live_document_locked(

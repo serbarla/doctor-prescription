@@ -690,7 +690,7 @@ pub struct UserRow {
     pub profile_id: String,
     pub display_name: String,
     pub email: String,
-    pub role: Option<String>,
+    pub role: String,
     pub status: String,
     pub created_at: String,
 }
@@ -698,6 +698,37 @@ pub struct UserRow {
 #[derive(Debug, Deserialize)]
 struct UsersResponse {
     users: Vec<UserRow>,
+}
+
+const OUTGOING_INVITATIONS: &str = "/api/settings/users/invitations";
+const INCOMING_INVITATIONS: &str = "/api/doctor-invitations";
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct DoctorInvitation {
+    pub id: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub clinic_name: Option<String>,
+}
+
+pub(crate) async fn doctor_invitations(outgoing: bool) -> Result<Vec<DoctorInvitation>, String> {
+    let path = if outgoing { OUTGOING_INVITATIONS } else { INCOMING_INVITATIONS };
+    serde_json::from_value(get_json(path).await?)
+        .map_err(|_| "No se pudieron leer las invitaciones.".to_owned())
+}
+
+pub(crate) async fn invite_doctor(email: &str) -> Result<(), String> {
+    post_json(OUTGOING_INVITATIONS, json!({ "email": email })).await.map(|_| ())
+}
+
+pub(crate) async fn cancel_doctor_invitation(id: &str) -> Result<(), String> {
+    post_json(&format!("{OUTGOING_INVITATIONS}/{id}/cancel"), json!({})).await.map(|_| ())
+}
+
+pub(crate) async fn respond_to_doctor_invitation(id: &str, accept: bool) -> Result<(), String> {
+    let action = if accept { "accept" } else { "decline" };
+    post_json(&format!("{INCOMING_INVITATIONS}/{id}/{action}"), json!({})).await.map(|_| ())
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]

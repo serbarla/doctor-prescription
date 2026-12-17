@@ -495,6 +495,19 @@ pub fn find_session_by_token_hash(
         .optional()
 }
 
+pub(crate) fn session_has_practice(
+    connection: &mut SqliteConnection,
+    id: &str,
+    clinic: &str,
+    now: &str,
+) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        sessions::table.find(id)
+            .filter(sessions::active_clinic_id.eq(clinic))
+            .filter(sessions::expires_at.gt(now)),
+    )).get_result(connection)
+}
+
 pub fn set_session_practice(
     connection: &mut SqliteConnection,
     session_id: &str,
@@ -1550,26 +1563,16 @@ pub fn soft_delete_patient(
 pub fn list_profiles_with_membership(
     connection: &mut SqliteConnection,
     clinic_id: &str,
-    include_unaffiliated_legacy: bool,
-) -> QueryResult<Vec<(Profile, Option<String>, String, Option<String>)>> {
-    let query = profiles::table
-        .left_join(clinic_members::table.on(clinic_members::profile_id.eq(profiles::id)))
+) -> QueryResult<Vec<(Profile, String, String, String)>> {
+    profiles::table
+        .inner_join(clinic_members::table)
         .inner_join(users::table.on(users::id.eq(profiles::auth_user_id)))
-        .into_boxed();
-    let member = clinic_members::clinic_id.eq(clinic_id);
-    let query = if include_unaffiliated_legacy {
-        query.filter(member.or(
-            clinic_members::clinic_id.nullable().is_null().and(profiles::account_kind.is_null()),
-        ))
-    } else {
-        query.filter(member)
-    };
-    query
+        .filter(clinic_members::clinic_id.eq(clinic_id))
         .select((
             Profile::as_select(),
-            clinic_members::role.nullable(),
+            clinic_members::role,
             users::email,
-            clinic_members::status.nullable(),
+            clinic_members::status,
         ))
         .order(profiles::display_name.asc())
         .load(connection)

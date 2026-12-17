@@ -143,7 +143,7 @@ pub struct DoctorUpdate {
 
 pub struct UserRow {
     pub profile: db::Profile,
-    pub role: Option<String>,
+    pub role: String,
     pub email: String,
 }
 
@@ -718,22 +718,20 @@ pub async fn revoke_device(
 pub async fn list_users(pool: &DbPool, actor: &ActorContext) -> Result<Vec<UserRow>, AuthError> {
     actor.require_administrator()?;
     let clinic_id = actor.clinic_id()?.to_owned();
-    let include_unaffiliated_legacy = actor.role() == Some(Role::Administrator);
+    let (actor_id, session_id) = (actor.profile.id.clone(), actor.session_id.clone());
     auth_server::with_conn(pool, move |connection| {
-        let rows = db::list_profiles_with_membership(connection, &clinic_id, include_unaffiliated_legacy)?;
-        Ok(rows
-            .into_iter()
-            .map(|(mut profile, role, email, status)| {
-                if let Some(status) = status.filter(|_| profile.status == "active") {
-                    profile.status = status;
-                }
-                UserRow {
-                    profile,
-                    role,
-                    email,
-                }
-            })
-            .collect())
+        db::immediate_transaction(connection, |connection| {
+            require_staff_admin(connection, &clinic_id, &actor_id, &session_id, &auth_server::now())?;
+            Ok(db::list_profiles_with_membership(connection, &clinic_id)?
+                .into_iter()
+                .map(|(mut profile, role, email, status)| {
+                    if profile.status == "active" {
+                        profile.status = status;
+                    }
+                    UserRow { profile, role, email }
+                })
+                .collect())
+        })
     })
     .await
 }
@@ -746,6 +744,20 @@ fn require_current_admin(
     db::find_membership(connection, clinic_id, actor_id)?
         .filter(db::ClinicMember::can_administer)
         .ok_or_else(|| AuthError::Forbidden("Se requiere el rol de administrador.".to_owned()))
+}
+
+fn require_staff_admin(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    profile_id: &str,
+    session_id: &str,
+    now: &str,
+) -> Result<(), AuthError> {
+    if !db::session_has_practice(connection, session_id, clinic_id, now)? {
+        return Err(AuthError::Forbidden("El consultorio activo cambió.".to_owned()));
+    }
+    require_current_admin(connection, clinic_id, profile_id)?;
+    Ok(())
 }
 
 fn protect_last_admin(
@@ -773,50 +785,32 @@ pub async fn set_member_role(
 ) -> Result<(), AuthError> {
     actor.require_administrator()?;
     let clinic_id = actor.clinic_id()?.to_owned();
-    let actor_id = actor.profile.id.clone();
+    let (actor_id, session_id) = (actor.profile.id.clone(), actor.session_id.clone());
     let Some(role) = Role::parse(&role) else {
         return Err(AuthError::BadRequest("Rol desconocido.".to_owned()));
     };
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            let admin = require_current_admin(connection, &clinic_id, &actor_id)?;
+            require_staff_admin(connection, &clinic_id, &actor_id, &session_id, &at)?;
+            let not_found = || AuthError::NotFound("Perfil no encontrado.".to_owned());
+            let member = db::membership_for_admin(connection, &clinic_id, &profile_id)?
+                .ok_or_else(not_found)?;
             let profile = db::find_profile_by_id(connection, &profile_id)?
                 .filter(|profile| profile.account_kind.as_deref() != Some("patient"))
-                .ok_or_else(|| AuthError::NotFound("Perfil no encontrado.".to_owned()))?;
-            if let Some(member) = db::membership_for_admin(connection, &clinic_id, &profile_id)? {
-                let solo_owner = member.solo_owner && role == Role::Doctor;
-                if role != Role::Administrator && !solo_owner {
-                    protect_last_admin(connection, &member)?;
-                }
-                db::update_clinic_member_role(
-                    connection,
-                    &clinic_id,
-                    &profile_id,
-                    role.as_str(),
-                    solo_owner,
-                    &at,
-                )?;
-            } else {
-                if admin.role != Role::Administrator.as_str()
-                    || profile.account_kind.is_some()
-                    || db::has_other_membership(connection, &clinic_id, &profile_id)?
-                {
-                    return Err(AuthError::NotFound("Perfil no encontrado.".to_owned()));
-                }
-                db::insert_clinic_member(
-                    connection,
-                    &NewClinicMember {
-                        clinic_id: &clinic_id,
-                        profile_id: &profile_id,
-                        role: role.as_str(),
-                        created_at: &at,
-                        updated_at: &at,
-                        created_by: Some(&actor_id),
-                    },
-                    false,
-                )?;
+                .ok_or_else(not_found)?;
+            let solo_owner = member.solo_owner && role == Role::Doctor;
+            if role != Role::Administrator && !solo_owner {
+                protect_last_admin(connection, &member)?;
             }
+            db::update_clinic_member_role(
+                connection,
+                &clinic_id,
+                &profile_id,
+                role.as_str(),
+                solo_owner,
+                &at,
+            )?;
             db::delete_role_sessions(connection, &profile.auth_user_id, &clinic_id)?;
             db::delete_mfa_tickets_by_user(connection, &profile.auth_user_id)?;
             if role == Role::Doctor
@@ -860,11 +854,11 @@ pub async fn remove_member(
 ) -> Result<(), AuthError> {
     actor.require_administrator()?;
     let clinic_id = actor.clinic_id()?.to_owned();
-    let actor_id = actor.profile.id.clone();
+    let (actor_id, session_id) = (actor.profile.id.clone(), actor.session_id.clone());
     auth_server::with_conn(pool, move |connection| {
-        let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            require_current_admin(connection, &clinic_id, &actor_id)?;
+            let at = auth_server::now();
+            require_staff_admin(connection, &clinic_id, &actor_id, &session_id, &at)?;
             let member = db::membership_for_admin(connection, &clinic_id, &profile_id)?
                 .ok_or_else(|| AuthError::NotFound("Miembro no encontrado.".to_owned()))?;
             protect_last_admin(connection, &member)?;
@@ -891,11 +885,11 @@ pub async fn disable_profile(
 ) -> Result<(), AuthError> {
     actor.require_administrator()?;
     let clinic_id = actor.clinic_id()?.to_owned();
-    let actor_id = actor.profile.id.clone();
+    let (actor_id, session_id) = (actor.profile.id.clone(), actor.session_id.clone());
     auth_server::with_conn(pool, move |connection| {
-        let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            require_current_admin(connection, &clinic_id, &actor_id)?;
+            let at = auth_server::now();
+            require_staff_admin(connection, &clinic_id, &actor_id, &session_id, &at)?;
             let member = db::membership_for_admin(connection, &clinic_id, &profile_id)?
                 .ok_or_else(|| AuthError::NotFound("Miembro no encontrado.".to_owned()))?;
             if disabled {

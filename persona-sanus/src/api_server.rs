@@ -1428,6 +1428,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/devices/register", post(register_device))
         .route("/api/devices/revoke", post(revoke_device))
         .route("/api/settings/users", get(list_users))
+        .merge(crate::doctor_invitations::router())
         .route("/api/settings/users/role", post(set_role))
         .route("/api/settings/users/remove", post(remove_member))
         .route("/api/settings/users/disable", post(disable_profile))

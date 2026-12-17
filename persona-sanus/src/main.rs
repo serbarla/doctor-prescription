@@ -9,6 +9,10 @@ mod desktop_local;
 #[cfg(feature = "desktop")]
 mod desktop_pdf;
 mod device;
+#[cfg(feature = "server")]
+mod doctor_invitations;
+#[cfg(all(test, feature = "server"))]
+mod doctor_invitation_tests;
 #[cfg(all(test, feature = "server"))]
 mod mfa_enforcement_tests;
 #[cfg(all(test, feature = "server"))]
@@ -2654,6 +2658,9 @@ fn Dashboard() -> Element {
     rsx! {
         PageShell { id: "dashboard-page".to_owned(),
             PageHeader { title: "Panel".to_owned(), subtitle: Some(subtitle), focus: true }
+            if let Some(me) = &profile {
+                DoctorInvitations { key: "{me.profile.id}" }
+            }
             SectionCard { title: "Sesión".to_owned(), description: None,
                 DetailGrid {
                     DetailItem { label: "Nombre".to_owned(), "{session.name}" }
@@ -3255,6 +3262,208 @@ fn SettingsClinic() -> Element {
 }
 
 #[component]
+fn DoctorInvitations() -> Element {
+    let mut actor = use_context::<Signal<Option<Me>>>();
+    #[cfg(feature = "desktop")]
+    let user = use_context::<Signal<Option<SessionUser>>>();
+    let sync = use_context::<Signal<SyncStatus>>();
+    let mut rows = use_signal(Vec::<api::DoctorInvitation>::new);
+    let mut error = use_signal(String::new);
+    let status = use_signal(String::new);
+    let busy = use_signal(|| false);
+
+    let online = use_memo(move || sync().online);
+    use_effect(move || {
+        if !online() {
+            rows.set(Vec::new());
+            return;
+        }
+        spawn(async move {
+            match api::doctor_invitations(false).await {
+                Ok(found) if online() => rows.set(found),
+                Err(message) if online() => error.set(message),
+                _ => {}
+            }
+        });
+    });
+
+    let respond = move |id: String, accept: bool| {
+        let (mut busy, mut error, mut status) = (busy, error, status);
+        busy.set(true);
+        error.set(String::new());
+        status.set(String::new());
+        spawn(async move {
+            match api::respond_to_doctor_invitation(&id, accept).await {
+                Ok(()) => {
+                    rows.write().retain(|row| row.id != id);
+                    status.set(if accept { "Invitación aceptada." } else { "Invitación rechazada." }.to_owned());
+                    if accept {
+                        match api::fetch_me().await {
+                            Ok(next) => {
+                                http::set_practice(Some(&next));
+                                #[cfg(feature = "desktop")]
+                                if let Some(session) = user() {
+                                    refresh_local_profile(&session, Some(&next));
+                                }
+                                actor.set(Some(next));
+                            }
+                            Err(message) => error.set(message),
+                        }
+                    }
+                }
+                Err(message) => {
+                    error.set(message);
+                    if let Ok(found) = api::doctor_invitations(false).await {
+                        rows.set(found);
+                    }
+                }
+            }
+            busy.set(false);
+        });
+    };
+    if rows.read().is_empty() && error.read().is_empty() && status.read().is_empty() {
+        return rsx! {};
+    }
+    rsx! {
+        SectionCard { title: "Invitaciones de clínicas".to_owned(), description: None,
+            if !status.read().is_empty() {
+                p { role: "status", "{status}" }
+            }
+            if !error.read().is_empty() {
+                ErrorText { text: error() }
+            }
+            for invitation in rows() {
+                div { key: "{invitation.id}", class: "ui-stack",
+                    p { strong { "{invitation.clinic_name.as_deref().unwrap_or_default()}" } }
+                    p { "Rol: Doctor · Vence: {format_timestamp(&invitation.expires_at)}" }
+                    div { class: "ui-actions",
+                        Button { variant: ButtonVariant::Secondary, disabled: busy() || !online(),
+                            onclick: {
+                                let id = invitation.id.clone();
+                                move |_| respond(id.clone(), true)
+                            },
+                            "Aceptar invitación"
+                        }
+                        Button { variant: ButtonVariant::Danger, disabled: busy() || !online(),
+                            onclick: move |_| respond(invitation.id.clone(), false),
+                            "Rechazar invitación"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn ManageDoctorInvitations() -> Element {
+    let mut email = use_signal(String::new);
+    let mut rows = use_signal(Vec::<api::DoctorInvitation>::new);
+    let mut error = use_signal(String::new);
+    let mut status = use_signal(String::new);
+    let mut busy = use_signal(|| false);
+    let mut confirm = use_signal(|| None::<String>);
+    let mut refresh = use_signal(|| 0);
+
+    use_effect(move || {
+        let _ = refresh();
+        spawn(async move {
+            match api::doctor_invitations(true).await {
+                Ok(found) => rows.set(found),
+                Err(message) => error.set(message),
+            }
+        });
+    });
+
+    rsx! {
+        SectionCard { title: "Invitar a un médico".to_owned(), description: Some("La invitación no otorga acceso hasta que la persona la acepte.".to_owned()),
+            form { class: "ui-stack",
+                onsubmit: move |event| {
+                    event.prevent_default();
+                    if busy() {
+                        return;
+                    }
+                    busy.set(true);
+                    error.set(String::new());
+                    status.set(String::new());
+                    spawn(async move {
+                        match api::invite_doctor(email().trim()).await {
+                            Ok(()) => {
+                                email.set(String::new());
+                                status.set("Solicitud recibida.".to_owned());
+                                refresh += 1;
+                            }
+                            Err(message) => error.set(message),
+                        }
+                        busy.set(false);
+                    });
+                },
+                TextField {
+                    label: "Correo electrónico del médico".to_owned(),
+                    input_type: "email".to_owned(),
+                    autocomplete: "email".to_owned(),
+                    spellcheck: false,
+                    value: email(),
+                    oninput: move |value| email.set(value),
+                    required: true,
+                    disabled: busy(),
+                }
+                div { class: "ui-actions",
+                    Button { variant: ButtonVariant::Secondary, button_type: "submit".to_owned(), loading: busy(),
+                        "Enviar invitación"
+                    }
+                }
+            }
+            if !status.read().is_empty() {
+                p { role: "status", "{status}" }
+            }
+            if !error.read().is_empty() {
+                ErrorText { text: error() }
+            }
+            if !rows.read().is_empty() {
+                h3 { "Invitaciones pendientes" }
+            }
+            for invitation in rows() {
+                div { key: "{invitation.id}", class: "ui-actions",
+                    p { "Enviada: {format_timestamp(&invitation.created_at)} · Vence: {format_timestamp(&invitation.expires_at)}" }
+                    if confirm.read().as_deref() == Some(invitation.id.as_str()) {
+                        ConfirmPanel {
+                            message: "La persona ya no podrá aceptar esta invitación.".to_owned(),
+                            confirm_label: "Confirmar cancelación".to_owned(),
+                            cancel_label: "Volver".to_owned(),
+                            busy: busy(),
+                            busy_label: "Cancelando…".to_owned(),
+                            on_cancel: move |_| confirm.set(None),
+                            on_confirm: move |_| {
+                                let id = invitation.id.clone();
+                                busy.set(true);
+                                error.set(String::new());
+                                status.set(String::new());
+                                spawn(async move {
+                                    match api::cancel_doctor_invitation(&id).await {
+                                        Ok(()) => status.set("Invitación cancelada.".to_owned()),
+                                        Err(message) => error.set(message),
+                                    }
+                                    refresh += 1;
+                                    confirm.set(None);
+                                    busy.set(false);
+                                });
+                            },
+                            span {}
+                        }
+                    } else {
+                        Button { variant: ButtonVariant::Danger, disabled: busy() || confirm.read().is_some(),
+                            onclick: move |_| confirm.set(Some(invitation.id.clone())),
+                            "Cancelar invitación"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
 fn SettingsUsers() -> Element {
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
@@ -3345,6 +3554,9 @@ fn SettingsUsers() -> Element {
             if !message().is_empty() {
                 ErrorText { text: message() }
             }
+            if let Some(clinic) = profile.as_ref().and_then(|me| me.clinic.as_ref()) {
+                ManageDoctorInvitations { key: "{clinic.id}" }
+            }
             SectionCard { title: "Personal".to_owned(), description: None,
                 if rows.is_empty() {
                     EmptyState {
@@ -3376,7 +3588,7 @@ fn SettingsUsers() -> Element {
                                             hide_label: true,
                                             disabled: busy().as_deref() == Some(format!("role:{}", row.profile_id).as_str()),
                                             hint: if busy().as_deref() == Some(format!("role:{}", row.profile_id).as_str()) { Some("Guardando rol...".to_owned()) } else { None },
-                                            value: row.role.clone().unwrap_or_default(),
+                                            value: row.role.clone(),
                                             onchange: {
                                                 let profile_id = row.profile_id.clone();
                                                 let mut refresh = refresh;
@@ -3397,7 +3609,6 @@ fn SettingsUsers() -> Element {
                                                     });
                                                 }
                                             },
-                                            option { value: "", disabled: true, "Sin rol" }
                                             option { value: "administrator", "Administrador" }
                                             option { value: "doctor", "Doctor" }
                                             option { value: "nursing", "Enfermería" }
@@ -3406,47 +3617,45 @@ fn SettingsUsers() -> Element {
                                     }
                                     td {
                                         div { class: "ui-actions",
-                                            if row.role.is_some() {
-                                                if confirming().as_deref() == Some(format!("remove:{}", row.profile_id).as_str()) {
-                                                    ConfirmPanel {
-                                                        message: "La persona pierde el acceso a esta clínica.".to_owned(),
-                                                        confirm_label: "Confirmar eliminación".to_owned(),
-                                                        cancel_label: "Cancelar".to_owned(),
-                                                        busy: busy().as_deref() == Some(format!("remove:{}", row.profile_id).as_str()),
-                                                        busy_label: "Quitando...".to_owned(),
-                                                        on_cancel: move |_| confirming.set(None),
-                                                        on_confirm: {
-                                                            let profile_id = row.profile_id.clone();
-                                                            let mut refresh = refresh;
-                                                            let mut message = message;
-                                                            let mut busy = busy;
-                                                            let mut confirming = confirming;
-                                                            move |_| {
-                                                                let profile_id = profile_id.clone();
-                                                                busy.set(Some(format!("remove:{profile_id}")));
-                                                                spawn(async move {
-                                                                    match api::remove_member(&profile_id).await {
-                                                                        Ok(()) => refresh += 1,
-                                                                        Err(error) => message.set(error),
-                                                                    }
-                                                                    busy.set(None);
-                                                                    confirming.set(None);
-                                                                });
-                                                            }
-                                                        },
-                                                        span {}
-                                                    }
-                                                } else {
-                                                    Button {
-                                                        variant: ButtonVariant::Danger,
-                                                        disabled: busy().as_deref() == Some(format!("remove:{}", row.profile_id).as_str()) || confirming().is_some(),
-                                                        onclick: {
-                                                            let profile_id = row.profile_id.clone();
-                                                            let mut confirming = confirming;
-                                                            move |_| confirming.set(Some(format!("remove:{profile_id}")))
-                                                        },
-                                                        "Quitar del equipo"
-                                                    }
+                                            if confirming().as_deref() == Some(format!("remove:{}", row.profile_id).as_str()) {
+                                                ConfirmPanel {
+                                                    message: "La persona pierde el acceso a esta clínica.".to_owned(),
+                                                    confirm_label: "Confirmar eliminación".to_owned(),
+                                                    cancel_label: "Cancelar".to_owned(),
+                                                    busy: busy().as_deref() == Some(format!("remove:{}", row.profile_id).as_str()),
+                                                    busy_label: "Quitando...".to_owned(),
+                                                    on_cancel: move |_| confirming.set(None),
+                                                    on_confirm: {
+                                                        let profile_id = row.profile_id.clone();
+                                                        let mut refresh = refresh;
+                                                        let mut message = message;
+                                                        let mut busy = busy;
+                                                        let mut confirming = confirming;
+                                                        move |_| {
+                                                            let profile_id = profile_id.clone();
+                                                            busy.set(Some(format!("remove:{profile_id}")));
+                                                            spawn(async move {
+                                                                match api::remove_member(&profile_id).await {
+                                                                    Ok(()) => refresh += 1,
+                                                                    Err(error) => message.set(error),
+                                                                }
+                                                                busy.set(None);
+                                                                confirming.set(None);
+                                                            });
+                                                        }
+                                                    },
+                                                    span {}
+                                                }
+                                            } else {
+                                                Button {
+                                                    variant: ButtonVariant::Danger,
+                                                    disabled: busy().as_deref() == Some(format!("remove:{}", row.profile_id).as_str()) || confirming().is_some(),
+                                                    onclick: {
+                                                        let profile_id = row.profile_id.clone();
+                                                        let mut confirming = confirming;
+                                                        move |_| confirming.set(Some(format!("remove:{profile_id}")))
+                                                    },
+                                                    "Quitar del equipo"
                                                 }
                                             }
                                             if row.status == "active" {

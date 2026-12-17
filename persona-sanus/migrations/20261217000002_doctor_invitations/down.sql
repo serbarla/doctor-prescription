@@ -1,0 +1,4 @@
+DROP TRIGGER doctor_invitations_revoke_on_doctor_removal;
+DROP TRIGGER doctor_invitations_revoke_on_profile_disable;
+DROP TRIGGER doctor_invitations_revoke_on_member_removal;
+DROP TABLE doctor_invitations;

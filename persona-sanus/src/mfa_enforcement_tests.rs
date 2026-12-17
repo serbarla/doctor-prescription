@@ -229,6 +229,22 @@ pub(super) fn seed_legacy(pool: &DbPool, email: &str) -> (String, String) {
     (user, profile)
 }
 
+fn seed_clinic_staff(pool: &DbPool, admin_email: &str, email: &str, role: &str) -> String {
+    let (_, profile) = seed_legacy(pool, email);
+    let admin = profile_id(pool, admin_email);
+    let mut connection = pool.get().unwrap();
+    let clinic = sole_practice(&mut connection, &admin);
+    db::insert_clinic_member(&mut connection, &db::NewClinicMember {
+        clinic_id: &clinic.id,
+        profile_id: &profile,
+        role,
+        created_at: "2026-01-01",
+        updated_at: "2026-01-01",
+        created_by: Some(&admin),
+    }, false).unwrap();
+    profile
+}
+
 pub(super) async fn sign_in(app: &Router, email: &str) -> Reply {
     call(
         app,
@@ -657,12 +673,12 @@ async fn factor_state_not_role_controls_sessions_for_every_role() {
         ("administrator", admin_email),
     ] {
         if role != "administrator" {
-            seed_legacy(&fixture.pool, email);
+            let profile = seed_clinic_staff(&fixture.pool, admin_email, email, "secretary");
             let changed = call(
                 &app,
                 Method::POST,
                 "/api/settings/users/role",
-                Some(json!({ "profileId": profile_id(&fixture.pool, email), "role": role })),
+                Some(json!({ "profileId": profile, "role": role })),
                 Some(&admin),
             )
             .await;
@@ -827,9 +843,8 @@ async fn role_changes_revoke_sessions_without_changing_factor_state() {
     let app = app(state(&fixture));
     let (admin, _) = enroll_account(&app, &fixture, "admin6@example.invalid").await;
 
-    seed_legacy(&fixture.pool, "secretary6@example.invalid");
+    let secretary_profile = seed_clinic_staff(&fixture.pool, "admin6@example.invalid", "secretary6@example.invalid", "nursing");
     let secretary_session = sign_in(&app, "secretary6@example.invalid").await.token.unwrap();
-    let secretary_profile = profile_id(&fixture.pool, "secretary6@example.invalid");
     let set_role = call(
         &app,
         Method::POST,
@@ -1168,12 +1183,16 @@ async fn optional_mfa_migration_keeps_existing_factors_and_secure_sessions() {
 
     let mut connection = fixture.pool.get().unwrap();
     let optional = diesel::migration::MigrationVersion::from("20261217000000");
-    let registration = diesel::migration::MigrationVersion::from("20261217000001");
-    assert_eq!(connection.revert_last_migration(db::MIGRATIONS).unwrap(), registration);
-    assert_eq!(
-        connection.revert_last_migration(db::MIGRATIONS).unwrap(),
-        optional
-    );
+    let mut reverted = Vec::new();
+    loop {
+        let version = connection.revert_last_migration(db::MIGRATIONS).unwrap();
+        let reached_optional = version == optional;
+        reverted.push(version);
+        if reached_optional {
+            break;
+        }
+    }
+    reverted.reverse();
     let factor = db::find_user_mfa(&mut connection, &user).unwrap().unwrap();
     diesel::sql_query(
         "UPDATE clinic_members SET role = 'doctor' \
@@ -1200,7 +1219,7 @@ async fn optional_mfa_migration_keeps_existing_factors_and_secure_sessions() {
 
     assert_eq!(
         connection.run_pending_migrations(db::MIGRATIONS).unwrap(),
-        vec![optional, registration]
+        reverted
     );
     let kept = db::find_user_mfa(&mut connection, &user).unwrap().unwrap();
     assert_eq!(kept.secret, factor.secret);
@@ -1841,8 +1860,7 @@ async fn staging_admin_ordinary_privileged_users_keep_mfa() {
     assert!(!challenge_ticket(&login).is_empty());
     assert!(login.token.is_none());
     let doctor_email = "ordinary-doctor@example.invalid";
-    seed_legacy(&fixture.pool, doctor_email);
-    let doctor_profile = profile_id(&fixture.pool, doctor_email);
+    let doctor_profile = seed_clinic_staff(&fixture.pool, admin_email, doctor_email, "secretary");
     let promoted = call(
         &app,
         Method::POST,

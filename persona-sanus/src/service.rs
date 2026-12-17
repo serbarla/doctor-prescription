@@ -332,91 +332,123 @@ pub async fn resolve_actor(
     pool: &DbPool,
     headers: &HeaderMap,
 ) -> Result<Option<ActorContext>, AuthError> {
+    resolve_session(pool, headers, None).await
+}
+
+pub async fn select_practice(
+    pool: &DbPool,
+    headers: &HeaderMap,
+    clinic_id: &str,
+) -> Result<ActorContext, AuthError> {
+    resolve_session(pool, headers, Some(clinic_id))
+        .await?
+        .ok_or_else(|| AuthError::Unauthorized("Se requiere iniciar sesión.".to_owned()))
+}
+
+async fn resolve_session(
+    pool: &DbPool,
+    headers: &HeaderMap,
+    selection: Option<&str>,
+) -> Result<Option<ActorContext>, AuthError> {
     let Some(token) = auth_server::cookie_value(headers, SESSION_COOKIE) else {
         return Ok(None);
     };
     let token_hash = auth_server::hash_token(&token);
+    let selection = selection.map(str::to_owned);
+    let expected = if selection.is_some() {
+        let practice_headers = headers.get_all("x-practice-id");
+        let mut values = practice_headers.iter();
+        let expected = values.next().cloned();
+        if values.next().is_some() {
+            return Err(AuthError::Forbidden("Clínica no válida.".to_owned()));
+        }
+        expected
+    } else {
+        None
+    };
     auth_server::with_conn(pool, move |connection| {
-        let at = auth_server::now();
-        db::delete_expired_sessions(connection, &at)?;
-        let Some(session) = db::find_session_by_token_hash(connection, &token_hash)? else {
-            return Ok(None);
-        };
-        if session.mfa_pending != 0 {
-            return Ok(None);
-        }
-        if let Some(device_id) = session.device_id.as_deref() {
-            let valid = db::find_device_by_id(connection, device_id)?
-                .is_some_and(|device| device.revoked_at.is_none());
-            if !valid {
+        db::immediate_transaction(connection, |connection| {
+            let Some(session) = db::find_session_by_token_hash(connection, &token_hash)? else {
+                return Ok(None);
+            };
+            if session.expires_at <= auth_server::now() {
                 db::delete_session_by_token_hash(connection, &token_hash)?;
                 return Ok(None);
             }
-        }
-        let user_id = session.user_id;
-        let Some(user) = db::find_user_by_id(connection, &user_id)? else {
-            return Ok(None);
-        };
-        if user.id == auth_server::STAGING_ADMIN_USER_ID && !auth_server::staging_admin_enabled() {
-            db::delete_session_by_token_hash(connection, &token_hash)?;
-            return Ok(None);
-        }
-        let profile = match db::find_profile_by_auth_user_id(connection, &user.id)? {
-            Some(profile) => profile,
-            None => {
-                let profile = db::Profile {
-                    id: Uuid::now_v7().to_string(),
-                    auth_user_id: user.id.clone(),
-                    display_name: user.display_name.clone(),
-                    status: "active".to_owned(),
-                    created_at: at.clone(),
-                    updated_at: at.clone(),
-                    created_by: None,
-                };
-                db::insert_profile(
-                    connection,
-                    &NewProfile {
-                        id: &profile.id,
-                        auth_user_id: &profile.auth_user_id,
-                        display_name: &profile.display_name,
-                        status: &profile.status,
-                        created_at: &profile.created_at,
-                        updated_at: &profile.updated_at,
-                        created_by: None,
-                    },
-                )?;
-                profile
+            if session.mfa_pending != 0 {
+                return Ok(None);
             }
-        };
-        if profile.status == "disabled" {
-            return Err(AuthError::Forbidden("Perfil deshabilitado.".to_owned()));
-        }
-        let member = db::find_membership_by_profile(connection, &profile.id)?;
-        let role = member.as_ref().and_then(|member| Role::parse(&member.role));
-        if matches!(role, Some(Role::Administrator | Role::Doctor))
-            && !(auth_server::staging_admin_enabled() && auth_server::is_staging_admin(&user))
-        {
-            let enrolled =
-                db::find_user_mfa(connection, &user.id)?.is_some_and(|mfa| mfa.enabled == 1);
-            if !enrolled || session.mfa_verified != 1 {
+            let Some(user) = db::find_user_by_id(connection, &session.user_id)? else {
+                return Ok(None);
+            };
+            if user.id == auth_server::STAGING_ADMIN_USER_ID && !auth_server::staging_admin_enabled() {
                 db::delete_session_by_token_hash(connection, &token_hash)?;
                 return Ok(None);
             }
-        }
-        let clinic = match member.as_ref() {
-            Some(member) => db::find_clinic_by_id(connection, &member.clinic_id)?,
-            None => None,
-        };
-        let doctor = db::find_doctor_by_profile_id(connection, &profile.id)?;
-        Ok(Some(ActorContext {
-            user,
-            session_id: session.id,
-            device_id: session.device_id,
-            profile,
-            clinic,
-            member,
-            doctor,
-        }))
+            let Some(profile) = db::find_profile_by_auth_user_id(connection, &user.id)? else {
+                db::delete_session_by_token_hash(connection, &token_hash)?;
+                return Ok(None);
+            };
+            if profile.status != "active" {
+                return Err(AuthError::Forbidden("Perfil deshabilitado.".to_owned()));
+            }
+            if let Some(device_id) = session.device_id.as_deref() {
+                let valid = db::find_device_by_id(connection, device_id)?.is_some_and(|device| {
+                    device.profile_id == profile.id && device.revoked_at.is_none()
+                });
+                if !valid {
+                    db::delete_session_by_token_hash(connection, &token_hash)?;
+                    return Ok(None);
+                }
+            }
+            let current = session.active_clinic_id.as_deref();
+            if expected
+                .as_ref()
+                .is_some_and(|value| current.is_none_or(|id| value.as_bytes() != id.as_bytes()))
+            {
+                return Err(AuthError::Forbidden("La clínica seleccionada cambió.".to_owned()));
+            }
+            let member = match selection.as_deref().or(current) {
+                Some(id) => db::find_membership(connection, id, &profile.id)?,
+                None => None,
+            };
+            if selection.is_some() && member.is_none() {
+                return Err(AuthError::Forbidden("Sin pertenencia a la clínica.".to_owned()));
+            }
+            let role = member.as_ref().and_then(|member| Role::parse(&member.role));
+            if matches!(role, Some(Role::Administrator | Role::Doctor))
+                && !(auth_server::staging_admin_enabled() && auth_server::is_staging_admin(&user))
+                && (session.mfa_verified != 1
+                    || !db::find_user_mfa(connection, &user.id)?.is_some_and(|mfa| mfa.enabled == 1))
+            {
+                if selection.is_none() {
+                    db::delete_session_by_token_hash(connection, &token_hash)?;
+                }
+                return Ok(None);
+            }
+            let clinic = match &member {
+                Some(member) => db::find_clinic_by_id(connection, &member.clinic_id)?,
+                None => None,
+            };
+            let doctor = if role == Some(Role::Doctor) {
+                db::find_doctor_by_profile_id(connection, &profile.id)?
+            } else {
+                None
+            };
+            let selected = clinic.as_ref().map(|clinic| clinic.id.as_str());
+            if selected != current {
+                db::set_session_practice(connection, &session.id, selected)?;
+            }
+            Ok(Some(ActorContext {
+                user,
+                session_id: session.id,
+                device_id: session.device_id,
+                profile,
+                clinic,
+                member,
+                doctor,
+            }))
+        })
     })
     .await
 }
@@ -513,7 +545,7 @@ pub async fn list_devices(pool: &DbPool, actor: &ActorContext) -> Result<DeviceL
     auth_server::with_conn(pool, move |connection| {
         let rows = if is_administrator {
             match clinic_id {
-                Some(clinic_id) => db::list_devices_by_clinic(connection, &clinic_id)?,
+                Some(clinic_id) => db::list_devices_by_clinic(connection, &clinic_id, &profile_id)?,
                 None => db::list_devices_by_profile(connection, &profile_id)?
                     .into_iter()
                     .map(|device| (device, profile_name.clone()))
@@ -559,19 +591,16 @@ pub async fn revoke_device(
             let device = db::find_device_by_id(connection, &device_id)?
                 .ok_or_else(|| AuthError::NotFound("Dispositivo no encontrado.".to_owned()))?;
             let is_owner = device.profile_id == actor_profile_id;
-            let in_clinic = if is_administrator {
-                match clinic_id.as_deref() {
-                    Some(clinic_id) => {
-                        db::find_membership_by_profile(connection, &device.profile_id)?
-                            .is_some_and(|member| member.clinic_id == clinic_id)
-                    }
-                    None => false,
+            if !is_owner {
+                let Some(id) = clinic_id.as_deref().filter(|_| is_administrator) else {
+                    return Err(AuthError::NotFound("Dispositivo no encontrado.".to_owned()));
+                };
+                require_current_admin(connection, id, &actor_profile_id)?;
+                if db::find_membership(connection, id, &device.profile_id)?.is_none()
+                    || db::has_other_membership(connection, id, &device.profile_id)?
+                {
+                    return Err(AuthError::NotFound("Dispositivo no encontrado.".to_owned()));
                 }
-            } else {
-                false
-            };
-            if !is_owner && !in_clinic {
-                return Err(AuthError::NotFound("Dispositivo no encontrado.".to_owned()));
             }
             if device.revoked_at.is_none() {
                 db::revoke_device(connection, &device_id, &at)?;
@@ -599,24 +628,51 @@ pub async fn list_users(pool: &DbPool, actor: &ActorContext) -> Result<Vec<UserR
         let rows = db::list_profiles_with_membership(connection, &clinic_id)?;
         Ok(rows
             .into_iter()
-            .map(|(profile, role, email)| UserRow {
-                profile,
-                role,
-                email,
+            .map(|(mut profile, role, email, status)| {
+                if let Some(status) = status.filter(|_| profile.status == "active") {
+                    profile.status = status;
+                }
+                UserRow {
+                    profile,
+                    role,
+                    email,
+                }
             })
             .collect())
     })
     .await
 }
 
-fn revoke_auth_state(connection: &mut SqliteConnection, profile_id: &str) -> Result<(), AuthError> {
-    let Some(user_id) =
-        db::find_profile_by_id(connection, profile_id)?.map(|profile| profile.auth_user_id)
-    else {
-        return Ok(());
-    };
-    db::delete_sessions_by_user(connection, &user_id)?;
-    db::delete_mfa_tickets_by_user(connection, &user_id)?;
+fn require_current_admin(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    actor_id: &str,
+) -> Result<(), AuthError> {
+    if db::find_membership(connection, clinic_id, actor_id)?
+        .is_some_and(|member| member.role == Role::Administrator.as_str())
+    {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden(
+            "Se requiere el rol de administrador.".to_owned(),
+        ))
+    }
+}
+
+fn protect_last_admin(
+    connection: &mut SqliteConnection,
+    member: &db::ClinicMember,
+) -> Result<(), AuthError> {
+    if member.status == "active"
+        && member.role == Role::Administrator.as_str()
+        && db::count_administrators(connection, &member.clinic_id)? <= 1
+        && db::find_profile_by_id(connection, &member.profile_id)?
+            .is_some_and(|profile| profile.status == "active")
+    {
+        return Err(AuthError::BadRequest(
+            "La clínica necesita un administrador.".to_owned(),
+        ));
+    }
     Ok(())
 }
 
@@ -635,21 +691,12 @@ pub async fn set_member_role(
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            if db::find_profile_by_id(connection, &profile_id)?.is_none() {
-                return Err(AuthError::NotFound("Perfil no encontrado.".to_owned()));
-            }
-            let member = db::find_membership_by_profile(connection, &profile_id)?;
-            if let Some(member) = member.as_ref() {
-                if member.clinic_id != clinic_id {
-                    return Err(AuthError::NotFound("Perfil no encontrado.".to_owned()));
-                }
-                if member.role == Role::Administrator.as_str()
-                    && role != Role::Administrator
-                    && db::count_administrators(connection, &clinic_id)? <= 1
-                {
-                    return Err(AuthError::BadRequest(
-                        "La clínica necesita un administrador.".to_owned(),
-                    ));
+            require_current_admin(connection, &clinic_id, &actor_id)?;
+            let profile = db::find_profile_by_id(connection, &profile_id)?
+                .ok_or_else(|| AuthError::NotFound("Perfil no encontrado.".to_owned()))?;
+            if let Some(member) = db::membership_for_admin(connection, &clinic_id, &profile_id)? {
+                if role != Role::Administrator {
+                    protect_last_admin(connection, &member)?;
                 }
                 db::update_clinic_member_role(
                     connection,
@@ -659,6 +706,9 @@ pub async fn set_member_role(
                     &at,
                 )?;
             } else {
+                if db::has_other_membership(connection, &clinic_id, &profile_id)? {
+                    return Err(AuthError::NotFound("Perfil no encontrado.".to_owned()));
+                }
                 db::insert_clinic_member(
                     connection,
                     &NewClinicMember {
@@ -671,7 +721,8 @@ pub async fn set_member_role(
                     },
                 )?;
             }
-            revoke_auth_state(connection, &profile_id)?;
+            db::delete_role_sessions(connection, &profile.auth_user_id, &clinic_id)?;
+            db::delete_mfa_tickets_by_user(connection, &profile.auth_user_id)?;
             if role == Role::Doctor
                 && db::find_doctor_by_profile_id(connection, &profile_id)?.is_none()
             {
@@ -717,20 +768,11 @@ pub async fn remove_member(
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            let member = db::find_membership_by_profile(connection, &profile_id)?
+            require_current_admin(connection, &clinic_id, &actor_id)?;
+            let member = db::membership_for_admin(connection, &clinic_id, &profile_id)?
                 .ok_or_else(|| AuthError::NotFound("Miembro no encontrado.".to_owned()))?;
-            if member.clinic_id != clinic_id {
-                return Err(AuthError::NotFound("Miembro no encontrado.".to_owned()));
-            }
-            if member.role == Role::Administrator.as_str()
-                && db::count_administrators(connection, &clinic_id)? <= 1
-            {
-                return Err(AuthError::BadRequest(
-                    "La clínica necesita un administrador.".to_owned(),
-                ));
-            }
+            protect_last_admin(connection, &member)?;
             db::delete_clinic_member(connection, &clinic_id, &profile_id)?;
-            revoke_auth_state(connection, &profile_id)?;
             record_audit(
                 connection,
                 Some(&actor_id),
@@ -757,35 +799,26 @@ pub async fn disable_profile(
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            if db::find_profile_by_id(connection, &profile_id)?.is_none() {
-                return Err(AuthError::NotFound("Perfil no encontrado.".to_owned()));
-            }
-            let member = db::find_membership_by_profile(connection, &profile_id)?;
-            if disabled
-                && member
-                    .as_ref()
-                    .is_some_and(|member| member.clinic_id == clinic_id)
-                && member
-                    .as_ref()
-                    .is_some_and(|member| member.role == Role::Administrator.as_str())
-                && db::count_administrators(connection, &clinic_id)? <= 1
+            require_current_admin(connection, &clinic_id, &actor_id)?;
+            let member = db::membership_for_admin(connection, &clinic_id, &profile_id)?
+                .ok_or_else(|| AuthError::NotFound("Miembro no encontrado.".to_owned()))?;
+            if disabled {
+                protect_last_admin(connection, &member)?;
+            } else if !db::has_other_membership(connection, &clinic_id, &profile_id)?
+                && db::find_profile_by_id(connection, &profile_id)?
+                    .is_some_and(|profile| profile.status == "disabled")
             {
-                return Err(AuthError::BadRequest(
-                    "La clínica necesita un administrador.".to_owned(),
-                ));
+                db::update_profile_status(connection, &profile_id, "active", &at)?;
             }
             let status = if disabled { "disabled" } else { "active" };
-            db::update_profile_status(connection, &profile_id, status, &at)?;
-            if disabled {
-                revoke_auth_state(connection, &profile_id)?;
-            }
+            db::update_membership_status(connection, &clinic_id, &profile_id, status, &at)?;
             record_audit(
                 connection,
                 Some(&actor_id),
                 "disable_profile",
                 "profile",
                 &profile_id,
-                Some(json!({ "status": status })),
+                Some(json!({ "status": status, "clinic_id": clinic_id })),
                 &at,
             )
         })
@@ -1301,6 +1334,9 @@ fn template_access(
     template: &db::Template,
     write: bool,
 ) -> Result<(), AuthError> {
+    if clinic_id.is_none() || template.clinic_id.as_deref() != clinic_id {
+        return Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()));
+    }
     if is_administrator || (is_nursing && !write) {
         if template.owner_type == "clinic" && Some(template.owner_id.as_str()) == clinic_id {
             return Ok(());
@@ -1328,7 +1364,7 @@ pub async fn list_templates(
     let is_administrator = actor.role() == Some(Role::Administrator);
     let is_nursing = actor.role() == Some(Role::Nursing);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
-    let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
+    let clinic_id = actor.clinic_id()?.to_owned();
     if !is_administrator && !is_nursing && doctor_id.is_none() {
         return Err(AuthError::Forbidden(
             "El rol de doctor es necesario para ver plantillas.".to_owned(),
@@ -1336,23 +1372,15 @@ pub async fn list_templates(
     }
     auth_server::with_conn(pool, move |connection| {
         let mut rows = Vec::new();
-        if is_administrator || is_nursing {
-            if let Some(clinic_id) = clinic_id.as_deref() {
-                rows.extend(db::list_templates_by_owner(
-                    connection, "clinic", clinic_id,
-                )?);
-            }
-        } else if let Some(doctor_id) = doctor_id.as_deref() {
+        if let Some(doctor_id) = doctor_id.as_deref().filter(|_| !is_administrator && !is_nursing) {
             rows.extend(db::list_templates_by_owner(
-                connection, "doctor", doctor_id,
+                connection, &clinic_id, "doctor", doctor_id,
             )?);
-            if let Some(clinic_id) = clinic_id.as_deref() {
-                rows.extend(db::list_templates_by_owner(
-                    connection, "clinic", clinic_id,
-                )?);
-            }
         }
-        let mut result = Vec::new();
+        rows.extend(db::list_templates_by_owner(
+            connection, &clinic_id, "clinic", &clinic_id,
+        )?);
+        let mut result = Vec::with_capacity(rows.len());
         for template in rows {
             let version = match template.current_version_id.as_deref() {
                 Some(id) => db::find_template_version_by_id(connection, id)?,
@@ -1402,7 +1430,7 @@ pub async fn create_template(
     let name = template_name(&name)?;
     let is_administrator = actor.role() == Some(Role::Administrator);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
-    let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
+    let clinic_id = actor.clinic_id()?.to_owned();
     let preset = preset.unwrap_or_else(|| "blank".to_owned());
     if preset != "blank" && preset != "hvq" {
         return Err(AuthError::BadRequest(
@@ -1433,12 +1461,7 @@ pub async fn create_template(
         }
     });
     let (owner_type, owner_id) = match (is_administrator, requested.as_str()) {
-        (true, "clinic") => (
-            "clinic".to_owned(),
-            clinic_id
-                .clone()
-                .ok_or_else(|| AuthError::Forbidden("Sin clínica asignada.".to_owned()))?,
-        ),
+        (true, "clinic") => ("clinic".to_owned(), clinic_id.clone()),
         (false, "doctor") => (
             "doctor".to_owned(),
             doctor_id
@@ -1466,6 +1489,14 @@ pub async fn create_template(
                 .filter(|value| !value.is_empty());
             if let Some(client_id) = client_id {
                 if let Some(existing) = db::find_template_by_client_id(connection, client_id)? {
+                    template_access(
+                        is_administrator,
+                        false,
+                        doctor_id.as_deref(),
+                        Some(&clinic_id),
+                        &existing,
+                        true,
+                    )?;
                     return Ok(existing);
                 }
             }
@@ -1474,6 +1505,7 @@ pub async fn create_template(
                 connection,
                 &db::NewTemplate {
                     id: &id,
+                    clinic_id: &clinic_id,
                     owner_type: &owner_type,
                     owner_id: &owner_id,
                     name: &name,
@@ -2284,8 +2316,8 @@ pub(crate) async fn export_patient_data(
     let actor_id = actor.profile.id.clone();
     auth_server::with_conn(pool, move |connection| {
         db::immediate_transaction(connection, |connection| {
-            let member = db::find_membership_by_profile(connection, &actor_id)?;
-            if !member.is_some_and(|m| m.clinic_id == clinic_id && m.role == "administrator") {
+            let member = db::find_membership(connection, &clinic_id, &actor_id)?;
+            if !member.is_some_and(|m| m.role == "administrator") {
                 return Err(AuthError::Forbidden("Se requiere el rol de administrador.".to_owned()));
             }
             let patient = db::find_patient_by_id(connection, &clinic_id, &patient_id)?
@@ -2755,16 +2787,7 @@ fn template_version_for_prescription(
     }
     let template = db::find_template_by_id(connection, &version.template_id)?
         .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
-    let in_clinic = match template.owner_type.as_str() {
-        "clinic" => template.owner_id == clinic_id,
-        "doctor" => match db::find_doctor_by_id(connection, &template.owner_id)? {
-            Some(doctor) => db::find_membership_by_profile(connection, &doctor.profile_id)?
-                .is_some_and(|member| member.clinic_id == clinic_id),
-            None => false,
-        },
-        _ => false,
-    };
-    if !in_clinic {
+    if template.clinic_id.as_deref() != Some(clinic_id) {
         return Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()));
     }
     Ok(version)
@@ -4325,7 +4348,7 @@ pub async fn list_prescriptions(
             "sensitive_read",
             "prescription",
             "list",
-            Some(json!({ "scope": "list" })),
+            Some(json!({ "scope": "list", "clinic_id": clinic_id })),
             &auth_server::now(),
         )?;
         Ok(result)
@@ -4945,7 +4968,8 @@ mod issued_snapshot_tests {
 
     fn actor(pool: &DbPool, id: &str) -> ActorContext {
         let mut connection = pool.get().unwrap();
-        let member = db::find_membership_by_profile(&mut connection, id)
+        let clinic_id = if id == "foreign" { "foreign-clinic" } else { "clinic" };
+        let member = db::find_membership(&mut connection, clinic_id, id)
             .unwrap()
             .unwrap();
         ActorContext {

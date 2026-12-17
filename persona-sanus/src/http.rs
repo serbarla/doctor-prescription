@@ -2,6 +2,28 @@
 use std::sync::{LazyLock, RwLock};
 
 use serde_json::Value;
+use std::sync::Arc;
+
+#[derive(PartialEq)]
+pub(crate) struct PracticeScope {
+    pub profile_id: String,
+    pub clinic_id: String,
+}
+
+static PRACTICE: std::sync::RwLock<Option<Arc<PracticeScope>>> = std::sync::RwLock::new(None);
+
+pub(crate) fn set_practice(profile: Option<&crate::api::Me>) {
+    *PRACTICE.write().unwrap() = profile.and_then(|me| {
+        Some(Arc::new(PracticeScope {
+            profile_id: me.profile.id.clone(),
+            clinic_id: me.clinic.as_ref()?.id.clone(),
+        }))
+    });
+}
+
+pub(crate) fn practice() -> Option<Arc<PracticeScope>> {
+    PRACTICE.read().unwrap().clone()
+}
 
 #[cfg(target_arch = "wasm32")]
 pub fn api_base() -> String {
@@ -53,12 +75,16 @@ fn url(path: &str) -> String {
     format!("{}{}", api_base(), path)
 }
 
-#[cfg(target_arch = "wasm32")]
 fn with_credentials(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    builder.fetch_credentials_include()
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn with_credentials(builder: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+    let builder = match practice() {
+        Some(scope) => builder
+            .header("X-Practice-Id", &scope.clinic_id)
+            .header("X-Profile-Id", &scope.profile_id),
+        None => builder,
+    };
+    #[cfg(target_arch = "wasm32")]
+    return builder.fetch_credentials_include();
+    #[cfg(not(target_arch = "wasm32"))]
     match current_session_token() {
         Some(token) => builder.header("Cookie", format!("persona_session={token}")),
         None => builder,
@@ -134,6 +160,7 @@ fn capture_session_cookie(response: &reqwest::Response) {
 }
 
 pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value, RequestError> {
+    let scope = practice();
     let response = builder.send().await.map_err(|error| {
         RequestError::Network(format!("No se pudo contactar con el servidor: {error}"))
     })?;
@@ -149,6 +176,9 @@ pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value
             )))
         }
     };
+    if scope != practice() {
+        return Err(RequestError::Response("El consultorio activo cambió.".to_owned()));
+    }
     #[cfg(feature = "desktop")]
     let mut value = value;
     if status.is_success() {
@@ -338,17 +368,11 @@ pub async fn post_file(path: &str, file_name: String, bytes: Vec<u8>) -> Result<
     send(with_credentials(client().post(url(path)).multipart(form))).await
 }
 
-#[cfg(target_arch = "wasm32")]
 pub async fn is_server_reachable() -> bool {
-    true
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-pub async fn is_server_reachable() -> bool {
-    client()
-        .get(url("/health"))
-        .timeout(std::time::Duration::from_secs(2))
-        .send()
+    let request = client().get(url("/health"));
+    #[cfg(not(target_arch = "wasm32"))]
+    let request = request.timeout(std::time::Duration::from_secs(2));
+    request.send()
         .await
         .map(|response| response.status().is_success())
         .unwrap_or(false)
@@ -416,7 +440,7 @@ pub(crate) mod regeneration_tests {
         }
         let actor = {
             let mut conn = pool.get().unwrap();
-            let member = crate::db::find_membership_by_profile(&mut conn, "actor").unwrap();
+            let member = crate::db::find_membership(&mut conn, "clinic", "actor").unwrap();
             crate::service::ActorContext {
                 user: crate::db::find_user_by_email(&mut conn, "actor").unwrap().unwrap(),
                 session_id: "session".into(),

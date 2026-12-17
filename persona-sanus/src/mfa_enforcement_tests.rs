@@ -843,6 +843,69 @@ async fn role_changes_revoke_sessions_and_require_new_mfa_or_enrollment() {
 }
 
 #[tokio::test]
+async fn mixed_roles_require_mfa_and_keep_assurance_on_password_rotation() {
+    let fixture = fixture();
+    let app = app(state(&fixture));
+    let email = "mixed@example.invalid";
+    let (session, _) = enroll_required(&app, &fixture, email).await;
+    let admin_clinic = {
+        let profile = profile_id(&fixture.pool, email);
+        let mut conn = fixture.pool.get().unwrap();
+        let clinic = sole_practice(&mut conn, &profile);
+        conn.batch_execute(
+            "INSERT INTO clinics(id,name,server_retention_until,created_at,updated_at)
+             VALUES ('second','Second','2099','2026','2026');
+             INSERT INTO clinic_members(clinic_id,profile_id,role,created_at,updated_at)
+             SELECT 'second',id,'nursing','2026','2026' FROM profiles;",
+        )
+        .unwrap();
+        clinic.id
+    };
+    let login = sign_in(&app, email).await;
+    assert_eq!(login.body["mfaRequired"], true);
+    assert!(login.token.is_none());
+    insert_session(&fixture, &user_id(&fixture.pool, email), "unassured", 0);
+    let denied = call(
+        &app,
+        Method::POST,
+        "/api/practices/select",
+        Some(json!({ "clinicId": admin_clinic })),
+        Some("unassured"),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::UNAUTHORIZED);
+    let switch = call(
+        &app,
+        Method::POST,
+        "/api/practices/select",
+        Some(json!({ "clinicId": "second" })),
+        Some(&session),
+    )
+    .await;
+    assert_eq!(switch.body["role"], "nursing");
+    let rotated = call(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(json!({ "currentPassword": "CorrectHorse9", "newPassword": "ChangedHorse9" })),
+        Some(&session),
+    )
+    .await;
+    let token = rotated.token.unwrap();
+    let me = call(&app, Method::GET, "/api/me", None, Some(&token)).await;
+    assert_eq!(me.body["role"], "nursing");
+    let switch = call(
+        &app,
+        Method::POST,
+        "/api/practices/select",
+        Some(json!({ "clinicId": admin_clinic })),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(switch.body["role"], "administrator");
+}
+
+#[tokio::test]
 async fn secrets_and_tickets_do_not_reach_audit_or_ordinary_responses() {
     let fixture = fixture();
     let app = app(state(&fixture));
@@ -1150,6 +1213,14 @@ fn staging_admin_snapshot(pool: &DbPool) -> [String; 5] {
     ]
 }
 
+fn sole_practice(connection: &mut SqliteConnection, profile_id: &str) -> db::Clinic {
+    let [clinic]: [db::Clinic; 1] = db::active_practices(connection, profile_id)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    clinic
+}
+
 fn staging_admin_identity(pool: &DbPool, email: &str) -> String {
     let mut connection = pool.get().unwrap();
     let user = db::find_user_by_email(&mut connection, email)
@@ -1158,10 +1229,8 @@ fn staging_admin_identity(pool: &DbPool, email: &str) -> String {
     let profile = db::find_profile_by_auth_user_id(&mut connection, &user.id)
         .unwrap()
         .unwrap();
-    let member = db::find_membership_by_profile(&mut connection, &profile.id)
-        .unwrap()
-        .unwrap();
-    let clinic = db::find_clinic_by_id(&mut connection, &member.clinic_id)
+    let clinic = sole_practice(&mut connection, &profile.id);
+    let member = db::find_membership(&mut connection, &clinic.id, &profile.id)
         .unwrap()
         .unwrap();
     format!("{user:?}{profile:?}{member:?}{clinic:?}")
@@ -1198,13 +1267,11 @@ async fn staging_admin_password_access_and_rotation() {
                 .get_version_num(),
             7
         );
-        let member = db::find_membership_by_profile(&mut connection, &profile.id)
+        let clinic = sole_practice(&mut connection, &profile.id);
+        let member = db::find_membership(&mut connection, &clinic.id, &profile.id)
             .unwrap()
             .unwrap();
         assert_eq!(member.role, "administrator");
-        let clinic = db::find_clinic_by_id(&mut connection, &member.clinic_id)
-            .unwrap()
-            .unwrap();
         assert_eq!(clinic.name, "Staging Demo Clinic");
         let audit = diesel::sql_query(
             "SELECT metadata_json AS value FROM audit_log WHERE action = 'staging_admin_seed' AND entity = 'profile' AND entity_id = ?",
@@ -1398,13 +1465,9 @@ async fn staging_admin_isolated_clinic_preserves_existing_accounts() {
         db::find_profile_by_auth_user_id(&mut connection, &user_id(&fixture.pool, existing_email))
             .unwrap()
             .unwrap();
-    let seed_member = db::find_membership_by_profile(&mut connection, &seed_profile.id)
-        .unwrap()
-        .unwrap();
-    let original_member = db::find_membership_by_profile(&mut connection, &original_profile.id)
-        .unwrap()
-        .unwrap();
-    assert_ne!(seed_member.clinic_id, original_member.clinic_id);
+    let seed_clinic = sole_practice(&mut connection, &seed_profile.id);
+    let original_clinic = sole_practice(&mut connection, &original_profile.id);
+    assert_ne!(seed_clinic.id, original_clinic.id);
     drop(connection);
     let token = staging_admin_cookie(&staging_admin_login(&app, "admin").await);
     let me = call(&app, Method::GET, "/api/me", None, Some(&token)).await;
@@ -1486,6 +1549,7 @@ async fn staging_admin_provisioning_conflicts_and_rollback() {
         "DELETE FROM profiles",
         "UPDATE profiles SET status = 'disabled'",
         "DELETE FROM clinic_members",
+        "UPDATE clinic_members SET status = 'disabled'",
         "UPDATE clinic_members SET role = 'doctor'",
         "UPDATE clinic_members SET clinic_id = 'missing-clinic'",
     ] {

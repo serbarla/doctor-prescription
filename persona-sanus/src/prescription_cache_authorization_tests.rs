@@ -172,8 +172,11 @@ fn unsynced_work_and_outbox_survive_identity_changes() {
         "b"
     )
     .is_err());
-    assert_eq!(local::outbox_rows(&mut conn).unwrap(), before);
+    assert!(local::outbox_rows(&mut conn).unwrap().is_empty());
+    assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
+    assert!(local::mark_outbox_synced(&mut conn, &created.outbox_id).is_err());
     identity(&mut conn, "a", "doctor", Some("doctor-a"), "clinic");
+    assert_eq!(local::outbox_rows(&mut conn).unwrap(), before);
     assert_eq!(
         local::get_prescription(&mut conn, &created.id)
             .unwrap()
@@ -363,6 +366,186 @@ fn legacy_rows_require_reauthorization_without_deleting_work() {
     assert!(local::get_prescription(&mut conn, "legacy")
         .unwrap()
         .is_none());
+}
+
+#[test]
+fn populated_legacy_cache_recovers_origins_without_using_the_current_selection() {
+    use diesel::connection::SimpleConnection;
+    let mut conn = SqliteConnection::establish(":memory:").unwrap();
+    local::initialize_legacy_test_db(&mut conn);
+    identity(&mut conn, "actor", "doctor", Some("doctor"), "other");
+    conn.batch_execute(
+        r#"
+        PRAGMA user_version=3;
+        INSERT INTO patients(id,clinic_id,full_name,created_at,updated_at) VALUES
+            ('patient','clinic','Local edit','2000-01-01T00:00:00Z','2026'),
+            ('ambiguous','clinic','Retained','2000-01-01T00:00:00Z','2026');
+        INSERT INTO templates(id,owner_type,owner_id,name,created_at,updated_at) VALUES
+            ('master','clinic','clinic','Master','2026','2026'),
+            ('mine','doctor','doctor','Private','2026','2026'),
+            ('unknown','doctor','doctor','Unknown','2026','2026');
+        INSERT INTO template_drafts(template_id,actor_id,clinic_id,owner_type,owner_id,doc_json,theme,created_at,updated_at)
+            VALUES ('mine','actor','clinic','doctor','doctor','{}','{}','2026','2026');
+        INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,created_at,updated_at)
+            VALUES ('version','mine',1,'{}','[]','2026','2026');
+        INSERT INTO template_version_assets VALUES ('version','asset');
+        INSERT INTO assets(id,clinic_id,created_at,updated_at) VALUES ('asset','clinic','2026','2026');
+        INSERT INTO asset_cache VALUES ('asset','digest',10,'unused','2026');
+        INSERT INTO prescriptions(id,patient_id,doctor_id,clinic_id,client_id,diagnosis,created_at,updated_at)
+            VALUES ('rx','patient','doctor','clinic','rx','Offline','2026','2026');
+        INSERT INTO sync_meta VALUES
+            ('prescription_scope:rx','["actor","actor","clinic","doctor","doctor"]','2026'),
+            ('sync_cursor','900','2026');
+        INSERT INTO outbox (id,operation,entity_type,entity_id,payload_json,status,created_at,updated_at) VALUES
+            ('a','update_patient','patient','patient','{"createdBy":"actor","clinicId":"clinic","patientId":"patient","fullName":"Local edit"}','pending','2026','2026'),
+            ('b','create_template','template','mine','{"createdBy":"actor","clientId":"mine","ownerType":"doctor","ownerId":"doctor"}','pending','2026','2026'),
+            ('c','publish_template_version','template_version','version','{"createdBy":"actor","templateId":"mine","versionId":"version"}','failed','2026','2026'),
+            ('d','upsert_prescription_item','prescription_item','item','{"createdBy":"actor","prescriptionId":"rx","itemId":"item"}','pending','2026','2026'),
+            ('no-clinic','create_template','template','unknown','{"createdBy":"actor","clientId":"unknown","ownerType":"doctor","ownerId":"doctor"}','pending','2026','2026'),
+            ('no-actor','update_patient','patient','ambiguous','{"clinicId":"clinic","patientId":"ambiguous"}','pending','2026','2026'),
+            ('conflicting','update_patient','patient','ambiguous','{"createdBy":"actor","clinicId":"other","patientId":"ambiguous"}','pending','2026','2026'),
+            ('unreadable','update_patient','patient','ambiguous','{','pending','2026','2026');
+        "#,
+    )
+    .unwrap();
+    local::initialize_test_db(&mut conn);
+    assert!(local::list_templates(&mut conn).unwrap().is_empty());
+    assert!(local::list_patients(&mut conn).unwrap().is_empty());
+    assert!(local::cached_asset_ids(&mut conn).unwrap().is_empty());
+    assert!(local::cached_pinned_asset_ids(&mut conn).unwrap().is_empty());
+    assert!(local::outbox_rows(&mut conn).unwrap().is_empty());
+    assert!(local::get_meta(&mut conn, "sync_cursor").unwrap().is_none());
+    assert!(!local::evict_asset_cache(&mut conn, "asset").unwrap());
+    identity(&mut conn, "actor", "doctor", Some("doctor"), "clinic");
+    local::initialize_test_db(&mut conn);
+    let rows = local::pending_outbox_rows(&mut conn).unwrap();
+    assert_eq!(
+        rows.iter().map(|row| row["id"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["a", "b", "d"]
+    );
+    assert!(rows.iter().all(|row| row["clinicId"] == "clinic" && row["actorId"] == "actor"));
+    assert_eq!(local::pending_count(&mut conn).unwrap(), 3);
+    assert_eq!(local::failed_count(&mut conn).unwrap(), 1);
+    assert_eq!(local::list_patients(&mut conn).unwrap()[0]["fullName"], "Local edit");
+    assert_eq!(local::cached_asset_ids(&mut conn).unwrap(), ["asset"]);
+    assert_eq!(local::cached_pinned_asset_ids(&mut conn).unwrap(), ["asset"]);
+    assert!(local::get_local_template(&mut conn, "master").unwrap().is_some());
+    assert!(local::load_template_draft(&mut conn, "mine").unwrap().unwrap().unsynced);
+    assert!(local::get_template_version(&mut conn, "version").unwrap().is_some());
+    assert!(local::get_local_template(&mut conn, "unknown").unwrap().is_none());
+    assert_eq!(local::draft_conflict_state(&mut conn, "rx").unwrap().unwrap()["state"], "legacy_review");
+    assert!(local::mark_outbox_synced(&mut conn, "no-clinic").is_err());
+    assert!(!local::evict_local_cache_row(&mut conn, "patients", "ambiguous").unwrap());
+    assert!(local::cache_patient(&mut conn, &json!({
+        "id": "ambiguous", "clinic_id": "clinic", "full_name": "Remote",
+        "created_at": "2026", "updated_at": "2026"
+    })).is_err());
+    #[derive(QueryableByName)]
+    struct Count {
+        #[diesel(sql_type = diesel::sql_types::BigInt)]
+        retained: i64,
+    }
+    let quarantined = diesel::sql_query(
+        "SELECT COUNT(*) AS retained FROM outbox WHERE status = 'pending' AND clinic_id IS NULL \
+         AND id IN ('no-actor','no-clinic','conflicting','unreadable')",
+    )
+    .get_result::<Count>(&mut conn)
+    .unwrap();
+    assert_eq!(quarantined.retained, 4);
+}
+
+#[tokio::test]
+async fn switching_away_and_back_restores_only_the_original_practices_pending_work() {
+    let mut conn = database();
+    local::issued_snapshot_tests::seed_render_inputs(&mut conn, "actor", "doctor");
+    local::set_meta(&mut conn, "sync_cursor", "17").unwrap();
+    let patient_op = local::update_local_patient(
+        &mut conn, "patient", &json!({"fullName": "Pending edit"}), "actor",
+    ).unwrap();
+    let template = local::create_local_template(&mut conn, "Private", "doctor", "doctor", "actor").unwrap();
+    let document = crate::forms::default_document_json();
+    let version = json!({
+        "id":"private-version","template_id":template.id,"version_no":1,
+        "doc_json":document,"variables_spec":"[]","status":"draft",
+        "created_at":"2000-01-01T00:00:00Z","updated_at":"2026"
+    });
+    local::cache_template_version(&mut conn, &version).unwrap();
+    local::save_template_draft(
+        &mut conn, &template.id, "doctor", "doctor", &document, "{}",
+        Some("private-version"), None, Some("draft"), "actor",
+    ).unwrap();
+    let publish_op = local::publish_local_template(
+        &mut conn, &template.id, "private-version", "actor",
+    ).unwrap();
+    local::mark_outbox_failed(&mut conn, &publish_op, "denied").unwrap();
+    let rx = local::create_local_prescription(
+        &mut conn, "patient", "template", "clinic", Some("doctor"), "Offline", "", "", "actor",
+    ).unwrap();
+    let pending = local::pending_outbox_rows(&mut conn).unwrap();
+    assert_eq!(pending.len(), 3);
+    assert!(pending
+        .iter()
+        .all(|row| row["clinicId"] == "clinic" && row["actorId"] == "actor"));
+    assert_eq!(
+        crate::navbar::switch_practice("other", false).await.unwrap_err(),
+        "Conéctate a internet para cambiar de consultorio."
+    );
+    assert_eq!(local::pending_outbox_rows(&mut conn).unwrap(), pending);
+    for clinic in [Value::Null, json!({"id":"clinic"})] {
+        local::set_meta(
+            &mut conn,
+            "session_profile",
+            &json!({
+                "profile":{"id":"actor"}, "clinic":clinic, "role":"doctor",
+                "doctor":{"id":"doctor"}, "practices":[{"id":"other","name":"Other"}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
+        assert!(local::list_patients(&mut conn).unwrap().is_empty());
+        assert!(local::list_templates(&mut conn).unwrap().is_empty());
+        assert!(local::get_prescription(&mut conn, &rx.id).unwrap().is_none());
+    }
+    identity(&mut conn, "actor", "doctor", Some("doctor"), "other");
+    assert!(local::get_meta(&mut conn, "sync_cursor").unwrap().is_none());
+    local::set_meta(&mut conn, "sync_cursor", "99").unwrap();
+    assert!(local::list_patients(&mut conn).unwrap().is_empty());
+    assert!(local::get_clinic(&mut conn, "clinic").unwrap().is_none());
+    assert!(local::get_prescription(&mut conn, &rx.id).unwrap().is_none());
+    assert!(local::list_templates(&mut conn).unwrap().is_empty());
+    assert!(local::load_template_draft(&mut conn, &template.id).unwrap().is_none());
+    assert!(local::list_template_versions(&mut conn, &template.id).unwrap().is_empty());
+    assert!(local::get_template_version(&mut conn, "private-version").unwrap().is_none());
+    assert!(local::cache_template_version(&mut conn, &version).is_err());
+    assert!(local::update_local_patient(&mut conn, "patient", &json!({}), "actor").is_err());
+    assert!(local::create_local_patient(&mut conn, &json!({"clinicId":"clinic"}), "actor").is_err());
+    assert!(local::pending_outbox_rows(&mut conn).unwrap().is_empty());
+    assert_eq!(local::failed_count(&mut conn).unwrap(), 0);
+    assert!(local::mark_outbox_synced(&mut conn, &patient_op).is_err());
+    assert!(local::mark_outbox_failed(&mut conn, &rx.outbox_id, "wrong practice").is_err());
+    assert!(local::mark_outbox_retry(&mut conn, &publish_op, 1, "wrong practice").is_err());
+    let other = local::create_local_patient(
+        &mut conn, &json!({"clinicId":"other","fullName":"Other practice"}), "actor",
+    ).unwrap();
+    assert_eq!(local::pending_outbox_rows(&mut conn).unwrap()[0]["id"], other.outbox_id);
+    identity(&mut conn, "second", "doctor", Some("doctor"), "clinic");
+    assert_eq!(local::pending_count(&mut conn).unwrap(), 0);
+    assert!(local::get_meta(&mut conn, "sync_cursor").unwrap().is_none());
+    assert!(local::cache_patient(&mut conn, &json!({
+        "id":"patient", "clinic_id":"clinic", "full_name":"Remote",
+        "created_at":"2026","updated_at":"2026"
+    })).is_err());
+    identity(&mut conn, "actor", "doctor", Some("doctor"), "clinic");
+    assert_eq!(local::get_meta(&mut conn, "sync_cursor").unwrap().as_deref(), Some("17"));
+    assert_eq!(local::pending_outbox_rows(&mut conn).unwrap(), pending);
+    assert_eq!(local::failed_count(&mut conn).unwrap(), 1);
+    assert_eq!(local::list_patients(&mut conn).unwrap()[0]["fullName"], "Pending edit");
+    assert_eq!(local::get_prescription(&mut conn, &rx.id).unwrap().unwrap()["diagnosis"], "Offline");
+    assert!(local::cache_template_version(&mut conn, &version).is_err());
+    assert!(!local::evict_local_cache_row(&mut conn, "template_versions", "private-version").unwrap());
+    assert_eq!(local::get_template_version(&mut conn, "private-version").unwrap().unwrap()["status"], "published");
+    assert_eq!(local::load_template_draft(&mut conn, &template.id).unwrap().unwrap().doc_json, document);
 }
 
 #[test]
@@ -646,7 +829,7 @@ fn pdf_fidelity_online_first_prescriptions_missing_or_corrupt_pinned_image_fails
         .contains("imagen"));
     let path = std::env::temp_dir().join(format!("pdf-fidelity-{}", uuid::Uuid::now_v7()));
     std::fs::write(&path, bytes).unwrap();
-    diesel::sql_query("INSERT INTO asset_cache (asset_id, sha256, bytes, local_path, fetched_at) VALUES (?, ?, ?, ?, ?)")
+    diesel::sql_query("INSERT INTO asset_cache (asset_id, clinic_id, sha256, bytes, local_path, fetched_at) VALUES (?, 'clinic', ?, ?, ?, ?)")
         .bind::<diesel::sql_types::Text, _>("fixture-image")
         .bind::<diesel::sql_types::Text, _>(&digest)
         .bind::<diesel::sql_types::Integer, _>(bytes.len() as i32)
@@ -679,6 +862,7 @@ fn online_first_prescriptions_draft_preview_obeys_identity_changes() {
             status: "active".into(),
         },
         clinic: None,
+        practices: Vec::new(),
         role: Some("doctor".into()),
         doctor: None,
     };

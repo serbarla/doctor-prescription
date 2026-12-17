@@ -186,9 +186,14 @@ CREATE TABLE IF NOT EXISTS asset_cache (
 ";
 
 #[cfg(test)]
-pub(crate) fn initialize_test_db(conn: &mut SqliteConnection) {
+pub(crate) fn initialize_legacy_test_db(conn: &mut SqliteConnection) {
     use diesel::connection::SimpleConnection;
     conn.batch_execute(SCHEMA).unwrap();
+}
+
+#[cfg(test)]
+pub(crate) fn initialize_test_db(conn: &mut SqliteConnection) {
+    initialize_local_db(conn).unwrap();
 }
 
 #[derive(Debug, Clone, QueryableByName)]
@@ -330,7 +335,22 @@ pub fn open_local_db() -> Result<SqliteConnection, String> {
     exec(&mut conn, "PRAGMA foreign_keys=ON")?;
     exec(&mut conn, "PRAGMA journal_mode=WAL")?;
     exec(&mut conn, "PRAGMA busy_timeout=5000")?;
+    initialize_local_db(&mut conn)?;
+    evict_expired(&mut conn)?;
+    Ok(conn)
+}
+
+fn initialize_local_db(conn: &mut SqliteConnection) -> Result<(), String> {
     use diesel::connection::SimpleConnection;
+    let version = |conn: &mut SqliteConnection| {
+        diesel::sql_query("SELECT user_version AS value FROM pragma_user_version")
+            .get_result::<IntRow>(conn)
+            .map(|row| row.value)
+            .map_err(|error| error.to_string())
+    };
+    if version(conn)? >= 4 {
+        return Ok(());
+    }
     conn.batch_execute(SCHEMA)
         .map_err(|error| error.to_string())?;
     let _ = conn.batch_execute(
@@ -341,13 +361,81 @@ pub fn open_local_db() -> Result<SqliteConnection, String> {
          ALTER TABLE prescriptions ADD COLUMN warning_signs TEXT; \
          ALTER TABLE prescription_items ADD COLUMN quantity_number INTEGER;",
     );
-    if outbox_needs_migration(&mut conn)? {
-        migrate_outbox(&mut conn)?;
+    if outbox_needs_migration(conn)? {
+        migrate_outbox(conn)?;
     }
-    migrate_draft_conflicts(&mut conn)?;
-    exec(&mut conn, "PRAGMA user_version=3")?;
-    evict_expired(&mut conn)?;
-    Ok(conn)
+    migrate_draft_conflicts(conn)?;
+    immediate(conn, |conn| {
+        if version(conn)? >= 4 {
+            return Ok(());
+        }
+        conn.batch_execute(
+            "ALTER TABLE templates ADD COLUMN clinic_id TEXT;
+             ALTER TABLE asset_cache ADD COLUMN clinic_id TEXT;
+             ALTER TABLE outbox ADD COLUMN clinic_id TEXT;
+             ALTER TABLE outbox ADD COLUMN actor_id TEXT;
+             CREATE INDEX idx_outbox_scope ON outbox(clinic_id, actor_id, status, created_at);
+
+             WITH origins(id, clinic) AS (
+                 SELECT id, owner_id FROM templates WHERE owner_type = 'clinic'
+                 UNION ALL SELECT template_id, clinic_id FROM template_drafts
+                 UNION ALL SELECT server_template_id, clinic_id FROM template_drafts
+                 UNION ALL SELECT v.template_id, p.clinic_id FROM template_versions v
+                     JOIN prescriptions p ON p.template_version_id = v.id
+             )
+             UPDATE templates SET clinic_id = (
+                 SELECT MIN(clinic) FROM origins WHERE origins.id = templates.id
+                 HAVING COUNT(DISTINCT clinic) = 1
+             );
+
+             WITH origins(id, clinic) AS (
+                 SELECT id, clinic_id FROM assets
+                 UNION ALL SELECT json_extract(a.value, '$.id'), p.clinic_id
+                     FROM prescriptions p, json_each(p.issued_snapshot_json, '$.assets') a
+             )
+             UPDATE asset_cache SET clinic_id = (
+                 SELECT MIN(clinic) FROM origins WHERE origins.id = asset_cache.asset_id
+                 HAVING COUNT(DISTINCT clinic) = 1
+             );
+
+             WITH work AS (
+                 SELECT id, operation, entity_id,
+                     CASE WHEN json_valid(payload_json) THEN payload_json END AS payload
+                 FROM outbox
+             ), origins AS (
+                 SELECT w.id, json_extract(payload, '$.createdBy') AS actor,
+                     json_extract(payload, '$.clinicId') AS declared,
+                     CASE w.operation
+                         WHEN 'create_patient' THEN p.clinic_id
+                         WHEN 'update_patient' THEN p.clinic_id
+                         WHEN 'create_template' THEN t.clinic_id
+                         WHEN 'publish_template_version' THEN t.clinic_id
+                         ELSE r.clinic_id
+                     END AS clinic
+                 FROM work w
+                 LEFT JOIN patients p ON p.id = w.entity_id
+                     AND p.id = COALESCE(json_extract(payload, '$.patientId'), json_extract(payload, '$.clientId'), w.entity_id)
+                 LEFT JOIN template_versions v ON v.id = w.entity_id
+                     AND v.id = json_extract(payload, '$.versionId')
+                 LEFT JOIN templates t ON t.id = CASE WHEN w.operation = 'create_template' THEN w.entity_id ELSE v.template_id END
+                     AND t.id = COALESCE(json_extract(payload, '$.templateId'), json_extract(payload, '$.clientId'), w.entity_id)
+                     AND t.owner_id = COALESCE(json_extract(payload, '$.ownerId'), t.owner_id)
+                     AND t.owner_type = COALESCE(json_extract(payload, '$.ownerType'), t.owner_type)
+                 LEFT JOIN prescriptions r ON r.id = COALESCE(json_extract(payload, '$.prescriptionId'), w.entity_id)
+                     AND w.entity_id = COALESCE(json_extract(payload, '$.itemId'), r.id)
+                 LEFT JOIN sync_meta s ON s.key = 'prescription_scope:' || r.id
+                 WHERE s.value IS NULL OR CASE WHEN json_valid(s.value) THEN
+                     json_extract(s.value, '$[1]') = json_extract(payload, '$.createdBy')
+                     AND json_extract(s.value, '$[2]') = r.clinic_id END
+             )
+             UPDATE outbox SET clinic_id = origins.clinic, actor_id = origins.actor
+             FROM origins WHERE outbox.id = origins.id
+                 AND typeof(origins.actor) = 'text' AND origins.actor <> ''
+                 AND origins.clinic <> '' AND (declared IS NULL OR declared = origins.clinic);
+             PRAGMA user_version=4;",
+        )
+        .map_err(|error| error.to_string())
+    })
 }
 
 fn json_rows(conn: &mut SqliteConnection, sql: &str) -> Result<Vec<Value>, String> {
@@ -394,8 +482,7 @@ fn upsert_json(
             insert_values.push_str(", ");
         }
         insert_columns.push_str(column);
-        let field = value.get(*column).cloned().unwrap_or(Value::Null);
-        insert_values.push_str(&sql_scalar(&field));
+        insert_values.push_str(&sql_scalar(&value[*column]));
     }
     let mut updates = String::new();
     for column in columns.iter().filter(|column| **column != "id") {
@@ -404,18 +491,51 @@ fn upsert_json(
         }
         updates.push_str(&format!("{column} = excluded.{column}"));
     }
+    let guard = match table {
+        "templates" => " WHERE clinic_id = excluded.clinic_id AND owner_id = excluded.owner_id AND owner_type = excluded.owner_type",
+        "patients" | "assets" | "prescriptions" => " WHERE clinic_id = excluded.clinic_id",
+        "template_versions" => " WHERE template_id = excluded.template_id",
+        "prescription_items" => " WHERE prescription_id = excluded.prescription_id",
+        _ => "",
+    };
+    let source = if matches!(table, "patients" | "templates" | "template_versions") {
+        let id = value["id"].as_str().ok_or("Registro inválido.")?;
+        let key = format!("'{}'", id.replace('\'', "''"));
+        format!("SELECT {insert_values} WHERE NOT EXISTS ({})", pending_operations(&key))
+    } else {
+        format!("VALUES ({insert_values})")
+    };
     let sql = format!(
-        "INSERT INTO {table} ({insert_columns}) VALUES ({insert_values}) ON CONFLICT(id) DO UPDATE SET {updates}"
+        "INSERT INTO {table} ({insert_columns}) {source} ON CONFLICT(id) DO UPDATE SET {updates}{guard}"
     );
-    exec(conn, &sql)
+    if diesel::sql_query(sql)
+        .execute(conn)
+        .map_err(|error| error.to_string())?
+        != 1
+    {
+        return Err("El registro no está disponible o tiene cambios locales pendientes.".to_owned());
+    }
+    Ok(())
+}
+
+fn meta_key<'a>(
+    conn: &mut SqliteConnection,
+    key: &'a str,
+) -> Result<std::borrow::Cow<'a, str>, String> {
+    if !matches!(key, "sync_cursor" | "last_synced_at" | "image_quota") {
+        return Ok(key.into());
+    }
+    let scope = current_draft_scope(conn)?;
+    Ok(format!("{key}:{}", json!([scope.clinic_id, scope.actor_id])).into())
 }
 
 pub fn set_meta(conn: &mut SqliteConnection, key: &str, value: &str) -> Result<(), String> {
+    let key = meta_key(conn, key)?;
     diesel::sql_query(
         "INSERT INTO sync_meta (key, value, updated_at) VALUES (:key, :value, :updated_at) \
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
     )
-    .bind::<Text, _>(key)
+    .bind::<Text, _>(key.as_ref())
     .bind::<Text, _>(value)
     .bind::<Text, _>(now().as_str())
     .execute(conn)
@@ -424,8 +544,9 @@ pub fn set_meta(conn: &mut SqliteConnection, key: &str, value: &str) -> Result<(
 }
 
 pub fn get_meta(conn: &mut SqliteConnection, key: &str) -> Result<Option<String>, String> {
+    let key = meta_key(conn, key)?;
     let rows = diesel::sql_query("SELECT value AS value FROM sync_meta WHERE key = :key")
-        .bind::<Text, _>(key)
+        .bind::<Text, _>(key.as_ref())
         .load::<OptRow>(conn)
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().next().and_then(|row| row.value))
@@ -444,41 +565,50 @@ pub fn save_local_session(
     let mut conn = open_local_db()?;
     immediate(&mut conn, |conn| {
         set_meta(conn, "session_token", token)?;
-        set_meta(conn, "session_user", &user.to_string())?;
-        if let Some(profile) = profile {
-            set_meta(conn, "session_profile", &profile.to_string())?;
-        } else {
-            delete_meta(conn, "session_profile")?;
-        }
-        if profile
-            .and_then(|profile| profile.get("role"))
-            .and_then(Value::as_str)
-            .is_some_and(|role| matches!(role, "doctor" | "administrator"))
-        {
-            set_meta(
-                conn,
-                "session_mfa_verified",
-                &hex::encode(Sha256::digest(token.as_bytes())),
-            )?;
-        } else {
-            delete_meta(conn, "session_mfa_verified")?;
-        }
-        set_meta(conn, "session_expires_at", expires_at)?;
-        Ok(())
+        set_session_profile(conn, token, user, profile)?;
+        set_meta(conn, "session_expires_at", expires_at)
     })
 }
+
+fn set_session_profile(
+    conn: &mut SqliteConnection,
+    token: &str,
+    user: &Value,
+    profile: Option<&Value>,
+) -> Result<(), String> {
+    set_meta(conn, "session_user", &user.to_string())?;
+    if let Some(profile) = profile {
+        set_meta(conn, "session_profile", &profile.to_string())?;
+    } else {
+        delete_meta(conn, "session_profile")?;
+    }
+    if profile
+        .and_then(|profile| profile.get("role"))
+        .and_then(Value::as_str)
+        .is_some_and(|role| matches!(role, "doctor" | "administrator"))
+    {
+        set_meta(
+            conn,
+            "session_mfa_verified",
+            &hex::encode(Sha256::digest(token.as_bytes())),
+        )
+    } else {
+        delete_meta(conn, "session_mfa_verified")
+    }
+}
+
 pub fn refresh_local_session(user: &Value, profile: Option<&Value>) -> Result<(), String> {
     let mut conn = open_local_db()?;
-    if get_meta(&mut conn, "session_token")?.is_none() {
-        return Ok(());
-    }
-    set_meta(&mut conn, "session_user", &user.to_string())?;
-    if let Some(profile) = profile {
-        set_meta(&mut conn, "session_profile", &profile.to_string())?;
-    } else {
-        delete_meta(&mut conn, "session_profile")?;
-    }
-    Ok(())
+    immediate(&mut conn, |conn| {
+        let token = get_meta(conn, "session_token")?.ok_or("Sesión local no disponible.")?;
+        let saved = get_meta(conn, "session_user")?
+            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .ok_or("Sesión local no disponible.")?;
+        if saved["id"] != user["id"] {
+            return Err("La sesión cambió durante la sincronización.".to_owned());
+        }
+        set_session_profile(conn, &token, user, profile)
+    })
 }
 pub fn load_local_session() -> Option<LocalSession> {
     let mut conn = open_local_db().ok()?;
@@ -521,11 +651,11 @@ pub fn load_local_session() -> Option<LocalSession> {
 }
 pub fn clear_local_session() {
     if let Ok(mut conn) = open_local_db() {
-        let _ = delete_meta(&mut conn, "session_token");
-        let _ = delete_meta(&mut conn, "session_user");
-        let _ = delete_meta(&mut conn, "session_profile");
-        let _ = delete_meta(&mut conn, "session_expires_at");
-        let _ = delete_meta(&mut conn, "session_mfa_verified");
+        let _ = exec(
+            &mut conn,
+            "DELETE FROM sync_meta WHERE key IN ('session_token', 'session_user', \
+             'session_profile', 'session_expires_at', 'session_mfa_verified')",
+        );
     }
 }
 fn delete_meta(conn: &mut SqliteConnection, key: &str) -> Result<(), String> {
@@ -537,6 +667,7 @@ fn delete_meta(conn: &mut SqliteConnection, key: &str) -> Result<(), String> {
 }
 
 pub fn cache_clinic(conn: &mut SqliteConnection, clinic: &Value) -> Result<(), String> {
+    require_clinic(conn, &clinic["id"])?;
     upsert_json(
         conn,
         "clinics",
@@ -560,6 +691,7 @@ pub fn cache_clinic(conn: &mut SqliteConnection, clinic: &Value) -> Result<(), S
 }
 
 pub fn cache_patient(conn: &mut SqliteConnection, patient: &Value) -> Result<(), String> {
+    require_clinic(conn, &patient["clinic_id"])?;
     upsert_json(
         conn,
         "patients",
@@ -585,11 +717,26 @@ pub fn cache_patient(conn: &mut SqliteConnection, patient: &Value) -> Result<(),
 }
 
 pub fn cache_template(conn: &mut SqliteConnection, template: &Value) -> Result<(), String> {
+    let scope = current_draft_scope(conn)?;
+    if template
+        .get("clinic_id")
+        .is_some_and(|id| id != &scope.clinic_id)
+        || !template_allowed(
+            &scope,
+            template["owner_type"].as_str().unwrap_or_default(),
+            template["owner_id"].as_str().unwrap_or_default(),
+        )
+    {
+        return Err("Plantilla no disponible en esta práctica.".to_owned());
+    }
+    let mut template = template.clone();
+    template["clinic_id"] = Value::String(scope.clinic_id);
     upsert_json(
         conn,
         "templates",
         &[
             "id",
+            "clinic_id",
             "owner_type",
             "owner_id",
             "name",
@@ -600,11 +747,15 @@ pub fn cache_template(conn: &mut SqliteConnection, template: &Value) -> Result<(
             "updated_at",
             "created_by",
         ],
-        template,
+        &template,
     )
 }
 
 pub fn cache_template_version(conn: &mut SqliteConnection, version: &Value) -> Result<(), String> {
+    let template_id = version["template_id"].as_str().ok_or("Plantilla inválida.")?;
+    if !template_access(conn, template_id, false)? {
+        return Err("Plantilla no disponible en esta práctica.".to_owned());
+    }
     upsert_json(
         conn,
         "template_versions",
@@ -743,6 +894,7 @@ fn cache_prescription_unchecked(
 }
 
 pub fn cache_asset_meta(conn: &mut SqliteConnection, asset: &Value) -> Result<(), String> {
+    require_clinic(conn, &asset["clinic_id"])?;
     upsert_json(
         conn,
         "assets",
@@ -774,6 +926,9 @@ pub fn cache_prescription_item(conn: &mut SqliteConnection, item: &Value) -> Res
         .get("prescription_id")
         .and_then(Value::as_str)
         .ok_or("Medicamento inválido.")?;
+    if get_prescription(conn, prescription_id)?.is_none() {
+        return Err("Receta no encontrada en la caché local.".to_owned());
+    }
     if has_pending_outbox(conn, prescription_id)? {
         return Err("La receta tiene cambios locales pendientes.".to_owned());
     }
@@ -826,30 +981,72 @@ pub(crate) fn has_unacknowledged_draft_changes(
             .is_some_and(|value| !value.is_null()))
 }
 
-fn pending_outbox_for(conn: &mut SqliteConnection, entity_id: &str) -> Result<bool, String> {
-    let rows = diesel::sql_query(
-        "SELECT COUNT(*) AS value FROM outbox WHERE status IN ('pending', 'failed') AND \
-         (entity_id = ? OR json_extract(payload_json, '$.prescriptionId') = ?)",
+fn require_clinic(conn: &mut SqliteConnection, clinic: &Value) -> Result<(), String> {
+    if clinic.as_str() != Some(current_draft_scope(conn)?.clinic_id.as_str()) {
+        return Err("El registro no pertenece a esta práctica.".to_owned());
+    }
+    Ok(())
+}
+
+fn pending_operations(key: &str) -> String {
+    format!(
+        "SELECT 1 FROM outbox WHERE status IN ('pending', 'failed') AND \
+         (entity_id = {key} OR CASE WHEN json_valid(payload_json) THEN \
+          json_extract(payload_json, '$.prescriptionId') = {key} OR json_extract(payload_json, '$.templateId') = {key} END \
+          OR (entity_type = 'prescription_item' AND entity_id IN \
+              (SELECT id FROM prescription_items WHERE prescription_id = {key})))"
     )
+}
+
+fn pending_outbox_for(conn: &mut SqliteConnection, entity_id: &str) -> Result<bool, String> {
+    diesel::sql_query(format!("SELECT EXISTS({}) AS value", pending_operations("?1")))
+        .bind::<Text, _>(entity_id)
+        .get_result::<IntRow>(conn)
+        .map(|row| row.value != 0)
+        .map_err(|error| error.to_string())
+}
+
+fn check_pending_owner(
+    conn: &mut SqliteConnection,
+    entity_id: &str,
+    scope: &DraftScope,
+) -> Result<(), String> {
+    let foreign = diesel::sql_query(format!(
+        "SELECT EXISTS({} AND (clinic_id IS NOT ?2 OR actor_id IS NOT ?3)) AS value",
+        pending_operations("?1")
+    ))
     .bind::<Text, _>(entity_id)
-    .bind::<Text, _>(entity_id)
-    .load::<IntRow>(conn)
+    .bind::<Text, _>(&scope.clinic_id)
+    .bind::<Text, _>(&scope.actor_id)
+    .get_result::<IntRow>(conn)
     .map_err(|error| error.to_string())?;
-    Ok(rows.iter().any(|row| row.value > 0))
+    if foreign.value != 0 {
+        return Err("No se pudo confirmar el origen de los cambios pendientes.".to_owned());
+    }
+    Ok(())
 }
 
 pub fn list_patients(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(Vec::new());
+    };
     json_rows(
         conn,
-        "SELECT json_object('id', id, 'clinicId', clinic_id, 'fullName', full_name, \
+        &format!("SELECT json_object('id', id, 'clinicId', clinic_id, 'fullName', full_name, \
          'nationalId', national_id, 'birthDate', birth_date, 'sex', sex, 'phone', phone, \
          'notes', notes, 'medicalRecordNo', medical_record_no, 'allergies', allergies, \
          'createdAt', created_at, 'updatedAt', updated_at, 'createdBy', created_by) AS row_json \
-         FROM patients WHERE deleted_at IS NULL ORDER BY full_name",
+         FROM patients WHERE deleted_at IS NULL AND clinic_id = '{}' \
+         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.entity_id = patients.id AND o.status <> 'synced' \
+             AND (o.clinic_id IS NOT patients.clinic_id OR o.actor_id IS NOT '{}')) ORDER BY full_name",
+            scope.clinic_id.replace('\'', "''"), scope.actor_id.replace('\'', "''")),
     )
 }
 
 pub fn get_clinic(conn: &mut SqliteConnection, id: &str) -> Result<Option<Value>, String> {
+    if active_scope(conn)?.is_none_or(|scope| scope.clinic_id != id) {
+        return Ok(None);
+    }
     let rows = json_rows(
         conn,
         &format!(
@@ -862,15 +1059,19 @@ pub fn get_clinic(conn: &mut SqliteConnection, id: &str) -> Result<Option<Value>
 }
 
 pub fn list_templates(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
-    let scope = current_draft_scope(conn)?;
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(Vec::new());
+    };
     let rows = json_rows(
         conn,
-        "SELECT json_object('id', templates.id, 'ownerType', templates.owner_type, 'ownerId', templates.owner_id, \
+        &format!("SELECT json_object('id', templates.id, 'ownerType', templates.owner_type, 'ownerId', templates.owner_id, \
          'name', templates.name, 'currentVersionId', templates.current_version_id, 'status', templates.status, \
          'createdAt', templates.created_at, 'updatedAt', templates.updated_at, \
          'currentVersion', CASE WHEN template_versions.id IS NULL OR EXISTS (SELECT 1 FROM outbox WHERE operation = 'publish_template_version' AND entity_id = template_versions.id AND status IN ('pending', 'failed')) THEN NULL ELSE json_object('id', template_versions.id, 'templateId', template_versions.template_id, 'versionNo', template_versions.version_no, 'docJson', template_versions.doc_json, 'variablesSpec', CASE WHEN json_valid(template_versions.variables_spec) THEN json_extract(template_versions.variables_spec, '$') ELSE template_versions.variables_spec END, 'theme', template_versions.theme, 'status', template_versions.status, 'createdAt', template_versions.created_at, 'updatedAt', template_versions.updated_at) END, \
          'versions', json_array()) AS row_json \
-         FROM templates LEFT JOIN template_versions ON template_versions.id = templates.current_version_id ORDER BY templates.name",
+         FROM templates LEFT JOIN template_versions ON template_versions.id = templates.current_version_id \
+         AND template_versions.template_id = templates.id WHERE templates.clinic_id = '{}' ORDER BY templates.name",
+            scope.clinic_id.replace('\'', "''")),
     )?;
     Ok(rows
         .into_iter()
@@ -883,10 +1084,7 @@ pub fn list_templates(conn: &mut SqliteConnection) -> Result<Vec<Value>, String>
                 .get("ownerId")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            draft_owner_allowed(&scope, owner_type, owner_id)
-                || (owner_type == "clinic"
-                    && owner_id == scope.clinic_id
-                    && matches!(scope.role.as_str(), "doctor" | "nursing"))
+            template_allowed(&scope, owner_type, owner_id)
         })
         .collect())
 }
@@ -895,6 +1093,9 @@ pub fn list_template_versions(
     conn: &mut SqliteConnection,
     template_id: &str,
 ) -> Result<Vec<Value>, String> {
+    if !template_access(conn, template_id, false)? {
+        return Ok(Vec::new());
+    }
     json_rows(
         conn,
         &format!(
@@ -926,7 +1127,28 @@ fn local_identity(conn: &mut SqliteConnection) -> Result<Option<Value>, String> 
     {
         return Ok(None);
     }
-    Ok(get_meta(conn, "session_profile")?.and_then(|s| serde_json::from_str(&s).ok()))
+    let identity = get_meta(conn, "session_profile")?
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    Ok(identity.filter(|profile| {
+        let clinic = profile.pointer("/clinic/id").and_then(Value::as_str);
+        clinic.is_some_and(|id| !id.is_empty())
+            && profile
+                .pointer("/profile/id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| !id.is_empty())
+            && profile
+                .pointer("/profile/status")
+                .is_none_or(|status| status == "active")
+            && profile.get("practices").is_none_or(|practices| {
+                practices
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|row| row["id"].as_str() == clinic))
+            })
+            && matches!(
+                profile["role"].as_str(),
+                Some("doctor" | "nursing" | "secretary" | "administrator")
+            )
+    }))
 }
 
 fn local_scope(conn: &mut SqliteConnection) -> Result<Option<String>, String> {
@@ -1040,34 +1262,37 @@ fn authorize_edit(conn: &mut SqliteConnection, row: &Value, actor_id: &str) -> R
 }
 
 pub fn list_prescriptions(conn: &mut SqliteConnection, status: &str) -> Result<Vec<Value>, String> {
-    let filter = if status.is_empty() {
-        String::new()
-    } else if status == "pending_sync" {
-        " WHERE EXISTS (SELECT 1 FROM outbox WHERE status = 'pending' AND \
-         (entity_id = prescriptions.id OR json_extract(payload_json, '$.prescriptionId') = prescriptions.id))"
-            .to_owned()
-    } else if status == "failed" {
-        " WHERE EXISTS (SELECT 1 FROM outbox WHERE status = 'failed' AND \
-         (entity_id = prescriptions.id OR json_extract(payload_json, '$.prescriptionId') = prescriptions.id))"
-            .to_owned()
-    } else {
-        format!(" WHERE status = '{}'", status.replace('\'', "''"))
-    };
     let Some(identity) = local_identity(conn)? else {
         return Ok(Vec::new());
+    };
+    let filter = if status.is_empty() {
+        String::new()
+    } else if matches!(status, "pending_sync" | "failed") {
+        let status = if status == "failed" { "failed" } else { "pending" };
+        format!(
+            " WHERE EXISTS (SELECT 1 FROM outbox WHERE status = '{status}' AND \
+             clinic_id = prescriptions.clinic_id AND actor_id = {} AND \
+             (entity_id = prescriptions.id OR CASE WHEN json_valid(payload_json) THEN \
+                json_extract(payload_json, '$.prescriptionId') = prescriptions.id END))",
+            sql_scalar(&identity["profile"]["id"])
+        )
+    } else {
+        format!(" WHERE status = '{}'", status.replace('\'', "''"))
     };
     let rows = json_rows(
         conn,
         &format!(
             "SELECT json_object('id', id, 'patientId', patient_id, 'patientName', \
-             COALESCE((SELECT full_name FROM patients WHERE patients.id = prescriptions.patient_id), 'Paciente'), \
+             COALESCE((SELECT full_name FROM patients WHERE patients.id = prescriptions.patient_id \
+                AND patients.clinic_id = prescriptions.clinic_id), 'Paciente'), \
              'doctorId', doctor_id, 'clinicId', clinic_id, 'templateVersionId', template_version_id, \
              'status', status, 'revision', revision, 'rxNumber', rx_number, \
              'diagnosis', diagnosis, 'validity', validity, 'recetarioType', recetario_type, 'validityDays', validity_days, 'warningSigns', warning_signs, 'instructions', instructions, \
              'signedAt', signed_at, 'issuedSnapshot', json(issued_snapshot_json), 'verification', json(verification_json), 'syncedAt', synced_at, 'voidedAt', voided_at, 'voidReason', void_reason, \
              'clientId', client_id, 'supersedesId', supersedes_id, 'createdAt', created_at, \
              'updatedAt', updated_at, 'createdBy', created_by, 'items', json_array()) AS row_json \
-             FROM prescriptions{filter} ORDER BY created_at DESC"
+             FROM (SELECT * FROM prescriptions WHERE clinic_id = '{}') AS prescriptions{filter} ORDER BY created_at DESC",
+            identity["clinic"]["id"].as_str().unwrap_or_default().replace('\'', "''")
         ),
     )?;
     let Some(scope) = local_scope(conn)? else {
@@ -1123,11 +1348,13 @@ fn read_pinned_image(
     asset: &crate::api::IssuedSnapshotAsset,
 ) -> Result<Vec<u8>, String> {
     let missing = "Falta una imagen fijada. Conéctate para descargarla.";
+    let scope = current_draft_scope(conn)?;
     let path = diesel::sql_query(
-        "SELECT local_path AS value FROM asset_cache WHERE asset_id = ? AND sha256 = ?",
+        "SELECT local_path AS value FROM asset_cache WHERE asset_id = ? AND sha256 = ? AND clinic_id = ?",
     )
     .bind::<Text, _>(&asset.id)
     .bind::<Text, _>(&asset.sha256)
+    .bind::<Text, _>(scope.clinic_id)
     .load::<TextRow>(conn)
     .map_err(|error| error.to_string())?
     .into_iter()
@@ -1363,7 +1590,11 @@ pub fn get_template_version(
             id.replace('\'', "''")
         ),
     )?;
-    Ok(rows.into_iter().next())
+    let Some(version) = rows.into_iter().next() else {
+        return Ok(None);
+    };
+    let template_id = version["templateId"].as_str().ok_or("Plantilla inválida.")?;
+    Ok(template_access(conn, template_id, false)?.then_some(version))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1390,35 +1621,17 @@ struct DraftScope {
     doctor_id: String,
 }
 
+fn active_scope(conn: &mut SqliteConnection) -> Result<Option<DraftScope>, String> {
+    Ok(local_identity(conn)?.map(|identity| DraftScope {
+        actor_id: identity["profile"]["id"].as_str().unwrap_or_default().to_owned(),
+        clinic_id: identity["clinic"]["id"].as_str().unwrap_or_default().to_owned(),
+        role: identity["role"].as_str().unwrap_or_default().to_owned(),
+        doctor_id: identity["doctor"]["id"].as_str().unwrap_or_default().to_owned(),
+    }))
+}
+
 fn current_draft_scope(conn: &mut SqliteConnection) -> Result<DraftScope, String> {
-    let identity = local_identity(conn)?.ok_or_else(|| "Sesión local no disponible.".to_owned())?;
-    let actor_id = identity
-        .pointer("/profile/id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    let clinic_id = identity
-        .pointer("/clinic/id")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
-    if actor_id.is_empty() || clinic_id.is_empty() {
-        return Err("Sesión local no disponible.".to_owned());
-    }
-    Ok(DraftScope {
-        actor_id,
-        clinic_id,
-        role: identity
-            .get("role")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-        doctor_id: identity
-            .pointer("/doctor/id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned(),
-    })
+    active_scope(conn)?.ok_or_else(|| "Sesión local no disponible.".to_owned())
 }
 
 fn draft_owner_allowed(scope: &DraftScope, owner_type: &str, owner_id: &str) -> bool {
@@ -1429,6 +1642,41 @@ fn draft_owner_allowed(scope: &DraftScope, owner_type: &str, owner_id: &str) -> 
         "clinic" => scope.role == "administrator" && scope.clinic_id == owner_id,
         _ => false,
     }
+}
+
+fn template_allowed(scope: &DraftScope, owner_type: &str, owner_id: &str) -> bool {
+    draft_owner_allowed(scope, owner_type, owner_id)
+        || (owner_type == "clinic"
+            && owner_id == scope.clinic_id
+            && matches!(scope.role.as_str(), "doctor" | "nursing"))
+}
+
+fn template_access(
+    conn: &mut SqliteConnection,
+    id: &str,
+    write: bool,
+) -> Result<bool, String> {
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(false);
+    };
+    let rows = json_rows(
+        conn,
+        &format!(
+            "SELECT json_object('type', owner_type, 'owner', owner_id) AS row_json \
+             FROM templates WHERE id = '{}' AND clinic_id = '{}'",
+            id.replace('\'', "''"),
+            scope.clinic_id.replace('\'', "''")
+        ),
+    )?;
+    Ok(rows.first().is_some_and(|row| {
+        let kind = row["type"].as_str().unwrap_or_default();
+        let owner = row["owner"].as_str().unwrap_or_default();
+        if write {
+            draft_owner_allowed(&scope, kind, owner)
+        } else {
+            template_allowed(&scope, kind, owner)
+        }
+    }))
 }
 
 fn draft_from_value(value: &Value) -> LocalTemplateDraft {
@@ -1511,7 +1759,9 @@ pub fn save_template_draft(
         if scope.actor_id != actor_id {
             return Err("El borrador local pertenece a otra sesión.".to_owned());
         }
-        if !draft_owner_allowed(&scope, owner_type, owner_id) {
+        if !draft_owner_allowed(&scope, owner_type, owner_id)
+            || !template_access(conn, template_id, true)?
+        {
             return Err("No puedes editar plantillas de otra clínica o función.".to_owned());
         }
         let mut target_id = template_id.to_owned();
@@ -1627,6 +1877,9 @@ pub fn server_template_link(
     conn: &mut SqliteConnection,
     local_template_id: &str,
 ) -> Result<Option<String>, String> {
+    if !template_access(conn, local_template_id, true)? {
+        return Ok(None);
+    }
     let rows = diesel::sql_query(
         "SELECT server_template_id AS value FROM template_server_links WHERE local_template_id = ?",
     )
@@ -1640,6 +1893,9 @@ pub fn local_template_is_client_created(
     conn: &mut SqliteConnection,
     template_id: &str,
 ) -> Result<bool, String> {
+    if !template_access(conn, template_id, true)? {
+        return Ok(false);
+    }
     let rows = diesel::sql_query("SELECT client_id AS value FROM templates WHERE id = ?")
         .bind::<Text, _>(template_id)
         .load::<OptRow>(conn)
@@ -1712,6 +1968,12 @@ pub fn reconcile_template_creation(
     server: &crate::api::Template,
 ) -> Result<(), String> {
     immediate(conn, |conn| {
+        let scope = current_draft_scope(conn)?;
+        if !template_access(conn, local_template_id, true)?
+            || !draft_owner_allowed(&scope, &server.owner_type, &server.owner_id)
+        {
+            return Err("Plantilla no disponible en esta práctica.".to_owned());
+        }
         diesel::sql_query(
             "INSERT INTO template_server_links (local_template_id, server_template_id, created_at) \
              VALUES (:local_id, :server_id, :created_at) \
@@ -1756,10 +2018,12 @@ pub fn reconcile_template_creation(
         }
         diesel::sql_query(
             "UPDATE template_drafts SET server_template_id = :server_id \
-             WHERE template_id = :local_id",
+             WHERE template_id = :local_id AND actor_id = ? AND clinic_id = ?",
         )
         .bind::<Text, _>(server.id.as_str())
         .bind::<Text, _>(local_template_id)
+        .bind::<Text, _>(&scope.actor_id)
+        .bind::<Text, _>(&scope.clinic_id)
         .execute(conn)
         .map_err(|error| error.to_string())?;
         Ok(())
@@ -1781,6 +2045,7 @@ pub fn cached_template_image_sources(
                  'contentType', assets.content_type) AS row_json \
                  FROM asset_cache JOIN assets ON assets.id = asset_cache.asset_id \
                  WHERE asset_cache.asset_id = '{}' AND assets.clinic_id = '{}' \
+                 AND asset_cache.clinic_id = assets.clinic_id \
                  AND assets.status = 'ready' AND assets.deleted_at IS NULL",
                 asset_id.replace('\'', "''"),
                 scope.clinic_id.replace('\'', "''")
@@ -1822,22 +2087,27 @@ pub fn cached_template_image_sources(
     Ok(sources)
 }
 
-pub fn pending_count(conn: &mut SqliteConnection) -> Result<i64, String> {
-    let rows = diesel::sql_query(
-        "SELECT COUNT(*) AS value FROM prescriptions WHERE status <> 'draft' AND id IN (SELECT entity_id FROM outbox WHERE entity_type = 'prescription' AND status = 'pending')",
+fn outbox_count(conn: &mut SqliteConnection, status: &str) -> Result<i64, String> {
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(0);
+    };
+    diesel::sql_query(
+        "SELECT COUNT(*) AS value FROM outbox WHERE clinic_id = ? AND actor_id = ? AND status = ?",
     )
-    .load::<IntRow>(conn)
-    .map_err(|error| error.to_string())?;
-    Ok(rows.into_iter().next().map(|row| row.value).unwrap_or(0))
+    .bind::<Text, _>(scope.clinic_id)
+    .bind::<Text, _>(scope.actor_id)
+    .bind::<Text, _>(status)
+    .get_result::<IntRow>(conn)
+    .map(|row| row.value)
+    .map_err(|error| error.to_string())
+}
+
+pub fn pending_count(conn: &mut SqliteConnection) -> Result<i64, String> {
+    outbox_count(conn, "pending")
 }
 
 pub fn failed_count(conn: &mut SqliteConnection) -> Result<i64, String> {
-    let rows = diesel::sql_query(
-        "SELECT COUNT(*) AS value FROM prescriptions WHERE status <> 'draft' AND id IN (SELECT entity_id FROM outbox WHERE entity_type = 'prescription' AND status = 'failed')",
-    )
-    .load::<IntRow>(conn)
-    .map_err(|error| error.to_string())?;
-    Ok(rows.into_iter().next().map(|row| row.value).unwrap_or(0))
+    outbox_count(conn, "failed")
 }
 
 pub fn enqueue_outbox(
@@ -1847,6 +2117,16 @@ pub fn enqueue_outbox(
     entity_id: &str,
     payload_json: &Value,
 ) -> Result<String, String> {
+    let scope = current_draft_scope(conn)?;
+    if payload_json
+        .get("createdBy")
+        .is_some_and(|id| id != &scope.actor_id)
+        || payload_json
+            .get("clinicId")
+            .is_some_and(|id| id != &scope.clinic_id)
+    {
+        return Err("La operación pertenece a otra identidad o práctica.".to_owned());
+    }
     let id = Uuid::now_v7().to_string();
     let prescription_id = payload_json
         .get("prescriptionId")
@@ -1854,6 +2134,14 @@ pub fn enqueue_outbox(
         .or_else(|| (entity_type == "prescription").then_some(entity_id));
     let mut payload_json = payload_json.clone();
     if let Some(prescription_id) = prescription_id.filter(|_| is_draft_operation(operation)) {
+        check_pending_owner(conn, prescription_id, &scope)?;
+        let clinic = diesel::sql_query("SELECT clinic_id AS value FROM prescriptions WHERE id = ?")
+            .bind::<Text, _>(prescription_id)
+            .get_result::<TextRow>(conn)
+            .map_err(|error| error.to_string())?;
+        if clinic.value != scope.clinic_id {
+            return Err("La receta pertenece a otra práctica.".to_owned());
+        }
         let mut state = load_draft_state(conn, prescription_id)?;
         payload_json["expectedRevision"] =
             state.get("baseRevision").cloned().unwrap_or(Value::Null);
@@ -1867,10 +2155,12 @@ pub fn enqueue_outbox(
     let payload = serde_json::to_string(&payload_json).map_err(|error| error.to_string())?;
     let at = now();
     diesel::sql_query(
-        "INSERT INTO outbox (id, operation, entity_type, entity_id, payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at) \
-         VALUES (:id, :operation, :entity_type, :entity_id, :payload_json, 'pending', 0, NULL, NULL, :created_at, :updated_at)",
+        "INSERT INTO outbox (id, clinic_id, actor_id, operation, entity_type, entity_id, payload_json, status, attempts, next_retry_at, last_error, created_at, updated_at) \
+         VALUES (:id, :clinic_id, :actor_id, :operation, :entity_type, :entity_id, :payload_json, 'pending', 0, NULL, NULL, :created_at, :updated_at)",
     )
     .bind::<Text, _>(id.as_str())
+    .bind::<Text, _>(scope.clinic_id)
+    .bind::<Text, _>(scope.actor_id)
     .bind::<Text, _>(operation)
     .bind::<Text, _>(entity_type)
     .bind::<Text, _>(entity_id)
@@ -1888,52 +2178,75 @@ pub fn mark_outbox_failed(
     id: &str,
     error_message: &str,
 ) -> Result<(), String> {
-    let at = now();
+    let scope = current_draft_scope(conn)?;
     diesel::sql_query(
-        "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = :last_error, updated_at = :updated_at WHERE id = :id",
+        "UPDATE outbox SET status = 'failed', attempts = attempts + 1, last_error = ?, updated_at = ? \
+         WHERE id = ? AND clinic_id = ? AND actor_id = ?",
     )
     .bind::<Text, _>(error_message)
-    .bind::<Text, _>(at.as_str())
+    .bind::<Text, _>(now())
     .bind::<Text, _>(id)
+    .bind::<Text, _>(scope.clinic_id)
+    .bind::<Text, _>(scope.actor_id)
     .execute(conn)
-    .map(|_| ())
     .map_err(|error| error.to_string())
+    .and_then(require_operation)
 }
 
-pub fn outbox_rows(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
-    json_rows(
-        conn,
-        "SELECT json_object('id', id, 'operation', operation, 'entityType', entity_type, \
-         'entityId', entity_id, 'payloadJson', payload_json, 'status', status, 'attempts', attempts, \
-         'nextRetryAt', next_retry_at, 'lastError', last_error, 'createdAt', created_at) AS row_json \
-         FROM outbox ORDER BY created_at",
-    )
+fn require_operation(affected: usize) -> Result<(), String> {
+    if affected != 1 {
+        return Err("Operación no encontrada en esta práctica.".to_owned());
+    }
+    Ok(())
 }
 
-pub fn pending_outbox_rows(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
-    let at = now();
+fn scoped_outbox(conn: &mut SqliteConnection, pending: bool) -> Result<Vec<Value>, String> {
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(Vec::new());
+    };
+    let filter = if pending {
+        format!(
+            "AND status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= '{}')",
+            now()
+        )
+    } else {
+        String::new()
+    };
     json_rows(
         conn,
         &format!(
             "SELECT json_object('id', id, 'operation', operation, 'entityType', entity_type, \
-             'entityId', entity_id, 'payloadJson', payload_json, 'status', status, 'attempts', attempts, \
+             'clinicId', clinic_id, 'actorId', actor_id, 'entityId', entity_id, \
+             'payloadJson', payload_json, 'status', status, 'attempts', attempts, \
              'nextRetryAt', next_retry_at, 'lastError', last_error, 'createdAt', created_at) AS row_json \
-             FROM outbox WHERE status = 'pending' AND (next_retry_at IS NULL OR next_retry_at <= '{}') ORDER BY created_at, id",
-            at.replace('\'', "''")
+             FROM outbox WHERE clinic_id = '{}' AND actor_id = '{}' {filter} ORDER BY created_at, id",
+            scope.clinic_id.replace('\'', "''"),
+            scope.actor_id.replace('\'', "''")
         ),
     )
 }
 
+pub fn outbox_rows(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
+    scoped_outbox(conn, false)
+}
+
+pub fn pending_outbox_rows(conn: &mut SqliteConnection) -> Result<Vec<Value>, String> {
+    scoped_outbox(conn, true)
+}
+
 pub fn mark_outbox_synced(conn: &mut SqliteConnection, id: &str) -> Result<(), String> {
-    let at = now();
+    let scope = current_draft_scope(conn)?;
     diesel::sql_query(
-        "UPDATE outbox SET status = 'synced', last_error = NULL, next_retry_at = NULL, updated_at = :updated_at WHERE id = :id",
+        "UPDATE outbox SET status = 'synced', last_error = NULL, next_retry_at = NULL, updated_at = ? \
+         WHERE id = ? AND clinic_id = ? AND actor_id = ?",
     )
-    .bind::<Text, _>(at.as_str())
+    .bind::<Text, _>(now())
     .bind::<Text, _>(id)
+    .bind::<Text, _>(scope.clinic_id)
+    .bind::<Text, _>(scope.actor_id)
     .execute(conn)
-    .map(|_| ())
     .map_err(|error| error.to_string())
+    .and_then(require_operation)
 }
 
 pub fn mark_outbox_retry(
@@ -1944,23 +2257,29 @@ pub fn mark_outbox_retry(
 ) -> Result<(), String> {
     let backoff_minutes = attempts.clamp(1, 8);
     let retry_at = Utc::now() + chrono::Duration::minutes(backoff_minutes);
-    let at = now();
+    let scope = current_draft_scope(conn)?;
     diesel::sql_query(
-        "UPDATE outbox SET status = 'pending', attempts = attempts + 1, next_retry_at = :next_retry_at, last_error = :last_error, updated_at = :updated_at WHERE id = :id",
+        "UPDATE outbox SET status = 'pending', attempts = attempts + 1, next_retry_at = ?, last_error = ?, \
+         updated_at = ? WHERE id = ? AND clinic_id = ? AND actor_id = ?",
     )
-    .bind::<Text, _>(retry_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true).as_str())
+    .bind::<Text, _>(retry_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
     .bind::<Text, _>(error_message)
-    .bind::<Text, _>(at.as_str())
+    .bind::<Text, _>(now())
     .bind::<Text, _>(id)
+    .bind::<Text, _>(scope.clinic_id)
+    .bind::<Text, _>(scope.actor_id)
     .execute(conn)
-    .map(|_| ())
     .map_err(|error| error.to_string())
+    .and_then(require_operation)
 }
 
 pub fn clear_prescription_items(
     conn: &mut SqliteConnection,
     prescription_id: &str,
 ) -> Result<(), String> {
+    if get_prescription(conn, prescription_id)?.is_none() {
+        return Err("Receta no encontrada en la caché local.".to_owned());
+    }
     if has_pending_outbox(conn, prescription_id)? {
         return Err("La receta tiene cambios locales pendientes.".to_owned());
     }
@@ -1995,16 +2314,27 @@ pub fn evict_local_cache_row(
     if !allowed.contains(&table) {
         return Err(format!("Tabla no evictible: {table}"));
     }
-    let rows = diesel::sql_query(&format!(
-        "SELECT created_at AS value FROM {table} WHERE id = '{}'",
-        row_id.replace('\'', "''")
+    let scope = current_draft_scope(conn)?;
+    let clinic = if table == "template_versions" {
+        "(SELECT clinic_id FROM templates WHERE id = template_versions.template_id)"
+    } else {
+        "clinic_id"
+    };
+    let created = diesel::sql_query(format!(
+        "SELECT created_at AS value FROM {table} WHERE id = ? AND {clinic} = ?"
     ))
-    .load::<OptRow>(conn)
+    .bind::<Text, _>(row_id)
+    .bind::<Text, _>(&scope.clinic_id)
+    .get_result::<TextRow>(conn)
+    .optional()
     .map_err(|error| error.to_string())?;
-    let Some(created_raw) = rows.into_iter().next().and_then(|row| row.value) else {
+    let Some(TextRow { value: created_raw }) = created else {
         return Ok(false);
     };
-    let retention = retention_days(conn, (table == "prescriptions").then_some(row_id))?;
+    if has_pending_outbox(conn, row_id)? {
+        return Ok(false);
+    }
+    let retention = retention_days(conn, &scope.clinic_id)?;
     let created = created_raw
         .parse::<DateTime<Utc>>()
         .map_err(|error| error.to_string())?;
@@ -2012,18 +2342,23 @@ pub fn evict_local_cache_row(
     if created >= cutoff {
         return Ok(false);
     }
-    if has_pending_outbox(conn, row_id)? {
+    if table == "assets" && asset_referenced(conn, row_id)? {
         return Ok(false);
     }
-    if table == "templates" {
-        let drafts = diesel::sql_query(
-            "SELECT COUNT(*) AS value FROM template_drafts WHERE template_id = ? OR server_template_id = ?",
-        )
-        .bind::<Text, _>(row_id)
-        .bind::<Text, _>(row_id)
-        .load::<IntRow>(conn)
-        .map_err(|error| error.to_string())?;
-        if drafts.iter().any(|row| row.value > 0) {
+    if matches!(table, "templates" | "template_versions" | "patients") {
+        let dependency = match table {
+            "templates" => "SELECT 1 FROM template_drafts WHERE template_id = ?1 OR server_template_id = ?1 \
+                            UNION ALL SELECT 1 FROM template_versions WHERE template_id = ?1",
+            "template_versions" => "SELECT 1 FROM template_drafts WHERE base_version_id = ?1 \
+                                    UNION ALL SELECT 1 FROM prescriptions WHERE template_version_id = ?1",
+            _ => "SELECT 1 FROM prescriptions WHERE patient_id = ?1",
+        };
+        if diesel::sql_query(format!("SELECT EXISTS({dependency}) AS value"))
+            .bind::<Text, _>(row_id)
+            .get_result::<IntRow>(conn)
+            .map_err(|error| error.to_string())?
+            .value != 0
+        {
             return Ok(false);
         }
     }
@@ -2048,26 +2383,25 @@ pub fn evict_local_cache_row(
     Ok(true)
 }
 
-fn retention_days(
-    conn: &mut SqliteConnection,
-    prescription_id: Option<&str>,
-) -> Result<i64, String> {
+fn retention_days(conn: &mut SqliteConnection, clinic_id: &str) -> Result<i64, String> {
     let rows = diesel::sql_query(
-        "SELECT retention_days AS value FROM clinics
-         WHERE ?1 IS NULL OR id = (SELECT clinic_id FROM prescriptions WHERE id = ?1)
-         LIMIT 1",
+        "SELECT retention_days AS value FROM clinics WHERE id = ?",
     )
-    .bind::<Nullable<Text>, _>(prescription_id)
+    .bind::<Text, _>(clinic_id)
     .load::<IntRow>(conn)
     .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().next().map(|row| row.value).unwrap_or(30))
 }
 
 pub fn evict_expired(conn: &mut SqliteConnection) -> Result<i64, String> {
+    let Some(identity) = local_identity(conn)? else {
+        return Ok(0);
+    };
     let rows = diesel::sql_query(
         "SELECT p.id AS value FROM prescriptions p LEFT JOIN clinics c ON c.id = p.clinic_id
-         WHERE p.synced_at IS NOT NULL AND julianday(p.created_at) < julianday('now') - COALESCE(c.retention_days, 30)",
+         WHERE p.clinic_id = ? AND p.synced_at IS NOT NULL AND julianday(p.created_at) < julianday('now') - COALESCE(c.retention_days, 30)",
     )
+        .bind::<Text, _>(identity["clinic"]["id"].as_str().ok_or("Sin práctica activa.")?)
         .load::<TextRow>(conn)
         .map_err(|error| error.to_string())?;
     let mut evicted = 0;
@@ -2082,15 +2416,19 @@ pub fn evict_expired(conn: &mut SqliteConnection) -> Result<i64, String> {
 }
 
 pub fn asset_referenced(conn: &mut SqliteConnection, asset_id: &str) -> Result<bool, String> {
-    let rows = diesel::sql_query(
-        "SELECT (SELECT COUNT(*) FROM template_version_assets WHERE asset_id = ?) + \
-         (SELECT COUNT(*) FROM prescriptions, json_each(issued_snapshot_json, '$.assets') WHERE json_extract(json_each.value, '$.id') = ?) AS value"
+    let scope = current_draft_scope(conn)?;
+    let references = diesel::sql_query(
+        "SELECT EXISTS(SELECT 1 FROM template_version_assets a JOIN template_versions v ON a.template_version_id = v.id \
+         JOIN templates t ON v.template_id = t.id WHERE a.asset_id = ?1 AND t.clinic_id = ?2 \
+         UNION ALL SELECT 1 FROM prescriptions p, json_each(p.issued_snapshot_json, '$.assets') a \
+         WHERE p.clinic_id = ?2 AND json_extract(a.value, '$.id') = ?1 \
+         UNION ALL SELECT 1 FROM template_drafts WHERE clinic_id = ?2 AND instr(doc_json, ?1) > 0) AS value",
     )
     .bind::<Text, _>(asset_id)
-    .bind::<Text, _>(asset_id)
-    .load::<IntRow>(conn)
+    .bind::<Text, _>(scope.clinic_id)
+    .get_result::<IntRow>(conn)
     .map_err(|error| error.to_string())?;
-    Ok(rows.iter().any(|row| row.value > 0))
+    Ok(references.value > 0)
 }
 
 pub const MAX_ASSET_BYTES: usize = 10 * 1024 * 1024;
@@ -2120,16 +2458,33 @@ fn cache_image_in(
     if !expected_sha256.is_empty() && digest != expected_sha256 {
         return Err("SHA-256 de la imagen no coincide.".to_owned());
     }
+    let scope = current_draft_scope(conn)?;
+    let allowed = diesel::sql_query(
+        "SELECT EXISTS(SELECT 1 FROM assets WHERE id = ?1 AND clinic_id = ?2 \
+         UNION ALL SELECT 1 FROM prescriptions p, json_each(p.issued_snapshot_json, '$.assets') a \
+         WHERE p.clinic_id = ?2 AND json_extract(a.value, '$.id') = ?1 AND json_extract(a.value, '$.sha256') = ?3) \
+         AND NOT EXISTS(SELECT 1 FROM asset_cache WHERE asset_id = ?1 AND clinic_id IS NOT ?2) AS value",
+    )
+    .bind::<Text, _>(asset_id)
+    .bind::<Text, _>(&scope.clinic_id)
+    .bind::<Text, _>(&digest)
+    .get_result::<IntRow>(conn)
+    .map_err(|error| error.to_string())?;
+    if allowed.value == 0 {
+        return Err("Imagen no disponible en esta práctica.".to_owned());
+    }
     std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
     let path = dir.join(format!("{asset_id}.bin"));
     std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
     let at = now();
     diesel::sql_query(
-        "INSERT INTO asset_cache (asset_id, sha256, bytes, local_path, fetched_at) \
-         VALUES (:asset_id, :sha256, :bytes, :local_path, :fetched_at) \
-         ON CONFLICT(asset_id) DO UPDATE SET sha256 = excluded.sha256, bytes = excluded.bytes, local_path = excluded.local_path, fetched_at = excluded.fetched_at",
+        "INSERT INTO asset_cache (asset_id, clinic_id, sha256, bytes, local_path, fetched_at) \
+         VALUES (:asset_id, :clinic_id, :sha256, :bytes, :local_path, :fetched_at) \
+         ON CONFLICT(asset_id) DO UPDATE SET sha256 = excluded.sha256, bytes = excluded.bytes, \
+         local_path = excluded.local_path, fetched_at = excluded.fetched_at WHERE clinic_id = excluded.clinic_id",
     )
     .bind::<Text, _>(asset_id)
+    .bind::<Text, _>(scope.clinic_id)
     .bind::<Text, _>(digest.as_str())
     .bind::<Integer, _>(&(bytes.len() as i32))
     .bind::<Text, _>(path.to_string_lossy().as_ref())
@@ -2144,26 +2499,28 @@ pub fn evict_asset_cache(conn: &mut SqliteConnection, asset_id: &str) -> Result<
     if asset_referenced(conn, asset_id)? {
         return Ok(false);
     }
-    let rows = diesel::sql_query(&format!(
-        "SELECT local_path AS value FROM asset_cache WHERE asset_id = '{}'",
-        asset_id.replace('\'', "''")
-    ))
-    .load::<OptRow>(conn)
+    let scope = current_draft_scope(conn)?;
+    let path = diesel::sql_query(
+        "DELETE FROM asset_cache WHERE asset_id = ? AND clinic_id = ? RETURNING local_path AS value",
+    )
+    .bind::<Text, _>(asset_id)
+    .bind::<Text, _>(scope.clinic_id)
+    .get_result::<TextRow>(conn)
+    .optional()
     .map_err(|error| error.to_string())?;
-    if let Some(path) = rows.into_iter().next().and_then(|row| row.value) {
-        let _ = std::fs::remove_file(path);
+    if let Some(path) = path {
+        let _ = std::fs::remove_file(path.value);
+        return Ok(true);
     }
-    diesel::sql_query(&format!(
-        "DELETE FROM asset_cache WHERE asset_id = '{}'",
-        asset_id.replace('\'', "''")
-    ))
-    .execute(conn)
-    .map_err(|error| error.to_string())?;
-    Ok(true)
+    Ok(false)
 }
 
 pub fn cached_asset_ids(conn: &mut SqliteConnection) -> Result<Vec<String>, String> {
-    let rows = diesel::sql_query("SELECT asset_id AS value FROM asset_cache")
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(Vec::new());
+    };
+    let rows = diesel::sql_query("SELECT asset_id AS value FROM asset_cache WHERE clinic_id = ?")
+        .bind::<Text, _>(scope.clinic_id)
         .load::<TextRow>(conn)
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().map(|row| row.value).collect())
@@ -2197,12 +2554,31 @@ pub fn create_local_patient(
     form: &Value,
     actor_id: &str,
 ) -> Result<LocalCreatePatient, String> {
+    immediate(conn, |conn| {
+        let scope = patient_write_scope(conn, actor_id)?;
+        if form["clinicId"] != scope.clinic_id {
+            return Err("El paciente no pertenece a esta práctica.".to_owned());
+        }
+        create_local_patient_inner(conn, form, actor_id, &scope.clinic_id)
+    })
+}
+
+fn patient_write_scope(conn: &mut SqliteConnection, actor_id: &str) -> Result<DraftScope, String> {
+    let scope = current_draft_scope(conn)?;
+    if scope.actor_id != actor_id || scope.role == "administrator" {
+        return Err("No puedes editar pacientes de esta práctica.".to_owned());
+    }
+    Ok(scope)
+}
+
+fn create_local_patient_inner(
+    conn: &mut SqliteConnection,
+    form: &Value,
+    actor_id: &str,
+    clinic_id: &str,
+) -> Result<LocalCreatePatient, String> {
     let id = Uuid::now_v7().to_string();
     let at = now();
-    let clinic_id = form
-        .get("clinicId")
-        .and_then(Value::as_str)
-        .unwrap_or_default();
     let payload = json!({
         "clinicId": clinic_id,
         "fullName": form.get("fullName").and_then(Value::as_str).unwrap_or_default(),
@@ -2336,9 +2712,12 @@ fn create_local_prescription_inner(
     {
         return Err("Receta no encontrada en la caché local.".to_owned());
     }
-    let patient = diesel::sql_query("SELECT COUNT(*) AS value FROM patients WHERE id = ? AND clinic_id = ? AND deleted_at IS NULL")
+    let patient = diesel::sql_query("SELECT COUNT(*) AS value FROM patients WHERE id = ? AND clinic_id = ? AND deleted_at IS NULL \
+        AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.entity_id = patients.id AND o.status <> 'synced' \
+            AND (o.clinic_id IS NOT patients.clinic_id OR o.actor_id IS NOT ?))")
         .bind::<Text, _>(patient_id)
         .bind::<Text, _>(clinic_id)
+        .bind::<Text, _>(actor_id)
         .load::<IntRow>(conn)
         .map_err(|error| error.to_string())?;
     if patient.iter().all(|row| row.value == 0) {
@@ -2346,8 +2725,8 @@ fn create_local_prescription_inner(
     }
     let eligible = diesel::sql_query(
         "SELECT COUNT(*) AS value FROM templates JOIN template_versions ON template_versions.template_id = templates.id AND templates.current_version_id = template_versions.id \
-         WHERE template_versions.id = ? AND template_versions.status = 'published' AND templates.status != 'archived' \
-         AND ((templates.owner_type = 'clinic' AND templates.owner_id = ?) OR (templates.owner_type = 'doctor' AND templates.owner_id = ?))",
+         WHERE template_versions.id = ?1 AND template_versions.status = 'published' AND templates.status != 'archived' \
+         AND templates.clinic_id = ?2 AND ((templates.owner_type = 'clinic' AND templates.owner_id = ?2) OR (templates.owner_type = 'doctor' AND templates.owner_id = ?3))",
     )
     .bind::<Text, _>(template_version_id)
     .bind::<Text, _>(clinic_id)
@@ -2752,8 +3131,15 @@ fn read_local_items(
 }
 
 pub fn cached_pinned_asset_ids(conn: &mut SqliteConnection) -> Result<Vec<String>, String> {
-    let rows = diesel::sql_query("SELECT asset_id AS value FROM template_version_assets UNION \
-        SELECT json_extract(json_each.value, '$.id') AS value FROM prescriptions, json_each(issued_snapshot_json, '$.assets')")
+    let Some(scope) = active_scope(conn)? else {
+        return Ok(Vec::new());
+    };
+    let rows = diesel::sql_query("SELECT a.asset_id AS value FROM template_version_assets a \
+        JOIN template_versions v ON v.id = a.template_version_id JOIN templates t ON t.id = v.template_id \
+        WHERE t.clinic_id = ?1 UNION \
+        SELECT json_extract(a.value, '$.id') AS value FROM prescriptions p, json_each(p.issued_snapshot_json, '$.assets') a \
+        WHERE p.clinic_id = ?1")
+        .bind::<Text, _>(scope.clinic_id)
         .load::<TextRow>(conn)
         .map_err(|error| error.to_string())?;
     Ok(rows.into_iter().map(|row| row.value).collect())
@@ -2764,6 +3150,12 @@ pub fn upsert_pinned_assets(
     version_id: &str,
     asset_ids: &[String],
 ) -> Result<(), String> {
+    if asset_ids.is_empty() {
+        return Ok(());
+    }
+    if get_template_version(conn, version_id)?.is_none() || pending_outbox_for(conn, version_id)? {
+        return Err("Versión no disponible en esta práctica.".to_owned());
+    }
     for asset_id in asset_ids {
         diesel::sql_query(
             "INSERT OR IGNORE INTO template_version_assets (template_version_id, asset_id) VALUES (:version_id, :asset_id)",
@@ -2792,39 +3184,52 @@ pub fn create_local_template(
     if name.is_empty() {
         return Err("Escribe el nombre de la plantilla.".to_owned());
     }
-    let id = Uuid::now_v7().to_string();
-    let at = now();
-    diesel::sql_query(
-        "INSERT INTO templates (id, owner_type, owner_id, name, current_version_id, status, client_id, created_at, updated_at, created_by) \
-         VALUES (:id, :owner_type, :owner_id, :name, NULL, 'draft', :client_id, :created_at, :updated_at, :created_by)",
-    )
-    .bind::<Text, _>(id.as_str())
-    .bind::<Text, _>(owner_type)
-    .bind::<Text, _>(owner_id)
-    .bind::<Text, _>(name.as_str())
-    .bind::<Text, _>(id.as_str())
-    .bind::<Text, _>(at.as_str())
-    .bind::<Text, _>(at.as_str())
-    .bind::<Text, _>(actor_id)
-    .execute(conn)
-    .map_err(|error| error.to_string())?;
-    let outbox_id = enqueue_outbox(
-        conn,
-        "create_template",
-        "template",
-        &id,
-        &json!({
-            "name": name,
-            "ownerType": owner_type,
-            "ownerId": owner_id,
-            "clientId": id,
-            "createdBy": actor_id,
-        }),
-    )?;
-    Ok(LocalCreateTemplate { id, outbox_id })
+    immediate(conn, |conn| {
+        let scope = current_draft_scope(conn)?;
+        if scope.actor_id != actor_id || !draft_owner_allowed(&scope, owner_type, owner_id) {
+            return Err("No puedes crear plantillas para esta práctica.".to_owned());
+        }
+        let id = Uuid::now_v7().to_string();
+        let at = now();
+        cache_template(
+            conn,
+            &json!({
+                "id": id, "owner_type": owner_type, "owner_id": owner_id, "name": name,
+                "status": "draft", "client_id": id, "created_at": at, "updated_at": at,
+                "created_by": actor_id,
+            }),
+        )?;
+        let outbox_id = enqueue_outbox(
+            conn,
+            "create_template",
+            "template",
+            &id,
+            &json!({
+                "name": name, "ownerType": owner_type, "ownerId": owner_id,
+                "clientId": id, "createdBy": actor_id,
+            }),
+        )?;
+        Ok(LocalCreateTemplate { id, outbox_id })
+    })
 }
 
 pub fn publish_local_template(
+    conn: &mut SqliteConnection,
+    template_id: &str,
+    version_id: &str,
+    actor_id: &str,
+) -> Result<String, String> {
+    immediate(conn, |conn| {
+        if current_draft_scope(conn)?.actor_id != actor_id
+            || !template_access(conn, template_id, true)?
+        {
+            return Err("No puedes publicar esta plantilla.".to_owned());
+        }
+        publish_local_template_inner(conn, template_id, version_id, actor_id)
+    })
+}
+
+fn publish_local_template_inner(
     conn: &mut SqliteConnection,
     template_id: &str,
     version_id: &str,
@@ -2873,22 +3278,32 @@ pub fn update_local_patient(
     form: &Value,
     actor_id: &str,
 ) -> Result<String, String> {
-    let patient = list_patients(conn)?
-        .into_iter()
-        .find(|row| row.get("id").and_then(Value::as_str) == Some(patient_id))
-        .ok_or_else(|| "Paciente no encontrado en la caché local.".to_owned())?;
-    let clinic_id = patient
-        .get("clinicId")
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .to_owned();
+    immediate(conn, |conn| {
+        let scope = patient_write_scope(conn, actor_id)?;
+        if form.get("clinicId").is_some_and(|id| id != &scope.clinic_id) {
+            return Err("El paciente no pertenece a esta práctica.".to_owned());
+        }
+        update_local_patient_inner(conn, patient_id, form, actor_id, &scope.clinic_id)
+    })
+}
+
+fn update_local_patient_inner(
+    conn: &mut SqliteConnection,
+    patient_id: &str,
+    form: &Value,
+    actor_id: &str,
+    clinic_id: &str,
+) -> Result<String, String> {
     let national_id = form
         .get("nationalId")
         .and_then(Value::as_str)
         .unwrap_or_default();
     let at = now();
-    diesel::sql_query(
-        "UPDATE patients SET full_name = :full_name, national_id = :national_id, birth_date = :birth_date, sex = :sex, phone = :phone, notes = :notes, medical_record_no = :medical_record_no, allergies = :allergies, updated_at = :updated_at WHERE id = :id",
+    let changed = diesel::sql_query(
+        "UPDATE patients SET full_name = :full_name, national_id = :national_id, birth_date = :birth_date, sex = :sex, phone = :phone, notes = :notes, medical_record_no = :medical_record_no, allergies = :allergies, updated_at = :updated_at \
+         WHERE id = :id AND clinic_id = :clinic_id AND deleted_at IS NULL \
+         AND NOT EXISTS (SELECT 1 FROM outbox o WHERE o.entity_id = patients.id AND o.status <> 'synced' \
+             AND (o.clinic_id IS NOT patients.clinic_id OR o.actor_id IS NOT :actor_id))",
     )
     .bind::<Text, _>(form.get("fullName").and_then(Value::as_str).unwrap_or_default())
     .bind::<Text, _>(national_id)
@@ -2900,8 +3315,13 @@ pub fn update_local_patient(
     .bind::<Text, _>(form.get("allergies").and_then(Value::as_str).unwrap_or_default())
     .bind::<Text, _>(at.as_str())
     .bind::<Text, _>(patient_id)
+    .bind::<Text, _>(clinic_id)
+    .bind::<Text, _>(actor_id)
     .execute(conn)
     .map_err(|error| error.to_string())?;
+    if changed != 1 {
+        return Err("Paciente no encontrado en la caché local.".to_owned());
+    }
     enqueue_outbox(
         conn,
         "update_patient",
@@ -3220,7 +3640,7 @@ fn migrate_draft_conflicts(conn: &mut SqliteConnection) -> Result<(), String> {
                 "ALTER TABLE prescriptions ADD COLUMN revision INTEGER",
             )?;
         }
-        let rows = diesel::sql_query("SELECT DISTINCT COALESCE(json_extract(payload_json, '$.prescriptionId'), CASE WHEN entity_type = 'prescription' THEN entity_id END) AS value FROM outbox WHERE status IN ('pending','failed') AND operation IN ('create_prescription','update_prescription','upsert_prescription_item','delete_prescription_item','reorder_prescription_items')")
+        let rows = diesel::sql_query("SELECT DISTINCT COALESCE(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.prescriptionId') END, CASE WHEN entity_type = 'prescription' THEN entity_id END) AS value FROM outbox WHERE status IN ('pending','failed') AND operation IN ('create_prescription','update_prescription','upsert_prescription_item','delete_prescription_item','reorder_prescription_items')")
             .load::<OptRow>(conn).map_err(|error| error.to_string())?;
         for id in rows.into_iter().filter_map(|row| row.value) {
             if get_meta(conn, &format!("draft_sync:{id}"))?.is_none() {
@@ -3262,6 +3682,8 @@ fn authorize_server_draft(conn: &mut SqliteConnection, current: &Value) -> Resul
         .ok_or("Receta inválida.")?;
     let identity = local_identity(conn)?.ok_or("Sesión local no disponible.")?;
     let scope = local_scope(conn)?;
+    let active = current_draft_scope(conn)?;
+    check_pending_owner(conn, id, &active)?;
     if !permitted(&identity, current, "read")
         || get_meta(conn, &format!("prescription_scope:{id}"))?
             .is_some_and(|recorded| Some(recorded) != scope)
@@ -3566,12 +3988,34 @@ fn replay_prescription_id(row: &Value, payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn require_replay_scope(conn: &mut SqliteConnection, row: &Value) -> Result<(), String> {
+    let scope = current_draft_scope(conn)?;
+    if row["clinicId"] != scope.clinic_id || row["actorId"] != scope.actor_id {
+        return Err("La operación pertenece a otra identidad o práctica.".to_owned());
+    }
+    let id = row["id"].as_str().ok_or("Operación inválida.")?;
+    let operation = diesel::sql_query(
+        "SELECT entity_id AS value FROM outbox WHERE id = ? AND clinic_id = ? AND actor_id = ? AND operation = ?",
+    )
+    .bind::<Text, _>(id)
+    .bind::<Text, _>(&scope.clinic_id)
+    .bind::<Text, _>(&scope.actor_id)
+    .bind::<Text, _>(row["operation"].as_str().ok_or("Operación inválida.")?)
+    .get_result::<TextRow>(conn)
+    .map_err(|error| error.to_string())?;
+    if row["entityId"] != operation.value {
+        return Err("Operación inválida.".to_owned());
+    }
+    Ok(())
+}
+
 pub fn prepare_draft_replay(
     conn: &mut SqliteConnection,
     row: &Value,
     current: &Value,
 ) -> Result<Option<Value>, String> {
     immediate(conn, |conn| {
+        require_replay_scope(conn, row)?;
         let operation = row
             .get("operation")
             .and_then(Value::as_str)
@@ -3687,6 +4131,7 @@ pub fn acknowledge_draft_replay(
     response: &Value,
 ) -> Result<(), String> {
     immediate(conn, |conn| {
+        require_replay_scope(conn, row)?;
         if !row
             .get("operation")
             .and_then(Value::as_str)
@@ -4210,6 +4655,7 @@ mod draft_conflict_tests {
             assert!(draft["verification"].is_null());
             assert!(offline_pdf_action_input(&mut conn, "draft").is_err());
             let profile = crate::api::Me {
+                practices: Vec::new(),
                 profile: crate::api::ProfileSummary {
                     id: "actor".into(),
                     display_name: "Fixture Doctor".into(),
@@ -4492,7 +4938,7 @@ mod draft_conflict_tests {
         let (path, mut conn, server) = fixture();
         delete_meta(&mut conn, "draft_sync:draft").unwrap();
         exec(&mut conn, "ALTER TABLE prescriptions DROP COLUMN revision").unwrap();
-        exec(&mut conn,"INSERT INTO outbox (id,operation,entity_type,entity_id,payload_json,status,created_at,updated_at) VALUES ('legacy','update_prescription','prescription','draft','{\"prescriptionId\":\"draft\",\"diagnosis\":\"Legacy\"}','pending','2026-01-01','2026-01-01')").unwrap();
+        exec(&mut conn,"INSERT INTO outbox (id,clinic_id,actor_id,operation,entity_type,entity_id,payload_json,status,created_at,updated_at) VALUES ('legacy','clinic','actor','update_prescription','prescription','draft','{\"prescriptionId\":\"draft\",\"diagnosis\":\"Legacy\"}','pending','2026-01-01','2026-01-01')").unwrap();
         let before = outbox_rows(&mut conn).unwrap();
         migrate_draft_conflicts(&mut conn).unwrap();
         migrate_draft_conflicts(&mut conn).unwrap();

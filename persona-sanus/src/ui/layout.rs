@@ -46,11 +46,25 @@ pub fn PageShell(id: String, children: Element) -> Element {
 }
 
 #[component]
-pub fn PageHeader(title: String, subtitle: Option<String>, children: Element) -> Element {
+pub fn PageHeader(
+    title: String,
+    subtitle: Option<String>,
+    #[props(default)] focus: bool,
+    children: Element,
+) -> Element {
     rsx! {
         header { class: "ui-page-head",
             div {
-                h1 { class: "ui-page-title", "{title}" }
+                h1 {
+                    class: "ui-page-title",
+                    tabindex: "-1",
+                    onmounted: move |event| async move {
+                        if focus {
+                            let _ = event.set_focus(true).await;
+                        }
+                    },
+                    "{title}"
+                }
                 if let Some(subtitle) = subtitle {
                     p { class: "ui-page-subtitle", "{subtitle}" }
                 }

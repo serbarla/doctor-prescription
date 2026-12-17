@@ -9,7 +9,7 @@ use crate::service::{
     self, ActorContext, PrescriptionInput, PrescriptionItemInput, PrescriptionUpdate,
 };
 
-async fn fixture() -> db::DbPool {
+pub(super) async fn fixture() -> db::DbPool {
     fixture_with_pool(
         Pool::builder()
             .max_size(1)
@@ -73,7 +73,7 @@ fn actor(pool: &db::DbPool, id: &str) -> ActorContext {
     let profile = db::find_profile_by_auth_user_id(&mut conn, id)
         .unwrap()
         .unwrap();
-    let member = db::find_membership_by_profile(&mut conn, id).unwrap();
+    let member = db::find_membership(&mut conn, if id == "x" { "other" } else { "c" }, id).unwrap();
     let clinic = db::find_clinic_by_id(&mut conn, &member.as_ref().unwrap().clinic_id).unwrap();
     let doctor = db::find_doctor_by_profile_id(&mut conn, id).unwrap();
     ActorContext {
@@ -640,7 +640,7 @@ async fn public_verification_remains_minimal() {
     assert!(!text.contains("signed-a"));
 }
 
-async fn router_fixture(pool: &db::DbPool) -> (String, tokio::task::JoinHandle<()>) {
+pub(super) async fn router_fixture(pool: &db::DbPool) -> (String, tokio::task::JoinHandle<()>) {
     let state = state(pool);
     let router = crate::api_server::router(state.clone())
         .merge(crate::pdf_server::router(state.clone()))
@@ -651,7 +651,7 @@ async fn router_fixture(pool: &db::DbPool) -> (String, tokio::task::JoinHandle<(
     (format!("http://{address}"), task)
 }
 
-async fn request(
+pub(super) async fn request(
     base: &str,
     who: &str,
     method: reqwest::Method,
@@ -2173,6 +2173,16 @@ async fn online_first_prescriptions_rejects_old_inputs_and_has_no_block_routes()
     server.abort();
 }
 
+pub(super) fn prepare_other_draft(pool: &db::DbPool) {
+    pool.get().unwrap().batch_execute("
+        INSERT INTO templates(id,owner_type,owner_id,name,status,created_at,updated_at)
+            VALUES ('tx','clinic','other','Template','published','2026','2026');
+        INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,status,created_at,updated_at)
+            SELECT 'vx','tx',version_no,doc_json,variables_spec,status,created_at,updated_at FROM template_versions WHERE id='v';
+        UPDATE prescriptions SET status='draft',template_version_id='vx' WHERE id='foreign';
+    ").unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn online_first_prescriptions_concurrent_issues_and_duplicate_submissions() {
     use reqwest::{Method, StatusCode};
@@ -2197,13 +2207,7 @@ async fn online_first_prescriptions_concurrent_issues_and_duplicate_submissions(
             .unwrap(),
     )
     .await;
-    pool.get().unwrap().batch_execute("
-        INSERT INTO templates(id,owner_type,owner_id,name,status,created_at,updated_at)
-            VALUES ('tx','clinic','other','Template','published','2026','2026');
-        INSERT INTO template_versions(id,template_id,version_no,doc_json,variables_spec,status,created_at,updated_at)
-            SELECT 'vx','tx',version_no,doc_json,variables_spec,status,created_at,updated_at FROM template_versions WHERE id='v';
-        UPDATE prescriptions SET status='draft',template_version_id='vx' WHERE id='foreign';
-    ").unwrap();
+    prepare_other_draft(&pool);
     let (base, server) = router_fixture(&pool).await;
     let issue = |doctor, path| {
         request(

@@ -36,8 +36,17 @@ pub struct DoctorSummary {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Practice {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Me {
     pub profile: ProfileSummary,
+    #[serde(default)]
+    pub practices: Vec<Practice>,
     pub clinic: Option<ClinicSummary>,
     pub role: Option<String>,
     pub doctor: Option<DoctorSummary>,
@@ -716,6 +725,17 @@ pub async fn revoke_device(device_id: &str) -> Result<(), String> {
     post_json("/api/devices/revoke", json!({ "deviceId": device_id }))
         .await
         .map(|_| ())
+}
+
+pub async fn select_practice(clinic_id: &str) -> Result<Me, crate::http::RequestError> {
+    let value = crate::http::post_json_typed(
+        "/api/practices/select",
+        json!({ "clinicId": clinic_id }),
+    )
+    .await?;
+    serde_json::from_value(value).map_err(|_| {
+        crate::http::RequestError::Response("No se pudo leer el perfil.".to_owned())
+    })
 }
 
 pub async fn fetch_me() -> Result<Me, String> {

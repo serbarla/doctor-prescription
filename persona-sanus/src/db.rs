@@ -162,6 +162,7 @@ pub struct SessionRow {
     pub device_id: Option<String>,
     pub mfa_pending: i32,
     pub mfa_verified: i32,
+    pub active_clinic_id: Option<String>,
 }
 
 #[allow(dead_code)]
@@ -267,6 +268,7 @@ pub struct ClinicMember {
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
+    pub status: String,
 }
 
 #[derive(Debug, Insertable)]
@@ -477,6 +479,31 @@ pub fn find_session_by_token_hash(
         .optional()
 }
 
+pub fn set_session_practice(
+    connection: &mut SqliteConnection,
+    session_id: &str,
+    clinic_id: Option<&str>,
+) -> QueryResult<usize> {
+    diesel::update(sessions::table.find(session_id))
+        .set(sessions::active_clinic_id.eq(clinic_id))
+        .execute(connection)
+}
+
+pub fn delete_role_sessions(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+    clinic_id: &str,
+) -> QueryResult<usize> {
+    diesel::delete(
+        sessions::table.filter(sessions::user_id.eq(user_id)).filter(
+            sessions::active_clinic_id
+                .eq(clinic_id)
+                .or(sessions::active_clinic_id.is_null()),
+        ),
+    )
+    .execute(connection)
+}
+
 pub fn link_session_device(
     connection: &mut SqliteConnection,
     session_id: &str,
@@ -559,12 +586,20 @@ pub fn list_devices_by_profile(
 pub fn list_devices_by_clinic(
     connection: &mut SqliteConnection,
     clinic_id: &str,
+    actor_id: &str,
 ) -> QueryResult<Vec<(Device, String)>> {
-    let clinic_id = clinic_id.to_owned();
+    let others = diesel::alias!(crate::schema::clinic_members as other_memberships);
     devices::table
         .inner_join(profiles::table.on(profiles::id.eq(devices::profile_id)))
         .inner_join(clinic_members::table.on(clinic_members::profile_id.eq(profiles::id)))
         .filter(clinic_members::clinic_id.eq(clinic_id))
+        .filter(clinic_members::status.eq("active"))
+        .filter(profiles::status.eq("active"))
+        .filter(profiles::id.eq(actor_id).or(profiles::id.ne_all(
+            others
+                .filter(others.field(clinic_members::clinic_id).ne(clinic_id))
+                .select(others.field(clinic_members::profile_id)),
+        )))
         .select((Device::as_select(), profiles::display_name))
         .order((profiles::display_name.asc(), devices::created_at.asc()))
         .load(connection)
@@ -655,9 +690,6 @@ pub struct TrimCounts {
 
 fn trim_exec(connection: &mut SqliteConnection, sql: &str, binds: &[&str]) -> QueryResult<usize> {
     match binds {
-        [one] => diesel::sql_query(sql)
-            .bind::<Text, _>(one)
-            .execute(connection),
         [one, two] => diesel::sql_query(sql)
             .bind::<Text, _>(one)
             .bind::<Text, _>(two)
@@ -711,18 +743,18 @@ pub fn trim_clinic(
     )?;
     let template_version_assets = trim_exec(
         connection,
-        "DELETE FROM template_version_assets WHERE template_version_id IN (SELECT id FROM template_versions WHERE created_at > ? AND id NOT IN (SELECT template_version_id FROM prescriptions WHERE template_version_id IS NOT NULL))",
-        &[until],
+        "DELETE FROM template_version_assets WHERE template_version_id IN (SELECT id FROM template_versions WHERE template_id IN (SELECT id FROM templates WHERE clinic_id = ?) AND created_at > ? AND id NOT IN (SELECT template_version_id FROM prescriptions WHERE template_version_id IS NOT NULL))",
+        &[clinic_id, until],
     )?;
     let template_versions = trim_exec(
         connection,
-        "DELETE FROM template_versions WHERE created_at > ? AND id NOT IN (SELECT template_version_id FROM prescriptions WHERE template_version_id IS NOT NULL)",
-        &[until],
+        "DELETE FROM template_versions WHERE template_id IN (SELECT id FROM templates WHERE clinic_id = ?) AND created_at > ? AND id NOT IN (SELECT template_version_id FROM prescriptions WHERE template_version_id IS NOT NULL)",
+        &[clinic_id, until],
     )?;
     let templates = trim_exec(
         connection,
-        "DELETE FROM templates WHERE created_at > ? AND NOT EXISTS (SELECT 1 FROM template_versions WHERE template_id = templates.id)",
-        &[until],
+        "DELETE FROM templates WHERE clinic_id = ? AND created_at > ? AND NOT EXISTS (SELECT 1 FROM template_versions WHERE template_id = templates.id)",
+        &[clinic_id, until],
     )?;
     let assets = trim_exec(
         connection,
@@ -835,15 +867,88 @@ pub fn update_user_display_name(
         .execute(connection)
 }
 
-pub fn find_membership_by_profile(
+pub fn active_practices(
     connection: &mut SqliteConnection,
+    profile_id: &str,
+) -> QueryResult<Vec<Clinic>> {
+    clinic_members::table
+        .inner_join(clinics::table)
+        .inner_join(profiles::table)
+        .filter(clinic_members::profile_id.eq(profile_id))
+        .filter(clinic_members::status.eq("active"))
+        .filter(profiles::status.eq("active"))
+        .select(Clinic::as_select())
+        .order((clinics::name, clinics::id))
+        .load(connection)
+}
+
+pub fn find_membership(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
     profile_id: &str,
 ) -> QueryResult<Option<ClinicMember>> {
     clinic_members::table
+        .inner_join(clinics::table)
+        .inner_join(profiles::table)
+        .filter(clinic_members::clinic_id.eq(clinic_id))
         .filter(clinic_members::profile_id.eq(profile_id))
+        .filter(clinic_members::status.eq("active"))
+        .filter(profiles::status.eq("active"))
         .select(ClinicMember::as_select())
         .first(connection)
         .optional()
+}
+
+pub fn has_privileged_membership(
+    connection: &mut SqliteConnection,
+    user_id: &str,
+) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        clinic_members::table
+            .inner_join(profiles::table)
+            .filter(profiles::auth_user_id.eq(user_id))
+            .filter(profiles::status.eq("active"))
+            .filter(clinic_members::status.eq("active"))
+            .filter(clinic_members::role.eq_any(["administrator", "doctor"])),
+    ))
+    .get_result(connection)
+}
+
+pub fn membership_for_admin(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    profile_id: &str,
+) -> QueryResult<Option<ClinicMember>> {
+    clinic_members::table
+        .find((clinic_id, profile_id))
+        .select(ClinicMember::as_select())
+        .first(connection)
+        .optional()
+}
+
+pub fn has_other_membership(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    profile_id: &str,
+) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        clinic_members::table
+            .filter(clinic_members::profile_id.eq(profile_id))
+            .filter(clinic_members::clinic_id.ne(clinic_id)),
+    ))
+    .get_result(connection)
+}
+
+pub fn update_membership_status(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    profile_id: &str,
+    status: &str,
+    now: &str,
+) -> QueryResult<usize> {
+    diesel::update(clinic_members::table.find((clinic_id, profile_id)))
+        .set((clinic_members::status.eq(status), clinic_members::updated_at.eq(now)))
+        .execute(connection)
 }
 
 pub fn insert_clinic_member(
@@ -892,8 +997,11 @@ pub fn count_administrators(
     clinic_id: &str,
 ) -> QueryResult<i64> {
     clinic_members::table
+        .inner_join(profiles::table)
         .filter(clinic_members::clinic_id.eq(clinic_id))
         .filter(clinic_members::role.eq("administrator"))
+        .filter(clinic_members::status.eq("active"))
+        .filter(profiles::status.eq("active"))
         .count()
         .get_result(connection)
 }
@@ -1220,11 +1328,7 @@ pub fn list_audit(
          a.action, a.entity, a.entity_id, a.metadata_json, a.at FROM audit_log a \
          LEFT JOIN profiles p ON p.id = a.actor_id \
          LEFT JOIN users u ON u.id = a.actor_id \
-         WHERE (a.actor_id IS NULL \
-           OR EXISTS (SELECT 1 FROM clinic_members m WHERE m.clinic_id = :clinic_id \
-             AND (m.profile_id = a.actor_id OR m.profile_id = p.id)) \
-           OR EXISTS (SELECT 1 FROM profiles p2 JOIN clinic_members m2 \
-             ON m2.profile_id = p2.id WHERE p2.auth_user_id = a.actor_id AND m2.clinic_id = :clinic_id)) \
+         JOIN audit_practices m ON m.audit_id = a.id WHERE m.clinic_id = :clinic_id \
          AND (:action IS NULL OR a.action = :action) \
          AND (:entity IS NULL OR a.entity = :entity) \
          AND (:query IS NULL OR a.entity_id LIKE '%' || :query || '%' \
@@ -1253,7 +1357,7 @@ pub fn list_sync_events(
 ) -> QueryResult<Vec<SyncEvent>> {
     diesel::sql_query(
         "SELECT a.rowid AS cursor, a.at \
-         FROM audit_log a INNER JOIN clinic_members m ON m.profile_id = a.actor_id \
+         FROM audit_log a INNER JOIN audit_practices m ON m.audit_id = a.id \
          WHERE m.clinic_id = :clinic_id AND a.rowid > :since AND a.action <> 'sensitive_read' \
          ORDER BY a.rowid ASC LIMIT 200",
     )
@@ -1270,7 +1374,7 @@ pub fn sync_cursor(connection: &mut SqliteConnection, clinic_id: &str) -> QueryR
     }
     let row = diesel::sql_query(
         "SELECT MAX(a.rowid) AS cursor FROM audit_log a \
-         INNER JOIN clinic_members m ON m.profile_id = a.actor_id \
+         INNER JOIN audit_practices m ON m.audit_id = a.id \
          WHERE m.clinic_id = :clinic_id AND a.action <> 'sensitive_read'",
     )
     .bind::<Text, _>(clinic_id)
@@ -1414,19 +1518,19 @@ pub fn soft_delete_patient(
 pub fn list_profiles_with_membership(
     connection: &mut SqliteConnection,
     clinic_id: &str,
-) -> QueryResult<Vec<(Profile, Option<String>, String)>> {
-    let clinic_id = clinic_id.to_owned();
+) -> QueryResult<Vec<(Profile, Option<String>, String, Option<String>)>> {
     profiles::table
-        .left_join(
-            clinic_members::table.on(clinic_members::profile_id
-                .eq(profiles::id)
-                .and(clinic_members::clinic_id.eq(clinic_id))),
-        )
+        .left_join(clinic_members::table.on(clinic_members::profile_id.eq(profiles::id)))
         .inner_join(users::table.on(users::id.eq(profiles::auth_user_id)))
+        .filter(
+            clinic_members::clinic_id.nullable().is_null()
+                .or(clinic_members::clinic_id.eq(clinic_id)),
+        )
         .select((
             Profile::as_select(),
             clinic_members::role.nullable(),
             users::email,
+            clinic_members::status.nullable(),
         ))
         .order(profiles::display_name.asc())
         .load(connection)
@@ -1437,6 +1541,7 @@ pub fn list_profiles_with_membership(
 #[diesel(table_name = templates)]
 pub struct Template {
     pub id: String,
+    pub clinic_id: Option<String>,
     pub owner_type: String,
     pub owner_id: String,
     pub name: String,
@@ -1452,6 +1557,7 @@ pub struct Template {
 #[diesel(table_name = templates)]
 pub struct NewTemplate<'a> {
     pub id: &'a str,
+    pub clinic_id: &'a str,
     pub owner_type: &'a str,
     pub owner_id: &'a str,
     pub name: &'a str,
@@ -1496,10 +1602,12 @@ pub struct NewTemplateVersion<'a> {
 
 pub fn list_templates_by_owner(
     connection: &mut SqliteConnection,
+    clinic_id: &str,
     owner_type: &str,
     owner_id: &str,
 ) -> QueryResult<Vec<Template>> {
     templates::table
+        .filter(templates::clinic_id.eq(clinic_id))
         .filter(templates::owner_type.eq(owner_type))
         .filter(templates::owner_id.eq(owner_id))
         .select(Template::as_select())

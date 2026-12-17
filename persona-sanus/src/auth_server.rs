@@ -72,12 +72,13 @@ fn staging_admin_exists(connection: &mut SqliteConnection) -> Result<bool, AuthE
     let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
         .filter(|profile| profile.status == "active")
         .ok_or_else(staging_admin_conflict)?;
-    let member = db::find_membership_by_profile(connection, &profile.id)?
+    let practices = db::active_practices(connection, &profile.id)?;
+    let [clinic] = practices.as_slice() else {
+        return Err(staging_admin_conflict());
+    };
+    db::find_membership(connection, &clinic.id, &profile.id)?
         .filter(|member| member.role == Role::Administrator.as_str())
         .ok_or_else(staging_admin_conflict)?;
-    if db::find_clinic_by_id(connection, &member.clinic_id)?.is_none() {
-        return Err(staging_admin_conflict());
-    }
     Ok(true)
 }
 
@@ -441,17 +442,13 @@ pub async fn sign_up(
     .await?;
 
     let user_id = created_user.id.clone();
-    let user_id_lookup = user_id.clone();
-    let role = with_conn(&state.pool, move |connection| {
-        let member = match db::find_profile_by_auth_user_id(connection, &user_id_lookup)? {
-            Some(profile) => db::find_membership_by_profile(connection, &profile.id)?,
-            None => None,
-        };
-        Ok::<_, AuthError>(member.and_then(|member| Role::parse(&member.role)))
+    let requires_mfa = with_conn(&state.pool, {
+        let user_id = user_id.clone();
+        move |connection| Ok(db::has_privileged_membership(connection, &user_id)?)
     })
     .await?;
 
-    if required_role(role) {
+    if requires_mfa {
         let purpose_token = with_conn(&state.pool, {
             let user_id = user_id.clone();
             let at = created_at.clone();
@@ -546,22 +543,18 @@ pub async fn sign_in(
     }
 
     let user_id = user.id.clone();
-    let (role, mfa_enabled) = with_conn(&state.pool, {
+    let (requires_mfa, mfa_enabled) = with_conn(&state.pool, {
         let user_id = user_id.clone();
         move |connection| {
-            let member = match db::find_profile_by_auth_user_id(connection, &user_id)? {
-                Some(profile) => db::find_membership_by_profile(connection, &profile.id)?,
-                None => None,
-            };
-            let role = member.and_then(|member| Role::parse(&member.role));
-            let enabled =
-                db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1);
-            Ok::<_, AuthError>((role, enabled))
+            let required = db::has_privileged_membership(connection, &user_id)?;
+            let enabled = required
+                && db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1);
+            Ok((required, enabled))
         }
     })
     .await?;
 
-    if required_role(role) && !(staging_admin_enabled() && is_staging_admin(&user)) {
+    if requires_mfa && !(staging_admin_enabled() && is_staging_admin(&user)) {
         let (purpose, purpose_at) = if mfa_enabled {
             (TICKET_PURPOSE_CHALLENGE, now())
         } else {
@@ -649,14 +642,7 @@ pub async fn mfa_verify(
                     .ok_or_else(invalid_ticket)?;
                 let user =
                     db::find_user_by_id(connection, &ticket.user_id)?.ok_or_else(invalid_ticket)?;
-                let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
-                    .ok_or_else(invalid_ticket)?;
-                if profile.status == "disabled" {
-                    return Err(invalid_ticket());
-                }
-                let role = db::find_membership_by_profile(connection, &profile.id)?
-                    .and_then(|member| Role::parse(&member.role));
-                if !required_role(role) {
+                if !db::has_privileged_membership(connection, &user.id)? {
                     return Err(invalid_ticket());
                 }
                 let mfa = db::find_user_mfa(connection, &user.id)?
@@ -702,7 +688,7 @@ async fn require_mfa_actor(
 }
 
 fn require_mfa_role(actor: &service::ActorContext) -> Result<(), AuthError> {
-    if required_role(actor.role()) {
+    if matches!(actor.role(), Some(Role::Administrator | Role::Doctor)) {
         Ok(())
     } else {
         Err(AuthError::Forbidden(
@@ -734,14 +720,7 @@ pub async fn mfa_enroll(
                     .ok_or_else(invalid_ticket)?;
                 let user =
                     db::find_user_by_id(connection, &ticket.user_id)?.ok_or_else(invalid_ticket)?;
-                let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
-                    .ok_or_else(invalid_ticket)?;
-                if profile.status == "disabled" {
-                    return Err(invalid_ticket());
-                }
-                let role = db::find_membership_by_profile(connection, &profile.id)?
-                    .and_then(|member| Role::parse(&member.role));
-                if !required_role(role) {
+                if !db::has_privileged_membership(connection, &user.id)? {
                     return Err(invalid_ticket());
                 }
                 if db::find_user_mfa(connection, &user.id)?.is_some_and(|mfa| mfa.enabled == 1) {
@@ -799,14 +778,7 @@ pub async fn mfa_confirm(
                     .ok_or_else(invalid_ticket)?;
                 let user =
                     db::find_user_by_id(connection, &ticket.user_id)?.ok_or_else(invalid_ticket)?;
-                let profile = db::find_profile_by_auth_user_id(connection, &user.id)?
-                    .ok_or_else(invalid_ticket)?;
-                if profile.status == "disabled" {
-                    return Err(invalid_ticket());
-                }
-                let role = db::find_membership_by_profile(connection, &profile.id)?
-                    .and_then(|member| Role::parse(&member.role));
-                if !required_role(role) {
+                if !db::has_privileged_membership(connection, &user.id)? {
                     return Err(invalid_ticket());
                 }
                 let mfa = db::find_user_mfa(connection, &user.id)?.ok_or_else(invalid_ticket)?;
@@ -849,14 +821,16 @@ pub async fn mfa_status(
 ) -> Result<Response, AuthError> {
     let actor = require_mfa_actor(&state, &headers).await?;
     let user_id = actor.user.id.clone();
-    let enabled = with_conn(&state.pool, move |connection| {
-        Ok(db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1))
+    let (enabled, required) = with_conn(&state.pool, move |connection| {
+        Ok((
+            db::find_user_mfa(connection, &user_id)?.is_some_and(|mfa| mfa.enabled == 1),
+            db::has_privileged_membership(connection, &user_id)?,
+        ))
     })
     .await?;
     Ok(json_no_store(json!({
         "enabled": enabled,
-        "required": required_role(actor.role())
-            && !(staging_admin_enabled() && is_staging_admin(&actor.user)),
+        "required": required && !(staging_admin_enabled() && is_staging_admin(&actor.user)),
     })))
 }
 
@@ -999,10 +973,6 @@ pub async fn mfa_recover(
         "mfaSetupTicket": ticket,
         "user": user_json(&user),
     })))
-}
-
-fn required_role(role: Option<Role>) -> bool {
-    matches!(role, Some(Role::Administrator | Role::Doctor))
 }
 
 fn invalid_ticket() -> AuthError {
@@ -1159,20 +1129,16 @@ pub async fn change_password(
     let created_at = now();
     let expires_at = session_expiry();
     let user_id = actor.user.id.clone();
-    let device_id = actor.device_id.clone();
-    let new_hash_ref = new_hash.clone();
-    let profile_id = actor.profile.id.clone();
+    let old_hash = hash_token(&cookie_value(&headers, SESSION_COOKIE).ok_or(AuthError::Internal)?);
+    let old_id = actor.session_id;
+    let profile_id = actor.profile.id;
     let actor_email = actor.user.email.clone();
-    let mfa_verified = if required_role(actor.role())
-        && !(staging_admin_enabled() && is_staging_admin(&actor.user))
-    {
-        1
-    } else {
-        0
-    };
     with_conn(&state.pool, move |connection| {
         db::immediate_transaction(connection, |connection| {
-            db::update_user_password(connection, &user_id, &new_hash_ref, &created_at)?;
+            let previous = db::find_session_by_token_hash(connection, &old_hash)?
+                .filter(|row| row.id == old_id && row.expires_at > now() && row.mfa_pending == 0)
+                .ok_or_else(|| AuthError::Unauthorized("Se requiere iniciar sesión.".to_owned()))?;
+            db::update_user_password(connection, &user_id, &new_hash, &created_at)?;
             db::delete_sessions_by_user(connection, &user_id)?;
             db::delete_mfa_tickets_by_user(connection, &user_id)?;
             db::insert_session(
@@ -1183,11 +1149,12 @@ pub async fn change_password(
                     user_id: &user_id,
                     expires_at: &expires_at,
                     created_at: &created_at,
-                    device_id: device_id.as_deref(),
+                    device_id: previous.device_id.as_deref(),
                     mfa_pending: 0,
-                    mfa_verified,
+                    mfa_verified: previous.mfa_verified,
                 },
             )?;
+            db::set_session_practice(connection, &session_id, previous.active_clinic_id.as_deref())?;
             service::record_audit(
                 connection,
                 Some(&profile_id),

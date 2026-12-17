@@ -357,15 +357,26 @@ pub(crate) mod tests {
     }
 
     fn page_test_root() -> Element {
-        let user = use_signal(|| Some(crate::auth::SessionUser {
-            id: "user-id".to_owned(), email: "synthetic@example.test".to_owned(), name: "Synthetic".to_owned(),
-        }));
-        let actor = use_signal(|| Some(crate::api::Me {
-            profile: crate::api::ProfileSummary {
-                id: "user-id".to_owned(), display_name: "Synthetic".to_owned(), status: "active".to_owned(),
-            },
-            clinic: None, role: Some("secretary".to_owned()), doctor: None,
-        }));
+        let user = use_signal(|| {
+            Some(crate::auth::SessionUser {
+                id: "user-id".to_owned(),
+                email: "synthetic@example.test".to_owned(),
+                name: "Synthetic".to_owned(),
+            })
+        });
+        let actor = use_signal(|| {
+            Some(crate::api::Me {
+                practices: Vec::new(),
+                profile: crate::api::ProfileSummary {
+                    id: "user-id".to_owned(),
+                    display_name: "Synthetic".to_owned(),
+                    status: "active".to_owned(),
+                },
+                clinic: None,
+                role: Some("secretary".to_owned()),
+                doctor: None,
+            })
+        });
         let checked = use_signal(|| true);
         let sync = use_signal(|| crate::ui::SyncStatus {
             online: BOUNDARY.with(|slot| slot.borrow().as_ref().unwrap().borrow().online),

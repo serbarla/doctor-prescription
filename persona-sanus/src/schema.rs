@@ -19,6 +19,7 @@ diesel::table! {
         device_id -> Nullable<Text>,
         mfa_pending -> Integer,
         mfa_verified -> Integer,
+        active_clinic_id -> Nullable<Text>,
     }
 }
 
@@ -82,6 +83,7 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         created_by -> Nullable<Text>,
+        status -> Text,
     }
 }
 
@@ -147,6 +149,7 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         created_by -> Nullable<Text>,
+        clinic_id -> Nullable<Text>,
     }
 }
 

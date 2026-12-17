@@ -542,18 +542,56 @@ fn me_json(actor: &ActorContext) -> Value {
     })
 }
 
-pub(crate) async fn require_actor(
-    state: &AppState,
-    headers: &HeaderMap,
-) -> Result<ActorContext, AuthError> {
+async fn session_actor(state: &AppState, headers: &HeaderMap) -> Result<ActorContext, AuthError> {
     service::resolve_actor(&state.pool, headers)
         .await?
         .ok_or_else(|| AuthError::Unauthorized("Se requiere iniciar sesión.".to_owned()))
 }
 
+pub(crate) async fn require_actor(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<ActorContext, AuthError> {
+    let actor = session_actor(state, headers).await?;
+    let clinic_id = actor.clinic_id()?;
+    if headers.get("x-practice-id").is_some_and(|id| id != clinic_id)
+        || headers.get("x-profile-id").is_some_and(|id| id != actor.profile.id.as_str())
+    {
+        return Err(AuthError::Forbidden("El consultorio activo cambió.".to_owned()));
+    }
+    Ok(actor)
+}
+
+async fn practice_response(state: &AppState, actor: ActorContext) -> Result<Response, AuthError> {
+    let mut profile = me_json(&actor);
+    let profile_id = actor.profile.id;
+    let clinics = auth_server::with_conn(&state.pool, move |connection| {
+        Ok(db::active_practices(connection, &profile_id)?)
+    })
+    .await?;
+    profile["practices"] = Value::Array(
+        clinics.into_iter().map(|clinic| json!({"id": clinic.id, "name": clinic.name})).collect()
+    );
+    Ok(Json(profile).into_response())
+}
+
 pub async fn me(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AuthError> {
-    let actor = require_actor(&state, &headers).await?;
-    Ok(Json(me_json(&actor)).into_response())
+    practice_response(&state, session_actor(&state, &headers).await?).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PracticeSelection {
+    clinic_id: String,
+}
+
+async fn select_practice(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PracticeSelection>,
+) -> Result<Response, AuthError> {
+    let actor = service::select_practice(&state.pool, &headers, &request.clinic_id).await?;
+    practice_response(&state, actor).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -715,7 +753,7 @@ pub async fn get_profile(
     headers: HeaderMap,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    Ok(Json(me_json(&actor)).into_response())
+    practice_response(&state, actor).await
 }
 
 pub async fn update_profile(
@@ -763,7 +801,7 @@ pub async fn update_profile(
         .await?;
     }
     let actor = require_actor(&state, &headers).await?;
-    Ok(Json(me_json(&actor)).into_response())
+    practice_response(&state, actor).await
 }
 
 pub async fn list_prescriptions(
@@ -1382,6 +1420,7 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(crate::assets::body_limit()));
     Router::new()
         .route("/api/me", get(me))
+        .route("/api/practices/select", post(select_practice))
         .route("/api/audit", get(list_audit))
         .route("/api/devices", get(list_devices))
         .route("/api/devices/register", post(register_device))

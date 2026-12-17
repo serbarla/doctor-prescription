@@ -75,6 +75,14 @@ pub async fn sync_events(
         }
         loop {
             tokio::time::sleep(Duration::from_secs(2)).await;
+            let Ok(current) = require_actor(&state, &headers).await else {
+                return;
+            };
+            if current.session_id != actor.session_id
+                || current.clinic_id().ok() != Some(clinic_id.as_str())
+            {
+                return;
+            }
             let clinic_id = clinic_id.clone();
             let since_cursor = cursor;
             let next = auth_server::with_conn(&pool, move |connection| {

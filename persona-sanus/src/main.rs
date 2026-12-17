@@ -12,6 +12,8 @@ mod device;
 #[cfg(all(test, feature = "server"))]
 mod mfa_enforcement_tests;
 #[cfg(all(test, feature = "server"))]
+mod practice_membership_tests;
+#[cfg(all(test, feature = "server"))]
 mod prescription_authorization_tests;
 #[cfg(all(test, feature = "desktop"))]
 mod prescription_cache_authorization_tests;
@@ -236,13 +238,14 @@ async fn open_cache_for_network_error(
     }
 }
 
-#[cfg(feature = "desktop")]
 fn clear_persisted_session() {
-    http::set_session_token(None);
-    desktop_local::clear_local_session();
+    http::set_practice(None);
+    #[cfg(feature = "desktop")]
+    {
+        http::set_session_token(None);
+        desktop_local::clear_local_session();
+    }
 }
-#[cfg(not(feature = "desktop"))]
-fn clear_persisted_session() {}
 #[cfg(not(feature = "desktop"))]
 fn restore_local_session() -> Option<(SessionUser, Option<Me>)> {
     None
@@ -266,7 +269,7 @@ fn ensure_sync_loop() {}
 
 async fn probe_sync_status() -> SyncStatus {
     let online = http::is_server_reachable().await;
-    if online {
+    if online && http::practice().is_some() {
         ensure_sync_loop();
         #[cfg(feature = "desktop")]
         drain_outbox().await;
@@ -280,14 +283,14 @@ async fn probe_sync_status() -> SyncStatus {
 
 #[cfg(feature = "desktop")]
 fn populate_local_cache(profile: &Me) {
-    let clinic_id = profile
-        .clinic
-        .as_ref()
-        .map(|clinic| clinic.id.clone())
-        .unwrap_or_default();
-    let actor_id = profile.profile.id.clone();
+    let Some(scope) = http::practice() else {
+        return;
+    };
     let expected_profile = serde_json::to_value(profile).ok();
     spawn(async move {
+        let clinic_id = &scope.clinic_id;
+        let actor_id = &scope.profile_id;
+        let current = || http::practice().as_deref() == Some(scope.as_ref());
         drain_outbox().await;
         let mut conn = match desktop_local::open_local_db() {
             Ok(conn) => conn,
@@ -326,27 +329,32 @@ fn populate_local_cache(profile: &Me) {
                 }
             }
         }
-        let mut synced = false;
         let settings = api::fetch_clinic_settings().await.ok();
-        if let Ok(me) = api::fetch_me().await {
-            synced = true;
-            if let Some(clinic) = me.clinic.as_ref() {
-                let value = serde_json::json!({
-                    "id": clinic.id,
-                    "name": clinic.name,
-                    "address": settings.as_ref().and_then(|row| row.address.clone()),
-                    "phone": settings.as_ref().and_then(|row| row.phone.clone()),
-                    "logo_asset_id": Value::Null,
-                    "timezone": clinic.timezone,
-                    "llm_url_template": clinic.llm_url_template,
-                    "retention_days": clinic.retention_days.unwrap_or(30),
-                    "created_at": "1970-01-01T00:00:00Z",
-                    "updated_at": "1970-01-01T00:00:00Z",
-                });
-                let _ = desktop_local::cache_clinic(&mut conn, &value);
-            }
+        let Ok(me) = api::fetch_me().await else {
+            return;
+        };
+        if !current() || me.profile.id != *actor_id || me.clinic.as_ref().map(|c| &c.id) != Some(clinic_id) {
+            return;
+        }
+        if let Some(clinic) = me.clinic.as_ref() {
+            let value = serde_json::json!({
+                "id": clinic.id,
+                "name": clinic.name,
+                "address": settings.as_ref().and_then(|row| row.address.clone()),
+                "phone": settings.as_ref().and_then(|row| row.phone.clone()),
+                "logo_asset_id": Value::Null,
+                "timezone": clinic.timezone,
+                "llm_url_template": clinic.llm_url_template,
+                "retention_days": clinic.retention_days.unwrap_or(30),
+                "created_at": "1970-01-01T00:00:00Z",
+                "updated_at": "1970-01-01T00:00:00Z",
+            });
+            let _ = desktop_local::cache_clinic(&mut conn, &value);
         }
         if let Ok(patients) = api::fetch_patients("").await {
+            if !current() {
+                return;
+            }
             for patient in patients {
                 let value = serde_json::json!({
                     "id": patient.id,
@@ -369,9 +377,13 @@ fn populate_local_cache(profile: &Me) {
             }
         }
         if let Ok(templates) = api::fetch_templates().await {
+            if !current() {
+                return;
+            }
             for template in templates {
                 let value = serde_json::json!({
                     "id": template.id,
+                    "clinic_id": clinic_id,
                     "owner_type": template.owner_type,
                     "owner_id": template.owner_id,
                     "name": template.name,
@@ -408,10 +420,16 @@ fn populate_local_cache(profile: &Me) {
                 }
             }
         }
+        if !current() {
+            return;
+        }
         let _ = sync_prescription_cache(&mut conn).await;
         let mut asset_rows: Vec<api::AssetRow> = Vec::new();
         if let Ok(library) = api::fetch_assets().await {
             asset_rows.extend(library.assets);
+        }
+        if !current() {
+            return;
         }
         if let Some(settings) = settings {
             if let Some(logo) = settings.logo {
@@ -445,7 +463,11 @@ fn populate_local_cache(profile: &Me) {
             let _ = desktop_local::cache_asset_meta(&mut conn, &meta);
             if pinned.contains(&asset.id) {
                 if let Some(url) = asset.url.as_deref() {
-                    if let Ok(bytes) = http::get_bytes(url).await {
+                    let bytes = http::get_bytes(url).await;
+                    if !current() {
+                        return;
+                    }
+                    if let Ok(bytes) = bytes {
                         let _ =
                             desktop_local::cache_image(&mut conn, &asset.id, &bytes, &asset.sha256);
                     }
@@ -460,14 +482,12 @@ fn populate_local_cache(profile: &Me) {
             }
         }
         let _ = desktop_local::set_meta(&mut conn, "image_quota", "1");
-        if synced {
-            let _ = desktop_local::set_meta(
-                &mut conn,
-                "last_synced_at",
-                &chrono::Utc::now().to_rfc3339(),
-            );
-            let _ = desktop_local::evict_expired(&mut conn);
-        }
+        let _ = desktop_local::set_meta(
+            &mut conn,
+            "last_synced_at",
+            &chrono::Utc::now().to_rfc3339(),
+        );
+        let _ = desktop_local::evict_expired(&mut conn);
     });
 }
 
@@ -637,13 +657,33 @@ fn finish_prescription_replay(
 async fn drain_outbox() {
     static DRAIN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let _guard = DRAIN.lock().await;
+    let Some(scope) = http::practice() else {
+        return;
+    };
     let mut conn = match desktop_local::open_local_db() {
         Ok(conn) => conn,
         Err(_) => return,
     };
     let rows = desktop_local::pending_outbox_rows(&mut conn).unwrap_or_default();
+    if rows.is_empty() {
+        return;
+    }
+    let Ok(me) = api::fetch_me().await else {
+        return;
+    };
+    if me.profile.id != scope.profile_id
+        || me.clinic.as_ref().map(|c| &c.id) != Some(&scope.clinic_id)
+    {
+        return;
+    }
     let mut blocked_prescriptions = std::collections::HashSet::new();
     for row in rows {
+        if http::practice().as_deref() != Some(scope.as_ref())
+            || row["clinicId"].as_str() != Some(scope.clinic_id.as_str())
+            || row["actorId"].as_str() != Some(scope.profile_id.as_str())
+        {
+            return;
+        }
         let id = row
             .get("id")
             .and_then(serde_json::Value::as_str)
@@ -706,6 +746,9 @@ async fn drain_outbox() {
                     continue;
                 }
             };
+            if http::practice().as_deref() != Some(scope.as_ref()) {
+                return;
+            }
             let prepared = match desktop_local::prepare_draft_replay(&mut conn, &row, &current) {
                 Ok(Some(prepared)) => prepared,
                 _ => continue,
@@ -772,8 +815,10 @@ async fn sync_prescription_cache(
     conn: &mut diesel::sqlite::SqliteConnection,
 ) -> Result<(), String> {
     let session = desktop_local::get_meta(conn, "session_token")?.ok_or("Sesión no disponible.")?;
+    let scope = http::practice().ok_or("Sin consultorio activo.")?;
     let same_session = |conn: &mut _| {
-        desktop_local::get_meta(conn, "session_token")
+        http::practice().as_deref() == Some(scope.as_ref())
+            && desktop_local::get_meta(conn, "session_token")
             .ok()
             .flatten()
             .as_deref()
@@ -822,10 +867,11 @@ async fn sync_prescription_cache(
 
 #[cfg(feature = "desktop")]
 async fn refresh_sync_cache(cursor: i64) {
+    let scope = http::practice();
     let Ok(mut conn) = desktop_local::open_local_db() else {
         return;
     };
-    if sync_prescription_cache(&mut conn).await.is_ok() {
+    if sync_prescription_cache(&mut conn).await.is_ok() && scope == http::practice() {
         let _ = desktop_local::set_meta(&mut conn, "sync_cursor", &cursor.to_string());
         let _ = desktop_local::set_meta(
             &mut conn,
@@ -845,6 +891,7 @@ async fn poll_sync_state() {
 
 #[cfg(feature = "desktop")]
 async fn run_sse_once() -> Result<(), String> {
+    let scope = http::practice().ok_or("Sin consultorio activo.")?;
     let cursor = sync_cursor();
     let mut response = http::sse_response(&format!("/api/sync/events?since={cursor}")).await?;
     let mut buffer = String::new();
@@ -856,6 +903,9 @@ async fn run_sse_once() -> Result<(), String> {
         let Some(chunk) = chunk else {
             return Ok(());
         };
+        if http::practice().as_deref() != Some(scope.as_ref()) {
+            return Ok(());
+        }
         buffer.push_str(&String::from_utf8_lossy(&chunk));
         let mut cursor = None;
         while let Some(position) = buffer.find('\n') {
@@ -1498,6 +1548,14 @@ fn App() -> Element {
     use_context_provider(|| sync);
 
     use_effect(move || {
+        if let Some(profile) = actor.read().as_ref() {
+            if sync.peek().online && profile.clinic.is_some() {
+                populate_local_cache(profile);
+            }
+        }
+    });
+
+    use_effect(move || {
         spawn(async move {
             let persisted = restore_local_session();
             let reachable = http::is_server_reachable().await;
@@ -1505,13 +1563,13 @@ fn App() -> Element {
                 let live = auth::fetch_session().await;
                 match live {
                     Some(found) => {
-                        let _ = api::register_current_device().await;
                         let live_profile = api::fetch_me().await.ok();
+                        http::set_practice(live_profile.as_ref());
+                        if http::practice().is_some() {
+                            let _ = api::register_current_device().await;
+                        }
                         #[cfg(feature = "desktop")]
                         refresh_local_profile(&found, live_profile.as_ref());
-                        if let Some(live_profile) = &live_profile {
-                            populate_local_cache(live_profile);
-                        }
                         (Some(found), live_profile)
                     }
                     None => {
@@ -1522,7 +1580,10 @@ fn App() -> Element {
                 }
             } else {
                 match persisted {
-                    Some((found, found_profile)) => (Some(found), found_profile),
+                    Some((found, found_profile)) => {
+                        http::set_practice(found_profile.as_ref());
+                        (Some(found), found_profile)
+                    }
                     None => (None, None),
                 }
             };
@@ -1539,6 +1600,25 @@ fn App() -> Element {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             if user.peek().is_some() {
+                if !sync.peek().online && http::is_server_reachable().await {
+                    let Some(session) = user.peek().clone() else { continue };
+                    match api::fetch_me().await {
+                        Ok(profile) => {
+                            http::set_practice(Some(&profile));
+                            refresh_local_profile(&session, Some(&profile));
+                            sync.write().online = true;
+                            actor.set(Some(profile));
+                        }
+                        Err(_) => {
+                            if auth::fetch_session().await.is_none() && http::is_server_reachable().await {
+                                clear_persisted_session();
+                                actor.set(None);
+                                user.set(None);
+                            }
+                            continue;
+                        }
+                    }
+                }
                 let status = probe_sync_status().await;
                 if *sync.peek() != status {
                     sync.set(status);
@@ -1902,12 +1982,13 @@ fn AuthPage() -> Element {
         let refreshed = auth::fetch_session().await;
         let session = refreshed.or(from_response);
         let profile = match session {
-            Some(_) => {
-                let _ = api::register_current_device().await;
-                api::fetch_me().await.ok()
-            }
+            Some(_) => api::fetch_me().await.ok(),
             None => None,
         };
+        http::set_practice(profile.as_ref());
+        if http::practice().is_some() {
+            let _ = api::register_current_device().await;
+        }
         if let Some(found) = &session {
             #[cfg(feature = "desktop")]
             persist_local_session(token.clone(), found, profile.as_ref());
@@ -2533,7 +2614,7 @@ fn Dashboard() -> Element {
 
     rsx! {
         PageShell { id: "dashboard-page".to_owned(),
-            PageHeader { title: "Panel".to_owned(), subtitle: Some(subtitle) }
+            PageHeader { title: "Panel".to_owned(), subtitle: Some(subtitle), focus: true }
             SectionCard { title: "Sesión".to_owned(), description: None,
                 DetailGrid {
                     DetailItem { label: "Nombre".to_owned(), "{session.name}" }

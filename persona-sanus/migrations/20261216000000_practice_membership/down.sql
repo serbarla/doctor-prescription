@@ -1,0 +1,14 @@
+CREATE UNIQUE INDEX uq_clinic_members_profile ON clinic_members(profile_id);
+CREATE TEMP TABLE require_active_memberships (status TEXT CHECK (status = 'active'));
+INSERT INTO require_active_memberships SELECT status FROM clinic_members WHERE status <> 'active' LIMIT 1;
+DROP TABLE require_active_memberships;
+DROP TRIGGER profiles_clear_deleted_selection;
+DROP TRIGGER profiles_clear_disabled_selection;
+DROP TRIGGER clinic_members_clear_changed_selection;
+DROP TRIGGER clinic_members_clear_deleted_selection;
+DROP TRIGGER clinic_members_clear_prior_selection;
+DROP TRIGGER sessions_select_single_practice;
+DROP VIEW single_active_practice;
+DROP INDEX idx_clinic_members_profile;
+ALTER TABLE sessions DROP COLUMN active_clinic_id;
+ALTER TABLE clinic_members DROP COLUMN status;

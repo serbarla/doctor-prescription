@@ -91,7 +91,12 @@ fn cors_layer() -> Option<CorsLayer> {
                 Method::DELETE,
                 Method::OPTIONS,
             ])
-            .allow_headers([header::CONTENT_TYPE, header::COOKIE]),
+            .allow_headers([
+                header::CONTENT_TYPE,
+                header::COOKIE,
+                header::HeaderName::from_static("x-practice-id"),
+                header::HeaderName::from_static("x-profile-id"),
+            ]),
     )
 }
 

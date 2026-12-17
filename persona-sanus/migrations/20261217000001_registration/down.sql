@@ -1,0 +1,13 @@
+DROP TRIGGER profiles_reject_patient_with_membership;
+DROP TRIGGER clinic_members_reject_patient_update;
+DROP TRIGGER clinic_members_reject_patient_insert;
+ALTER TABLE clinic_members DROP COLUMN solo_owner;
+ALTER TABLE doctors DROP COLUMN identity_status;
+ALTER TABLE doctors DROP COLUMN license_status;
+ALTER TABLE clinics DROP COLUMN identifier_status;
+ALTER TABLE clinics DROP COLUMN legal_identifier;
+ALTER TABLE profiles DROP COLUMN identity_status;
+ALTER TABLE profiles DROP COLUMN phone;
+ALTER TABLE profiles DROP COLUMN birth_date;
+ALTER TABLE profiles DROP COLUMN national_id;
+ALTER TABLE profiles DROP COLUMN account_kind;

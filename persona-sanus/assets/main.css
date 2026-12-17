@@ -2426,6 +2426,17 @@ input[type="file"]:focus-visible {
   margin: var(--spacing-64) auto 0;
 }
 
+.ui-registration-shell,
+.ui-portal-shell {
+  max-width: var(--content-copy);
+  width: 100%;
+  margin-inline: auto;
+}
+
+.ui-portal-shell .ui-columns {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .ui-auth-shell > .ui-error {
   margin: var(--spacing-12) 0 0;
 }

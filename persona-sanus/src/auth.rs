@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 
-use crate::http::{get_json, get_json_typed, post_json, string_field, RequestError};
+use crate::http::{get_json, get_json_typed, post_json, post_json_typed, string_field, RequestError};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionUser {
@@ -28,18 +28,15 @@ pub async fn fetch_session() -> Result<Value, RequestError> {
     get_json_typed("/api/auth/get-session").await
 }
 
-pub async fn sign_up(name: &str, email: &str, password: &str) -> Result<Value, String> {
-    post_json(
-        "/api/auth/sign-up/email",
-        json!({
-            "name": name,
-            "email": email,
-            "password": password,
-            "rememberMe": true
-        }),
-    )
-    .await
+pub async fn register(body: Value, onboarding: bool) -> Result<Value, RequestError> {
+    let path = if onboarding {
+        "/api/auth/onboard"
+    } else {
+        "/api/auth/sign-up"
+    };
+    post_json_typed(path, body).await
 }
+
 pub async fn sign_in(email: &str, password: &str) -> Result<Value, String> {
     post_json(
         "/api/auth/sign-in/email",

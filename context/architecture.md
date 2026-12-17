@@ -182,9 +182,10 @@ Per request:
 
 | Method | Path | Credential | Request | Response |
 |---|---|---|---|---|
-| `POST` | `/api/auth/sign-up/email` | none | `name`, `email`, `password` | `200 {user}` + `Set-Cookie` for an account without a privileged role; the first clinic administrator receives `200 {mfaSetupRequired, mfaSetupTicket, user}` and no session; `400` validation; `409` duplicate |
-| `POST` | `/api/auth/sign-in/email` | none | `email`, `password` | Nursing/secretary: `200 {user}` + `Set-Cookie`; doctor/administrator with an enabled factor: `200 {mfaRequired, mfaTicket, user}`; without one: `200 {mfaSetupRequired, mfaSetupTicket, user}`; `401` generic |
-| `GET` | `/api/auth/get-session` | `persona_session` cookie | — | `200 {session, user}` or `null`; privileged sessions must also be MFA-verified |
+| `POST` | `/api/auth/sign-up` | none | `kind`, `name`, `email`, `password`, and kind-specific fields | `201 {user, kind, mfa_enrollment_optional}` + password-only `Set-Cookie`; `400` with field errors; `409` for an email already in use |
+| `POST` | `/api/auth/onboard` | `persona_session` cookie | `kind` and kind-specific fields | Completes registration for a legacy account without a practice; preserves the account and session |
+| `POST` | `/api/auth/sign-in/email` | none | `email`, `password` | `200` with session cookie if no factor is enabled, otherwise a fresh MFA challenge; `401` generic |
+| `GET` | `/api/auth/get-session` | `persona_session` cookie | — | `200 {session, user}` or `null`; enabled factors require a verified session |
 | `POST` | `/api/auth/sign-out` | `persona_session` cookie | — | `200 {success:true}` + expired cookie |
 | `POST` | `/api/auth/mfa/enroll` | short-lived enrollment ticket | `ticket` | `200 {secret, uri, enabled:false}`; refuses an enabled factor with `409` |
 | `POST` | `/api/auth/mfa/confirm` | short-lived enrollment ticket | `ticket`, `code` | one-use confirmation: enables the factor, returns a fresh normal session cookie and `recoveryCodes` once |

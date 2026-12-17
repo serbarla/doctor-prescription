@@ -326,7 +326,8 @@ pub async fn router() -> Result<Router> {
     jobs::spawn(state.clone());
 
     let auth_router = Router::new()
-        .route("/api/auth/sign-up/email", post(auth_server::sign_up))
+        .route("/api/auth/sign-up", post(auth_server::sign_up))
+        .route("/api/auth/onboard", post(auth_server::onboard))
         .route("/api/auth/sign-in/email", post(auth_server::sign_in))
         .route("/api/auth/get-session", get(auth_server::get_session))
         .route("/api/auth/sign-out", post(auth_server::sign_out))

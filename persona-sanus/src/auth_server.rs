@@ -6,23 +6,23 @@ use std::time::{Duration, Instant};
 use argon2::password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier};
 use argon2::Argon2;
 use axum::body::Body;
-use axum::extract::{ConnectInfo, State};
+use axum::extract::{rejection::JsonRejection, ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use chrono::{Duration as ChronoDuration, SecondsFormat, Utc};
+use chrono::{Duration as ChronoDuration, NaiveDate, SecondsFormat, Utc};
 use diesel::connection::SimpleConnection;
 use diesel::prelude::*;
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::assets::AssetStorage;
-use crate::db::{self, DbPool, NewSession};
-use crate::service::{self, RegisterUser, Role};
+use crate::db::{self, DbPool, NewSession, NewUser};
+use crate::service::{self, Registration, RegistrationKind, Role};
 
 pub(crate) const SESSION_COOKIE: &str = "persona_session";
 pub(crate) const STAGING_ADMIN_USER_ID: &str = "019ad8f0-0000-7000-8000-000000000001";
@@ -130,18 +130,19 @@ pub(crate) async fn ensure_staging_admin(pool: &DbPool) -> Result<(), AuthError>
                     created_by: None,
                 },
             )?;
-            let clinic =
-                service::create_clinic(connection, Some(&profile_id), "Staging Demo Clinic", &at)?;
+            let clinic_id =
+                service::create_clinic(connection, &profile_id, "Staging Demo Clinic", None, &at)?;
             db::insert_clinic_member(
                 connection,
                 &db::NewClinicMember {
-                    clinic_id: &clinic.id,
+                    clinic_id: &clinic_id,
                     profile_id: &profile_id,
                     role: Role::Administrator.as_str(),
                     created_at: &at,
                     updated_at: &at,
                     created_by: None,
                 },
+                false,
             )?;
             service::record_audit(
                 connection,
@@ -163,13 +164,6 @@ pub struct AppState {
     pub pool: DbPool,
     pub cookie_secure: bool,
     pub assets: Option<Arc<AssetStorage>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SignUpRequest {
-    name: String,
-    email: String,
-    password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,6 +213,8 @@ pub struct ChangePasswordRequest {
 #[derive(Debug)]
 pub enum AuthError {
     BadRequest(String),
+    Validation(HashMap<&'static str, &'static str>),
+    EmailInUse,
     Conflict(String),
     DraftConflict(Box<crate::service::PrescriptionDetail>),
     Unauthorized(String),
@@ -240,6 +236,19 @@ impl IntoResponse for AuthError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
             Self::BadRequest(message) => (StatusCode::BAD_REQUEST, json!({ "message": message })),
+            Self::Validation(fields) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": { "code": "validation_error", "fields": fields } }),
+            ),
+            Self::EmailInUse => (
+                StatusCode::CONFLICT,
+                json!({
+                    "error": {
+                        "code": "email_in_use",
+                        "message": "Este correo ya está registrado.",
+                    },
+                }),
+            ),
             Self::Conflict(message) => (StatusCode::CONFLICT, json!({ "message": message })),
             Self::DraftConflict(current) => (
                 StatusCode::CONFLICT,
@@ -413,42 +422,227 @@ async fn actor_profile_id(pool: &DbPool, user_id: &str) -> Option<String> {
     .flatten()
 }
 
+struct RegistrationFields {
+    input: Map<String, Value>,
+    errors: HashMap<&'static str, &'static str>,
+}
+
+impl RegistrationFields {
+    fn new(request: Result<Json<Value>, JsonRejection>) -> Result<Self, AuthError> {
+        let Ok(Json(Value::Object(input))) = request else {
+            return Err(AuthError::Validation(HashMap::from([(
+                "body",
+                "Envía los datos del formulario en formato JSON.",
+            )])));
+        };
+        Ok(Self { input, errors: HashMap::new() })
+    }
+
+    fn field(
+        &mut self,
+        key: &'static str,
+        message: &'static str,
+        valid: impl FnOnce(&str) -> bool,
+    ) -> String {
+        let value = match self.input.remove(key) {
+            Some(Value::String(value)) if key == "password" => value,
+            Some(Value::String(value)) if value.trim().len() == value.len() => value,
+            Some(Value::String(value)) => value.trim().to_owned(),
+            _ => String::new(),
+        };
+        if !valid(&value) {
+            self.errors.insert(key, message);
+        }
+        value
+    }
+
+    fn registration(mut self) -> Result<Registration, AuthError> {
+        let kind = self.field("kind", "Elige paciente, médico independiente o clínica.", |kind| {
+            matches!(kind, "patient" | "solo_doctor" | "clinic")
+        });
+        let phone = self.field("phone", "Ingresa un número de teléfono válido.", |value| {
+            value.len() <= 40
+                && (7..=15).contains(&value.bytes().filter(u8::is_ascii_digit).count())
+                && value.strip_prefix('+').unwrap_or(value).bytes().all(|byte| {
+                    byte.is_ascii_digit() || matches!(byte, b' ' | b'-' | b'(' | b')' | b'.')
+                })
+        });
+        let cedula = if matches!(kind.as_str(), "patient" | "solo_doctor") {
+            self.field("cedula", "Ingresa los 10 dígitos de la cédula.", |value| {
+                value.len() == 10 && value.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        } else {
+            String::new()
+        };
+        let details = match kind.as_str() {
+            "patient" => Some(RegistrationKind::Patient {
+                cedula,
+                birth_date: self.field(
+                    "birth_date",
+                    "Ingresa una fecha de nacimiento válida en formato AAAA-MM-DD.",
+                    valid_birth_date,
+                ),
+            }),
+            "solo_doctor" => Some(RegistrationKind::SoloDoctor {
+                cedula,
+                license: self.field(
+                    "medical_license_number",
+                    "Ingresa el número de registro profesional (máximo 80 caracteres).",
+                    valid_registration_identifier,
+                ),
+                specialty: self.field(
+                    "specialty",
+                    "Ingresa tu especialidad (máximo 120 caracteres).",
+                    |value| valid_registration_text(value, 120),
+                ),
+            }),
+            "clinic" => Some(RegistrationKind::Clinic {
+                legal_name: self.field(
+                    "clinic_legal_name",
+                    "Ingresa el nombre legal de la clínica (máximo 150 caracteres).",
+                    |value| valid_registration_text(value, 150),
+                ),
+                identifier: self.field(
+                    "clinic_id",
+                    "Ingresa el identificador de la clínica (máximo 80 caracteres).",
+                    valid_registration_identifier,
+                ),
+                address: self.field(
+                    "address",
+                    "Ingresa la dirección de la clínica (máximo 200 caracteres).",
+                    |value| valid_registration_text(value, 200),
+                ),
+            }),
+            _ => None,
+        };
+        if details.is_some() && !self.input.is_empty() {
+            self.errors.insert("body", "Envía solo los campos de este tipo de cuenta.");
+        }
+        match details {
+            Some(kind) if self.errors.is_empty() => Ok(Registration { kind, phone }),
+            _ => Err(AuthError::Validation(self.errors)),
+        }
+    }
+}
+
+fn valid_registration_text(value: &str, max: usize) -> bool {
+    !value.is_empty() && value.chars().count() <= max && !value.chars().any(char::is_control)
+}
+
+fn valid_registration_identifier(value: &str) -> bool {
+    valid_registration_text(value, 80) && value.chars().any(char::is_alphanumeric)
+}
+
+fn valid_birth_date(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes.iter().enumerate().all(|(i, byte)| i == 4 || i == 7 || byte.is_ascii_digit())
+        && !value.starts_with("0000")
+        && NaiveDate::parse_from_str(value, "%Y-%m-%d")
+            .is_ok_and(|date| date <= Utc::now().date_naive())
+}
+
+fn valid_registration_email(value: &str) -> bool {
+    valid_registration_text(value, 254)
+        && !value.chars().any(char::is_whitespace)
+        && value.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        })
+}
+
 pub async fn sign_up(
     State(state): State<AppState>,
-    Json(request): Json<SignUpRequest>,
+    request: Result<Json<Value>, JsonRejection>,
 ) -> Result<Response, AuthError> {
-    let email = request.email.trim().to_lowercase();
-    let name = request.name.trim().to_owned();
-
-    if email.len() < 3 || !email.contains('@') {
-        return Err(AuthError::BadRequest(
-            "Ingresa un correo válido.".to_owned(),
-        ));
-    }
-    if name.is_empty() {
-        return Err(AuthError::BadRequest("Ingresa tu nombre.".to_owned()));
-    }
-    if request.password.chars().count() < 8 {
-        return Err(AuthError::BadRequest(
-            "La contraseña debe tener al menos 8 caracteres.".to_owned(),
-        ));
-    }
-
-    let password_hash = hash_password_async(request.password).await?;
-    let created_user = service::register_user(
-        &state.pool,
-        RegisterUser {
-            user_id: Uuid::now_v7().to_string(),
-            profile_id: Uuid::now_v7().to_string(),
-            email,
-            display_name: name,
-            password_hash,
-            created_at: now(),
-        },
-    )
+    let mut fields = RegistrationFields::new(request)?;
+    let name = fields.field("name", "Ingresa tu nombre (máximo 120 caracteres).", |value| {
+        valid_registration_text(value, 120)
+    });
+    let email = fields.field("email", "Ingresa un correo válido.", valid_registration_email)
+        .to_lowercase();
+    let password = fields.field(
+        "password",
+        "La contraseña debe tener al menos 8 caracteres y no puede contener solo espacios.",
+        |value| value.chars().count() >= 8 && value.chars().any(|c| !c.is_whitespace()),
+    );
+    let registration = fields.registration()?;
+    let password_hash = hash_password_async(password).await?;
+    let (session, body) = with_conn(&state.pool, move |connection| {
+        let id = Uuid::now_v7().to_string();
+        let at = now();
+        let session = db::immediate_transaction(connection, |connection| {
+            service::register_user(
+                connection,
+                &NewUser {
+                    id: &id,
+                    email: &email,
+                    password_hash: &password_hash,
+                    display_name: &name,
+                    created_at: &at,
+                    updated_at: &at,
+                },
+                &registration,
+            )
+            .map_err(|error| match error {
+                AuthError::EmailInUse => error,
+                _ => AuthError::Internal,
+            })?;
+            insert_session_token(connection, &id, None, false, &at)
+                .map_err(|_| AuthError::Internal)
+        })?;
+        Ok((session, registration_json(&id, &name, &email, &registration, true)))
+    })
     .await?;
 
-    finish_password_login(&state, created_user, "sign_up").await
+    let mut response = json_no_store(body);
+    *response.status_mut() = StatusCode::CREATED;
+    add_cookie(&mut response, session_cookie(&session.token, state.cookie_secure));
+    Ok(response)
+}
+
+pub async fn onboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    request: Result<Json<Value>, JsonRejection>,
+) -> Result<Response, AuthError> {
+    let token_hash = require_session_cookie(&headers)?;
+    let registration = RegistrationFields::new(request)?.registration()?;
+    let body = with_conn(&state.pool, move |connection| {
+        db::immediate_transaction(connection, |connection| {
+            let at = now();
+            let (session, user, profile) = require_live_session(connection, &token_hash, &at)?;
+            if let Some(clinic_id) =
+                service::onboard_user(connection, &user, &profile, &registration, &at)?
+            {
+                db::set_session_practice(connection, &session.id, Some(&clinic_id))?;
+            }
+            Ok(registration_json(
+                &user.id,
+                &user.display_name,
+                &user.email,
+                &registration,
+                session.mfa_verified == 0,
+            ))
+        })
+    })
+    .await?;
+    Ok(json_no_store(body))
+}
+
+fn registration_json(
+    id: &str,
+    name: &str,
+    email: &str,
+    registration: &Registration,
+    mfa_enrollment_optional: bool,
+) -> Value {
+    json!({
+        "user": { "id": id, "name": name, "email": email },
+        "kind": registration.kind(),
+        "mfa_enrollment_optional": mfa_enrollment_optional,
+    })
 }
 
 pub async fn sign_in(

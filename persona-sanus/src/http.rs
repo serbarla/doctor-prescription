@@ -2,7 +2,7 @@
 use std::sync::{LazyLock, RwLock};
 
 use serde_json::Value;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(PartialEq)]
 pub(crate) struct PracticeScope {
@@ -13,10 +13,11 @@ pub(crate) struct PracticeScope {
 static PRACTICE: std::sync::RwLock<Option<Arc<PracticeScope>>> = std::sync::RwLock::new(None);
 
 pub(crate) fn set_practice(profile: Option<&crate::api::Me>) {
-    *PRACTICE.write().unwrap() = profile.and_then(|me| {
+    *PRACTICE.write().unwrap() = profile.filter(|me| !me.is_patient()).and_then(|me| {
+        let clinic = me.clinic.as_ref()?;
         Some(Arc::new(PracticeScope {
             profile_id: me.profile.id.clone(),
-            clinic_id: me.clinic.as_ref()?.id.clone(),
+            clinic_id: clinic.id.clone(),
         }))
     });
 }
@@ -121,6 +122,7 @@ fn error_message(value: &Value, status: reqwest::StatusCode) -> String {
 pub enum RequestError {
     Network(String),
     Response(String),
+    Fields(BTreeMap<String, String>),
     DraftConflict {
         message: String,
         #[cfg(feature = "desktop")]
@@ -132,6 +134,7 @@ impl RequestError {
     pub fn message(&self) -> &str {
         match self {
             Self::Network(message) | Self::Response(message) => message,
+            Self::Fields(_) => "Revisa los campos indicados.",
             Self::DraftConflict { message, .. } => message,
         }
     }
@@ -197,7 +200,24 @@ pub(crate) async fn send_typed(builder: reqwest::RequestBuilder) -> Result<Value
             current: value["current"].take(),
         })
     } else {
-        Err(RequestError::Response(error_message(&value, status)))
+        let error = &value["error"];
+        let fields = match error["code"].as_str() {
+            Some("validation_error") => error["fields"].as_object().map(|fields| {
+                fields
+                    .iter()
+                    .filter_map(|(key, text)| Some((key.clone(), text.as_str()?.to_owned())))
+                    .collect()
+            }),
+            Some("email_in_use") => Some(BTreeMap::from([(
+                "email".to_owned(),
+                error_message(&value, status),
+            )])),
+            _ => None,
+        };
+        match fields {
+            Some(fields) => Err(RequestError::Fields(fields)),
+            None => Err(RequestError::Response(error_message(&value, status))),
+        }
     }
 }
 

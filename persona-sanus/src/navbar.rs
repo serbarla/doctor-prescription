@@ -137,21 +137,40 @@ pub(crate) fn Navbar() -> Element {
     let mut user = use_context::<Signal<Option<SessionUser>>>();
     let mut actor = use_context::<Signal<Option<Me>>>();
     let mut sync = use_context::<Signal<SyncStatus>>();
+    let checked = use_context::<Signal<bool>>();
     let navigator = use_navigator();
     let current = user();
     let profile = actor();
     let status = sync();
     let router = router();
-    let active = profile.as_ref().and_then(|me| me.clinic.as_ref());
+    let staff = profile.as_ref().filter(|me| !me.is_patient());
+    let patient = profile.as_ref().is_some_and(Me::is_patient);
+    let active = staff.and_then(|me| me.clinic.as_ref());
     let route: Route = router.current();
-    let needs_selection =
-        current.is_some() && active.is_none() && !matches!(route, Route::AuthPage {});
+    let redirect = move |route: &Route| {
+        if !checked() || matches!(route, Route::AuthPage {}) {
+            return None;
+        }
+        match actor().as_ref() {
+            Some(me) if me.is_patient() && !matches!(route, Route::Portal {}) => Some(Route::Portal {}),
+            Some(me) if me.needs_onboarding() => Some(Route::AuthPage {}),
+            Some(me) if !me.is_patient() && matches!(route, Route::Portal {}) => Some(Route::Dashboard {}),
+            None if user().is_some() || matches!(route, Route::Portal {}) => Some(Route::AuthPage {}),
+            _ => None,
+        }
+    };
+    let redirecting = redirect(&route).is_some();
+    let waiting = !checked() && !matches!(route, Route::Home {} | Route::AuthPage {});
+    let needs_selection = staff.is_some() && active.is_none() && !matches!(route, Route::AuthPage {});
     let practice_key = match route {
         Route::AuthPage {} => String::new(),
         _ => active.map(|clinic| clinic.id.clone()).unwrap_or_default(),
     };
     use_effect(move || {
-        let _route: Route = router.current();
+        let route: Route = router.current();
+        if let Some(target) = redirect(&route) {
+            navigator.replace(target);
+        }
         spawn(async move {
             let current_status = probe_sync_status().await;
             sync.set(current_status);
@@ -165,7 +184,11 @@ pub(crate) fn Navbar() -> Element {
                     LogoLockup {}
                     PillBadge {}
                 }
-                if active.is_some() {
+                if patient {
+                    nav { class: "ui-navbar-links",
+                        NavLink { to: Route::Portal {}, label: "Portal del paciente".to_owned() }
+                    }
+                } else if active.is_some() {
                     nav { class: "ui-navbar-links",
                         NavLink { to: Route::Dashboard {}, label: "Panel".to_owned() }
                         if profile
@@ -194,8 +217,10 @@ pub(crate) fn Navbar() -> Element {
                 }
                 div { class: "ui-navbar-account",
                     if let Some(session) = current {
-                        SyncStatusIndicator { status }
-                        if status.pending > 0 {
+                        if active.is_some() {
+                            SyncStatusIndicator { status }
+                        }
+                        if active.is_some() && status.pending > 0 {
                             Link {
                                 class: "ui-sync-link ui-sync-link--pending",
                                 to: Route::Prescriptions { status: Some("pending_sync".to_owned()) },
@@ -206,7 +231,7 @@ pub(crate) fn Navbar() -> Element {
                                 }
                             }
                         }
-                        if status.failed > 0 {
+                        if active.is_some() && status.failed > 0 {
                             Link {
                                 class: "ui-sync-link",
                                 to: Route::Prescriptions { status: Some("failed".to_owned()) },
@@ -237,11 +262,17 @@ pub(crate) fn Navbar() -> Element {
                     }
                 }
             }
-            if let Some(profile) = profile {
+            if let Some(profile) = profile.filter(|me| !me.is_patient() && !me.needs_onboarding()) {
                 PracticeSelector { profile }
             }
         }
-        if needs_selection {
+        if waiting || redirecting {
+            main { class: "ui-page ui-container",
+                crate::ui::LoadingState {
+                    label: if waiting { "Cargando...".to_owned() } else { "Redirigiendo...".to_owned() }
+                }
+            }
+        } else if needs_selection {
             main { class: "ui-page ui-container",
                 h1 { class: "ui-page-title", "Selecciona un consultorio" }
             }

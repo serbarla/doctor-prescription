@@ -32,6 +32,11 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         created_by -> Nullable<Text>,
+        account_kind -> Nullable<Text>,
+        national_id -> Nullable<Text>,
+        birth_date -> Nullable<Text>,
+        phone -> Nullable<Text>,
+        identity_status -> Nullable<Text>,
     }
 }
 
@@ -50,6 +55,8 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         created_by -> Nullable<Text>,
+        legal_identifier -> Nullable<Text>,
+        identifier_status -> Nullable<Text>,
     }
 }
 
@@ -84,6 +91,7 @@ diesel::table! {
         updated_at -> Text,
         created_by -> Nullable<Text>,
         status -> Text,
+        solo_owner -> Bool,
     }
 }
 
@@ -114,6 +122,8 @@ diesel::table! {
         created_at -> Text,
         updated_at -> Text,
         created_by -> Nullable<Text>,
+        license_status -> Nullable<Text>,
+        identity_status -> Nullable<Text>,
     }
 }
 

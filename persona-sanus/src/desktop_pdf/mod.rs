@@ -385,6 +385,8 @@ pub(crate) mod tests {
                 clinic: None,
                 role: Some("secretary".to_owned()),
                 doctor: None,
+                account_kind: None,
+                solo_owner: false,
             })
         });
         let checked = use_signal(|| true);

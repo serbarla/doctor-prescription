@@ -2,9 +2,9 @@
 # /// block
 # name = "persona-probe"
 # summary = "Probe persona-sanus auth, roles, patients, devices, templates, prescriptions, and HVQ."
-# effects = "network"
+# effects = "external"
 # example = ["--base", "http://127.0.0.1:8080", "--email", "probe@example.com", "--password", "ProbePass123!"]
-# matches = ['/api/auth/sign-up/email', '/api/auth/(sign-in|sign-out|get-session)', '/api/me', '/api/settings/users', '/api/patients', '/api/devices', '/api/templates', '/api/prescriptions', '/api/verify', '/api/sync', '/api/audit', '/api/auth/mfa/*', '/api/auth/change-password']
+# matches = ['/api/auth/sign-up', '/api/auth/(sign-in|sign-out|get-session)', '/api/me', '/api/settings/users', '/api/patients', '/api/devices', '/api/templates', '/api/prescriptions', '/api/verify', '/api/sync', '/api/audit', '/api/auth/mfa/*', '/api/auth/change-password']
 #
 # [returns]
 # keys = ["ok", "checks", "base", "patient_id", "template_id", "prescription_id", "rx_number", "code"]
@@ -16,7 +16,7 @@
 # password = { type = "str", default = "ProbePass123!", help = "account password for the probe flow" }
 # name = { type = "str", default = "Probe Tester", help = "display name used by signup (full flow only)" }
 # flow = { type = "enum", values = ["full", "signin", "roles", "patients", "devices", "templates", "rx", "hvq", "verify", "sync", "security"], default = "full", help = "workflow to probe; use rx, hvq, sync and verify on a disposable synthetic stack" }
-# db = { type = "path", default = "", help = "SQLite file used by the server for the second-clinic fixture; defaults to DATABASE_URL or persona-sanus/app.db" }
+# db = { type = "path", default = "", help = "disposable loopback server SQLite file for staff and cross-clinic fixtures; defaults to DATABASE_URL" }
 #
 # [provenance]
 # created = "2026-11-11"
@@ -37,6 +37,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 import uuid
+from contextlib import closing
 import base64
 import hashlib
 SECURITY = [
@@ -53,7 +54,7 @@ import re
 FULL = ["home", "login", "dashboard", "signup", "enroll", "session", "signout", "session_after_signout", "signin"]
 SIGNIN = ["signin", "session"]
 ROLES = [
-    "signup_admin", "admin_me", "signup_member", "member_no_clinic",
+    "signup_admin", "admin_me", "staff_signin", "member_no_clinic",
     "assign_role", "member_session_revoked", "member_signin", "member_forbidden", "member_role",
 ]
 PATIENTS = [
@@ -69,7 +70,7 @@ DEVICES = [
     "revoked_registration_rejected", "fresh_signin_relink", "idempotent_replay",
 ]
 RX = [
-    "signup_admin", "admin_me", "doctor_signup", "assign_doctor", "doctor_me",
+    "signup_admin", "admin_me", "doctor_signin", "assign_doctor", "doctor_me",
     "register_device",
     "create_patient", "create_template", "save_template_version",
     "publish_template", "create_draft", "add_item_one", "add_item_two",
@@ -85,14 +86,14 @@ VERIFY = [
     "superseded_status", "not_found_status", "no_phi", "rate_limited",
 ]
 SYNC = [
-    "signup_admin", "admin_me", "doctor_signup", "assign_doctor", "doctor_me",
+    "signup_admin", "admin_me", "doctor_signin", "assign_doctor", "doctor_me",
     "register_device", "create_patient", "create_template", "save_template_version",
     "publish_template", "create_draft", "replay_create_idempotent", "draft_edit",
     "add_item", "replay_draft_changes", "draft_stays_unissued", "explicit_issue",
     "replay_sign_idempotent", "verification_valid", "sync_state_ok", "sync_events_stream",
 ]
 TEMPLATES = [
-    "signup_admin", "admin_me", "create_template", "doctor_signup",
+    "signup_admin", "admin_me", "create_template", "doctor_signin",
     "assign_doctor_role", "doctor_create", "doctor_forbidden_clinic",
     "save_draft", "edit_draft", "publish_version", "immutable_refused",
     "current_version", "variables_spec", "archive_template", "archived_refused",
@@ -107,7 +108,7 @@ VARIABLES = [
     "prescription.warning_signs", "prescription.instructions", "medications[]",
 ]
 HVQ = [
-    "signup_admin", "admin_me", "doctor_signup", "assign_doctor", "doctor_me", "doctor_license",
+    "signup_admin", "admin_me", "doctor_signin", "assign_doctor", "doctor_me", "doctor_license",
     "create_template", "save_hvq_version", "publish_hvq", "create_patient",
     "patient_hcl_allergies", "create_draft", "add_item_one", "add_item_two",
     "sign_prescription", "edad_regex", "hvq_fields",
@@ -259,20 +260,95 @@ def role_accounts(flow):
     return (f"probe-{flow}-admin@example.com", f"probe-{flow}-member@example.com")
 
 
+def signup_clinic(base, jar, email, password, name):
+    status, data = http_post(base, "/api/auth/sign-up", jar, {
+        "kind": "clinic", "name": name, "email": email, "password": password,
+        "clinic_legal_name": name, "clinic_id": f"probe-{uuid.uuid4().hex}",
+        "address": "Synthetic fixture, Quito", "phone": "+593999000001",
+    })
+    if status == 201 and not (
+        data.get("kind") == "clinic"
+        and data.get("mfa_enrollment_optional") is True
+        and (data.get("user") or {}).get("id")
+        and "token" not in data
+        and has_session_cookie(jar)
+    ):
+        raise RuntimeError("Clinic registration returned an invalid response")
+    return status, data
+
+
 def signup_or_signin(base, jar, email, password, name):
-    """Sign up a fixture account; sign it in when the deterministic email exists."""
-    status, data = http_post(
-        base, "/api/auth/sign-up/email", jar,
-        {"name": name, "email": email, "password": password, "rememberMe": True},
+    """Register a clinic fixture; sign in when the deterministic email exists."""
+    status, _ = signup_clinic(base, jar, email, password, name)
+    return status == 201 or (status == 409 and signin_with_mfa(base, jar, email, password))
+
+
+def fixture_connection(base, db_path):
+    if urllib.parse.urlsplit(base).hostname not in ("127.0.0.1", "::1", "localhost"):
+        raise ValueError("Staff fixtures require a disposable loopback stack")
+    path = resolve_db_path(db_path)
+    if not path or not os.path.isfile(path):
+        raise ValueError("Staff fixtures require the disposable server SQLite file (--db or DATABASE_URL)")
+    connection = sqlite3.connect(path, timeout=10)
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+def require_fixture_admin(connection, admin_user_id, clinic_id):
+    if not connection.execute(
+        "SELECT 1 FROM profiles p JOIN clinic_members m ON m.profile_id=p.id "
+        "WHERE p.auth_user_id=? AND m.clinic_id=? AND m.role='administrator' AND m.status='active'",
+        (admin_user_id, clinic_id),
+    ).fetchone():
+        raise ValueError("Disposable SQLite file does not match the authenticated administrator")
+
+
+def seed_legacy_staff(connection, admin_user_id, clinic_id, email, name, *, credential_user_id=None):
+    require_fixture_admin(connection, admin_user_id, clinic_id)
+    timestamp = now_iso()
+    email = email.strip().lower()
+    existing = connection.execute(
+        "SELECT p.id,p.account_kind,p.status FROM users u JOIN profiles p ON p.auth_user_id=u.id "
+        "WHERE u.email=?", (email,),
+    ).fetchone()
+    if existing:
+        profile_id, kind, status = existing
+        if kind is not None or status != "active" or connection.execute(
+            "SELECT 1 FROM clinic_members WHERE profile_id=? AND clinic_id<>?",
+            (profile_id, clinic_id),
+        ).fetchone():
+            raise ValueError("Synthetic staff email belongs to an incompatible account")
+        return profile_id
+    user_id, profile_id = str(uuid.uuid4()), str(uuid.uuid4())
+    cursor = connection.execute(
+        "INSERT INTO users(id,email,password_hash,display_name,created_at,updated_at) "
+        "SELECT ?,?,password_hash,?,?,? FROM users WHERE id=?",
+        (user_id, email, name, timestamp, timestamp, credential_user_id or admin_user_id),
     )
-    if cookie_session_ok(status, data, jar):
-        return True
-    if status == 409:
-        return signin_with_mfa(base, jar, email, password)
+    if cursor.rowcount != 1:
+        raise ValueError("Fixture credential source does not exist")
+    connection.execute(
+        "INSERT INTO profiles(id,auth_user_id,display_name,created_at,updated_at) VALUES (?,?,?,?,?)",
+        (profile_id, user_id, name, timestamp, timestamp),
+    )
+    return profile_id
 
 
-def probe_roles(base, password, flow):
-    """Exercise bootstrap, membership, assignment, and server-side refusal."""
+def staff_profile(base, db_path, admin_jar, email, name):
+    status, admin = get_json(base, "/api/me", admin_jar)
+    session_status, session = get_json(base, "/api/auth/get-session", admin_jar)
+    if status != 200 or admin.get("role") != "administrator" or session_status != 200:
+        raise ValueError("Synthetic staff provisioning requires the current clinic administrator")
+    with closing(fixture_connection(base, db_path)) as connection, connection:
+        profile_id = seed_legacy_staff(connection, session["user"]["id"], admin["clinic"]["id"], email, name)
+    status, result = get_json(base, "/api/settings/users", admin_jar)
+    if status != 200 or not any(user.get("profileId") == profile_id for user in result.get("users", [])):
+        raise ValueError("Synthetic staff is not visible to the clinic administrator")
+    return profile_id
+
+
+def probe_roles(base, password, flow, db_path):
+    """Exercise clinic registration, membership, assignment, and server-side refusal."""
     checks = {}
     admin_email, member_email = role_accounts(flow)
     admin_name = "Probe Administrator"
@@ -290,26 +366,18 @@ def probe_roles(base, password, flow):
         and isinstance(admin_me.get("clinic"), dict)
     )
 
-    checks["signup_member"] = signup_or_signin(
-        base, member_jar, member_email, password, member_name
-    )
-    status, users = get_json(base, "/api/settings/users", admin_jar)
-    member = next(
-        (
-            user
-            for user in users.get("users", [])
-            if user.get("email") == member_email
-        ),
-        None,
-    )
-    member_profile = member.get("profileId") if member else None
-    if member_profile and member.get("role"):
-        http_post(
+    member_profile = staff_profile(base, db_path, admin_jar, member_email, member_name)
+    checks["staff_signin"] = signin_with_mfa(base, member_jar, member_email, password)
+    status, member_me = get_json(base, "/api/me", member_jar)
+    if status == 200 and member_me.get("role"):
+        remove_status, _ = http_post(
             base, "/api/settings/users/remove", admin_jar,
             {"profileId": member_profile},
         )
-        signin_with_mfa(base, member_jar, member_email, password)
-    status, member_me = get_json(base, "/api/me", member_jar)
+        checks["staff_signin"] = remove_status == 200 and signin_with_mfa(
+            base, member_jar, member_email, password
+        )
+        status, member_me = get_json(base, "/api/me", member_jar)
     checks["member_no_clinic"] = (
         status == 200
         and member_me.get("role") is None
@@ -362,21 +430,6 @@ def now_iso():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def find_profile(base, admin_jar, email):
-    """Return the profileId for an email seen by the administrator."""
-    status, users = http_json(base, "GET", "/api/settings/users", admin_jar)
-    if status != 200:
-        return None
-    return next(
-        (
-            user.get("profileId")
-            for user in users.get("users", [])
-            if user.get("email") == email
-        ),
-        None,
-    )
-
-
 def assign_role(base, admin_jar, profile_id, role):
     """Assign a clinic role as the administrator; return True on success."""
     if not profile_id:
@@ -414,7 +467,7 @@ def patient_ids(base, jar, query):
 
 
 def resolve_db_path(explicit):
-    """Resolve the server SQLite file from the flag, DATABASE_URL, or defaults."""
+    """Resolve the server SQLite file from the flag or DATABASE_URL."""
     if explicit:
         return os.path.abspath(explicit)
     url = os.environ.get("DATABASE_URL", "")
@@ -427,9 +480,6 @@ def resolve_db_path(explicit):
         path = path.split("?")[0]
         if path and path != ":memory:":
             return os.path.abspath(path)
-    for candidate in ("persona-sanus/app.db", "app.db", "/data/app.db"):
-        if os.path.isfile(candidate):
-            return os.path.abspath(candidate)
     return None
 
 
@@ -495,25 +545,25 @@ def probe_patients(base, password, flow, db_path):
 
     doctor_email = emails["doctor"]
     secretary_email = emails["secretary"]
-    signup_or_signin(base, doctor_jar, doctor_email, password, "Probe Patients Doctor")
-    signup_or_signin(
-        base, secretary_jar, secretary_email, password, "Probe Patients Secretary"
-    )
-    doctor_profile = find_profile(base, admin_jar, doctor_email)
-    secretary_profile = find_profile(base, admin_jar, secretary_email)
+    doctor_profile = staff_profile(base, db_path, admin_jar, doctor_email, "Probe Patients Doctor")
+    secretary_profile = staff_profile(base, db_path, admin_jar, secretary_email, "Probe Patients Secretary")
     checks["assign_roles"] = assign_role(
         base, admin_jar, doctor_profile, "doctor"
     ) and assign_role(base, admin_jar, secretary_profile, "secretary")
 
+    doctor_session = signin_with_mfa(base, doctor_jar, doctor_email, password)
+    secretary_session = signin_with_mfa(base, secretary_jar, secretary_email, password)
     status, doctor_me = get_json(base, "/api/me", doctor_jar)
     checks["doctor_me"] = (
-        status == 200
+        doctor_session
+        and status == 200
         and doctor_me.get("role") == "doctor"
         and isinstance(doctor_me.get("clinic"), dict)
     )
     status, secretary_me = get_json(base, "/api/me", secretary_jar)
     checks["secretary_me"] = (
-        status == 200
+        secretary_session
+        and status == 200
         and secretary_me.get("role") == "secretary"
         and isinstance(secretary_me.get("clinic"), dict)
     )
@@ -523,7 +573,7 @@ def probe_patients(base, password, flow, db_path):
             "ok": False,
             "checks": {item: bool(checks.get(item)) for item in PATIENTS},
             "base": base,
-            "error": "administrator bootstrap failed",
+            "error": "administrator registration or sign-in failed",
         }
 
     national_id = "0102030405"
@@ -694,7 +744,7 @@ def probe_devices(base, password, flow):
             "ok": False,
             "checks": {item: False for item in DEVICES},
             "base": base,
-            "error": "administrator bootstrap failed",
+            "error": "administrator registration or sign-in failed",
         }
 
     run = uuid.uuid4().hex
@@ -807,7 +857,7 @@ def template_document(body):
     }
 
 
-def probe_templates(base, password, flow):
+def probe_templates(base, password, flow, db_path):
     """Exercise template create, draft edit, publish, immutability, and archive."""
     checks = {}
     admin_email = f"probe-{flow}-admin@example.com"
@@ -830,7 +880,7 @@ def probe_templates(base, password, flow):
             "ok": False,
             "checks": {item: bool(checks.get(item)) for item in TEMPLATES},
             "base": base,
-            "error": "administrator bootstrap failed",
+            "error": "administrator registration or sign-in failed",
         }
 
     status, template = http_post(
@@ -847,13 +897,11 @@ def probe_templates(base, password, flow):
         and template.get("status") == "draft"
     )
 
-    checks["doctor_signup"] = signup_or_signin(
-        base, doctor_jar, doctor_email, password, "Probe Templates Doctor"
-    )
-    doctor_profile = find_profile(base, admin_jar, doctor_email)
+    doctor_profile = staff_profile(base, db_path, admin_jar, doctor_email, "Probe Templates Doctor")
     checks["assign_doctor_role"] = assign_role(
         base, admin_jar, doctor_profile, "doctor"
     )
+    checks["doctor_signin"] = signin_with_mfa(base, doctor_jar, doctor_email, password)
     status, doctor_template = http_post(
         base,
         "/api/templates",
@@ -959,17 +1007,11 @@ def probe_templates(base, password, flow):
     return verdict
 
 
-def provision_prescription_doctor(base, password, email, admin_jar, doctor_jar, checks):
-    checks["doctor_signup"] = signup_or_signin(base, doctor_jar, email, password, "Probe Doctor")
+def provision_prescription_doctor(base, password, email, admin_jar, doctor_jar, checks, *, db_path=""):
+    profile = staff_profile(base, db_path, admin_jar, email, "Probe Doctor")
+    checks["assign_doctor"] = assign_role(base, admin_jar, profile, "doctor")
+    checks["doctor_signin"] = signin_with_mfa(base, doctor_jar, email, password)
     status, me = get_json(base, "/api/me", doctor_jar)
-    if status == 200 and me.get("role") == "doctor":
-        checks["assign_doctor"] = True
-    else:
-        profile = find_profile(base, admin_jar, email)
-        checks["assign_doctor"] = assign_role(base, admin_jar, profile, "doctor")
-        if checks["assign_doctor"]:
-            signin_with_mfa(base, doctor_jar, email, password)
-        status, me = get_json(base, "/api/me", doctor_jar)
     checks["doctor_me"] = (
         status == 200 and me.get("role") == "doctor" and bool((me.get("doctor") or {}).get("id"))
     )
@@ -986,7 +1028,7 @@ def issue_fields(prescription):
     return {"expectedRevision": prescription["revision"], "acknowledgeWarnings": True}
 
 
-def probe_rx(base, password, flow):
+def probe_rx(base, password, flow, db_path):
     """Exercise draft replay, ordered items, issuance, correction, and void."""
     checks = {}
     run = uuid.uuid4().hex
@@ -1018,11 +1060,11 @@ def probe_rx(base, password, flow):
             "ok": False,
             "checks": {item: False for item in RX},
             "base": base,
-            "error": "administrator bootstrap failed",
+            "error": "administrator registration or sign-in failed",
             **verdict_extra,
         }
 
-    provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks)
+    provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks, db_path=db_path)
     if not checks["doctor_me"]:
         return {
             "ok": False,
@@ -1365,7 +1407,7 @@ def hvq_preset_document():
         "medications": [],
     }
 
-def probe_hvq(base, password, flow):
+def probe_hvq(base, password, flow, db_path):
     """Exercise the HVQ preset template, HCL/allergies patient, signed HVQ rx."""
     checks = {}
     run = uuid.uuid4().hex
@@ -1395,11 +1437,13 @@ def probe_hvq(base, password, flow):
             "ok": False,
             "checks": {item: False for item in HVQ},
             "base": base,
-            "error": "administrator bootstrap failed",
+            "error": "administrator registration or sign-in failed",
             **verdict_extra,
         }
 
-    doctor_me = provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks)
+    doctor_me = provision_prescription_doctor(
+        base, password, doctor_email, admin_jar, doctor_jar, checks, db_path=db_path
+    )
     doctor = doctor_me.get("doctor") or {}
     status, updated_doctor = http_post(
         base, "/api/settings/profile", doctor_jar,
@@ -1559,7 +1603,7 @@ def probe_hvq(base, password, flow):
     return verdict
 
 
-def probe_sync(base, password, flow):
+def probe_sync(base, password, flow, db_path):
     """Replay draft mutations and verify that only explicit issuance assigns a number."""
     checks = {}
     run = uuid.uuid4().hex
@@ -1589,11 +1633,11 @@ def probe_sync(base, password, flow):
             "ok": False,
             "checks": {item: False for item in SYNC},
             "base": base,
-            "error": "administrator bootstrap failed",
+            "error": "administrator registration or sign-in failed",
             **verdict_extra,
         }
 
-    provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks)
+    provision_prescription_doctor(base, password, doctor_email, admin_jar, doctor_jar, checks, db_path=db_path)
 
     device_id = f"probe-sync-{run}"
     status, device = register_device(base, doctor_jar, device_id, "Probe Sync Device")
@@ -1762,10 +1806,10 @@ PHI_KEYS = [
 ]
 
 
-def probe_verify(base, password):
+def probe_verify(base, password, db_path):
     """Run the rx fixtures, then check the public verification endpoint unauthenticated."""
     checks = {}
-    fixtures = probe_rx(base, password, "verify")
+    fixtures = probe_rx(base, password, "verify", db_path)
     checks["rx_fixtures"] = bool(fixtures.get("ok"))
     valid_code = fixtures.get("valid_code")
     superseded_code = fixtures.get("code")
@@ -1866,7 +1910,7 @@ def raw_post(base, path, payload, jar, origin=None):
             return exc.code, {}
 
 
-def probe_security(base, password, flow):
+def probe_security(base, password, flow, db_path):
     """Check token hygiene, uniform errors, Origin, headers, MFA, rotation, audit, rate limit."""
     checks = {}
     admin_email = f"probe-{flow}-admin@example.com"
@@ -1879,6 +1923,9 @@ def probe_security(base, password, flow):
     checks["signup_admin"] = signup_or_signin(
         base, admin_jar, admin_email, password, "Probe Security Admin"
     )
+    _, session = get_json(base, "/api/auth/get-session", admin_jar)
+    if (session.get("session") or {}).get("assurance") != "mfa_verified":
+        enroll_mfa(base, admin_jar, admin_email, password)
     fresh_admin = http.cookiejar.CookieJar()
     status, data = http_post(
         base, "/api/auth/sign-in/email", fresh_admin,
@@ -1922,17 +1969,13 @@ def probe_security(base, password, flow):
         and lowered.get("x-content-type-options") == "nosniff"
         and "referrer-policy" in lowered
     )
-    doctor_signed_up = signup_or_signin(
-        base, doctor_jar, doctor_email, password, "Probe Security Doctor"
-    )
-    _, me = get_json(base, "/api/me", doctor_jar)
-    doctor_profile = me.get("profile", {})
-    assign_status, _ = http_post(
-        base, "/api/settings/users/role", admin_jar,
-        {"profileId": doctor_profile.get("id", ""), "role": "doctor"},
-    )
-    doctor_enrolled = doctor_signed_up and assign_status == 200 and enroll_mfa(
-        base, doctor_jar, doctor_email
+    doctor_profile = staff_profile(base, db_path, admin_jar, doctor_email, "Probe Security Doctor")
+    doctor_assigned = assign_role(base, admin_jar, doctor_profile, "doctor")
+    doctor_signed_in = signin_with_mfa(base, doctor_jar, doctor_email, password)
+    _, session = get_json(base, "/api/auth/get-session", doctor_jar)
+    doctor_enrolled = doctor_assigned and doctor_signed_in and (
+        (session.get("session") or {}).get("assurance") == "mfa_verified"
+        or enroll_mfa(base, doctor_jar, doctor_email, password)
     )
     fresh_doctor = http.cookiejar.CookieJar()
     status, data = http_post(
@@ -1944,24 +1987,19 @@ def probe_security(base, password, flow):
         and data.get("mfaRequired") is True
         and complete_mfa(base, fresh_doctor, doctor_email, data.get("mfaTicket", ""))
     )
-    nursing_signed_up = signup_or_signin(
-        base, nursing_jar, nursing_email, password, "Probe Security Nursing"
-    )
-    _, me = get_json(base, "/api/me", nursing_jar)
-    nursing_profile = me.get("profile", {})
-    http_post(
-        base, "/api/settings/users/role", admin_jar,
-        {"profileId": nursing_profile.get("id", ""), "role": "nursing"},
-    )
-    fresh_nursing = http.cookiejar.CookieJar()
+    nursing_profile = staff_profile(base, db_path, admin_jar, nursing_email, "Probe Security Nursing")
+    nursing_assigned = assign_role(base, admin_jar, nursing_profile, "nursing")
     status, data = http_post(
-        base, "/api/auth/sign-in/email", fresh_nursing,
+        base, "/api/auth/sign-in/email", nursing_jar,
         {"email": nursing_email, "password": password, "rememberMe": True},
     )
+    me_status, nursing_me = get_json(base, "/api/me", nursing_jar)
     checks["nursing_no_mfa"] = (
-        nursing_signed_up
+        nursing_assigned
         and not data.get("mfaRequired")
-        and cookie_session_ok(status, data, fresh_nursing)
+        and cookie_session_ok(status, data, nursing_jar)
+        and me_status == 200
+        and nursing_me.get("role") == "nursing"
     )
     second_doctor = http.cookiejar.CookieJar()
     second_signed_in = signin_with_mfa(base, second_doctor, doctor_email, password)
@@ -2016,23 +2054,23 @@ def probe_security(base, password, flow):
 def probe(base, email, password, name, flow, db_path=""):
     """Run the page + auth probes against base; return the verdict dict."""
     if flow == "roles":
-        return probe_roles(base, password, flow)
+        return probe_roles(base, password, flow, db_path)
     if flow == "patients":
         return probe_patients(base, password, flow, db_path)
     if flow == "devices":
         return probe_devices(base, password, flow)
     if flow == "templates":
-        return probe_templates(base, password, flow)
+        return probe_templates(base, password, flow, db_path)
     if flow == "rx":
-        return probe_rx(base, password, flow)
+        return probe_rx(base, password, flow, db_path)
     if flow == "hvq":
-        return probe_hvq(base, password, flow)
+        return probe_hvq(base, password, flow, db_path)
     if flow == "verify":
-        return probe_verify(base, password)
+        return probe_verify(base, password, db_path)
     if flow == "sync":
-        return probe_sync(base, password, flow)
+        return probe_sync(base, password, flow, db_path)
     if flow == "security":
-        return probe_security(base, password, flow)
+        return probe_security(base, password, flow, db_path)
 
     checks = {}
     jar = http.cookiejar.CookieJar()
@@ -2052,12 +2090,10 @@ def probe(base, email, password, name, flow, db_path=""):
         checks["login"] = status == 200
         status, _ = http_get(base, "/dashboard", jar)
         checks["dashboard"] = status == 200
-        status, data = http_post(
-            base, "/api/auth/sign-up/email", jar,
-            {"name": name, "email": email, "password": password, "rememberMe": True},
-        )
+        signup_status, _ = signup_clinic(base, jar, email, password, name)
+        status, data = get_json(base, "/api/auth/get-session", jar)
         checks["signup"] = (
-            cookie_session_ok(status, data, jar)
+            signup_status == 201 and status == 200
             and (data.get("session") or {}).get("assurance") == "password_only"
         )
         checks["enroll"] = checks["signup"] and enroll_mfa(base, jar, email, password)

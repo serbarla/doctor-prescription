@@ -33,6 +33,7 @@ pub fn Button(
     #[props(default)] disabled: bool,
     #[props(default)] loading: bool,
     #[props(default)] extra_class: String,
+    #[props(default)] focus: bool,
     #[props(default)] onclick: EventHandler<MouseEvent>,
     children: Element,
 ) -> Element {
@@ -42,6 +43,11 @@ pub fn Button(
             r#type: button_type,
             disabled: disabled || loading,
             aria_busy: "{loading}",
+            onmounted: move |event| async move {
+                if focus {
+                    let _ = event.set_focus(true).await;
+                }
+            },
             onclick: move |event| onclick.call(event),
             {children}
         }

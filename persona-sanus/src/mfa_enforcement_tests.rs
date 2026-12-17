@@ -30,8 +30,8 @@ struct TextRow {
     value: String,
 }
 
-struct Fixture {
-    pool: DbPool,
+pub(super) struct Fixture {
+    pub(super) pool: DbPool,
     path: PathBuf,
 }
 
@@ -43,7 +43,7 @@ impl Drop for Fixture {
     }
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let path = std::env::temp_dir().join(format!(
         "persona-mfa-enforcement-{}.sqlite",
         uuid::Uuid::now_v7()
@@ -61,7 +61,7 @@ fn fixture() -> Fixture {
     Fixture { pool, path }
 }
 
-fn state(fixture: &Fixture) -> AppState {
+pub(super) fn state(fixture: &Fixture) -> AppState {
     AppState {
         pool: fixture.pool.clone(),
         cookie_secure: false,
@@ -69,12 +69,13 @@ fn state(fixture: &Fixture) -> AppState {
     }
 }
 
-fn app(state: AppState) -> Router {
+pub(super) fn app(state: AppState) -> Router {
     let auth = Router::new()
         .route(
-            "/api/auth/sign-up/email",
+            "/api/auth/sign-up",
             axum::routing::post(auth_server::sign_up),
         )
+        .route("/api/auth/onboard", axum::routing::post(auth_server::onboard))
         .route(
             "/api/auth/sign-in/email",
             axum::routing::post(auth_server::sign_in),
@@ -127,11 +128,11 @@ fn app(state: AppState) -> Router {
         .merge(sync_server::router(state))
 }
 
-struct Reply {
-    status: StatusCode,
-    body: Value,
-    token: Option<String>,
-    headers: HeaderMap,
+pub(super) struct Reply {
+    pub(super) status: StatusCode,
+    pub(super) body: Value,
+    pub(super) token: Option<String>,
+    pub(super) headers: HeaderMap,
 }
 
 fn token_from_cookie(headers: &HeaderMap) -> Option<String> {
@@ -157,7 +158,7 @@ fn token_from_cookie(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-async fn call(
+pub(super) async fn call(
     app: &Router,
     method: Method,
     path: &str,
@@ -193,17 +194,42 @@ async fn call(
 }
 
 async fn sign_up(app: &Router, name: &str, email: &str) -> Reply {
-    call(
+    let reply = call(
         app,
         Method::POST,
-        "/api/auth/sign-up/email",
-        Some(json!({ "name": name, "email": email, "password": "CorrectHorse9" })),
+        "/api/auth/sign-up",
+        Some(json!({
+            "kind": "clinic", "name": name, "email": email, "password": "CorrectHorse9",
+            "clinic_legal_name": name, "clinic_id": "SYNTHETIC", "address": "Quito",
+            "phone": "+593 2 555 0100"
+        })),
         None,
     )
-    .await
+    .await;
+    assert_eq!(reply.status, StatusCode::CREATED, "{}", reply.body);
+    reply
 }
 
-async fn sign_in(app: &Router, email: &str) -> Reply {
+pub(super) fn seed_legacy(pool: &DbPool, email: &str) -> (String, String) {
+    let user = uuid::Uuid::now_v7().to_string();
+    let profile = uuid::Uuid::now_v7().to_string();
+    let mut connection = pool.get().unwrap();
+    let hash = diesel::sql_query("SELECT password_hash AS value FROM users LIMIT 1")
+        .get_result::<TextRow>(&mut *connection)
+        .unwrap()
+        .value;
+    db::insert_user(&mut connection, &db::NewUser {
+        id: &user, email, password_hash: &hash, display_name: "Legacy",
+        created_at: "2026-01-01", updated_at: "2026-01-01",
+    }).unwrap();
+    db::insert_profile(&mut connection, &db::NewProfile {
+        id: &profile, auth_user_id: &user, display_name: "Legacy", status: "active",
+        created_at: "2026-01-01", updated_at: "2026-01-01", created_by: None,
+    }).unwrap();
+    (user, profile)
+}
+
+pub(super) async fn sign_in(app: &Router, email: &str) -> Reply {
     call(
         app,
         Method::POST,
@@ -361,7 +387,7 @@ fn insert_session(fixture: &Fixture, user: &str, token: &str, mfa_verified: i32)
     .unwrap();
 }
 
-fn count(pool: &DbPool, sql: &str) -> i64 {
+pub(super) fn count(pool: &DbPool, sql: &str) -> i64 {
     let mut connection = pool.get().unwrap();
     diesel::sql_query(sql)
         .get_result::<CountRow>(&mut *connection)
@@ -377,8 +403,9 @@ async fn enrollment_requires_password_confirmation_and_initiating_session_then_r
     let app = app(state);
     let email = "admin@example.invalid";
     let signup = sign_up(&app, "Admin", email).await;
-    assert_session(&signup, "password_only");
-    let original = signup.token.unwrap();
+    let original = signup.token.clone().unwrap();
+    let session = call(&app, Method::GET, "/api/auth/get-session", None, Some(&original)).await;
+    assert_session(&session, "password_only");
     let other = sign_in(&app, email).await.token.unwrap();
     assert_ne!(original, other);
     let cookie = signup.headers[header::SET_COOKIE].to_str().unwrap();
@@ -630,7 +657,7 @@ async fn factor_state_not_role_controls_sessions_for_every_role() {
         ("administrator", admin_email),
     ] {
         if role != "administrator" {
-            assert_eq!(sign_up(&app, role, email).await.status, StatusCode::OK);
+            seed_legacy(&fixture.pool, email);
             let changed = call(
                 &app,
                 Method::POST,
@@ -800,8 +827,8 @@ async fn role_changes_revoke_sessions_without_changing_factor_state() {
     let app = app(state(&fixture));
     let (admin, _) = enroll_account(&app, &fixture, "admin6@example.invalid").await;
 
-    let secretary_signup = sign_up(&app, "Secretary", "secretary6@example.invalid").await;
-    let secretary_session = secretary_signup.token.unwrap();
+    seed_legacy(&fixture.pool, "secretary6@example.invalid");
+    let secretary_session = sign_in(&app, "secretary6@example.invalid").await.token.unwrap();
     let secretary_profile = profile_id(&fixture.pool, "secretary6@example.invalid");
     let set_role = call(
         &app,
@@ -1134,12 +1161,15 @@ async fn optional_mfa_migration_keeps_existing_factors_and_secure_sessions() {
     let verified = activate(&app, signup.token.as_deref().unwrap()).await;
     let recovery = codes(&verified);
     let verified = verified.token.unwrap();
-    let other = sign_up(&app, "Factor Free", "migration-other@example.invalid").await;
+    seed_legacy(&fixture.pool, "migration-other@example.invalid");
+    let other = sign_in(&app, "migration-other@example.invalid").await;
     let other = other.token.unwrap();
     let user = user_id(&fixture.pool, email);
 
     let mut connection = fixture.pool.get().unwrap();
     let optional = diesel::migration::MigrationVersion::from("20261217000000");
+    let registration = diesel::migration::MigrationVersion::from("20261217000001");
+    assert_eq!(connection.revert_last_migration(db::MIGRATIONS).unwrap(), registration);
     assert_eq!(
         connection.revert_last_migration(db::MIGRATIONS).unwrap(),
         optional
@@ -1170,7 +1200,7 @@ async fn optional_mfa_migration_keeps_existing_factors_and_secure_sessions() {
 
     assert_eq!(
         connection.run_pending_migrations(db::MIGRATIONS).unwrap(),
-        vec![optional]
+        vec![optional, registration]
     );
     let kept = db::find_user_mfa(&mut connection, &user).unwrap().unwrap();
     assert_eq!(kept.secret, factor.secret);
@@ -1259,6 +1289,16 @@ async fn mfa_verification_attempts_are_rate_limited() {
     assert_eq!(limited.status, StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(limited.body["code"], "rate_limited");
     assert!(limited.token.is_none());
+    let signup = call(
+        &app,
+        Method::POST,
+        "/api/auth/sign-up",
+        Some(json!({})),
+        None,
+    )
+    .await;
+    assert_eq!(signup.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(signup.token.is_none());
 }
 
 #[tokio::test]
@@ -1521,10 +1561,12 @@ async fn staging_admin_password_access_and_rotation() {
     let short_signup = call(
         &app,
         Method::POST,
-        "/api/auth/sign-up/email",
-        Some(
-            json!({ "name": "Not a seed", "email": "short@example.invalid", "password": "admin" }),
-        ),
+        "/api/auth/sign-up",
+        Some(json!({
+            "kind": "clinic", "name": "Not a seed", "email": "short@example.invalid",
+            "password": "admin", "clinic_legal_name": "Synthetic", "clinic_id": "SYNTHETIC",
+            "address": "Quito", "phone": "+593 2 555 0100"
+        })),
         None,
     )
     .await;
@@ -1596,7 +1638,7 @@ async fn staging_admin_isolated_clinic_preserves_existing_accounts() {
         sign_up(&app, "Existing Administrator", existing_email)
             .await
             .status,
-        StatusCode::OK
+        StatusCode::CREATED
     );
     let existing = staging_admin_identity(&fixture.pool, existing_email);
     auth_server::ensure_staging_admin(&fixture.pool)
@@ -1667,7 +1709,7 @@ async fn staging_admin_provisioning_conflicts_and_rollback() {
             auth_server::STAGING_ADMIN_EMAIL,
         )
         .await;
-        assert_session(&signup, "password_only");
+        assert!(signup.token.is_some());
         let original_id = user_id(&fixture.pool, auth_server::STAGING_ADMIN_EMAIL);
         assert_ne!(original_id, auth_server::STAGING_ADMIN_USER_ID);
         let before = staging_admin_snapshot(&fixture.pool);
@@ -1799,10 +1841,7 @@ async fn staging_admin_ordinary_privileged_users_keep_mfa() {
     assert!(!challenge_ticket(&login).is_empty());
     assert!(login.token.is_none());
     let doctor_email = "ordinary-doctor@example.invalid";
-    assert_eq!(
-        sign_up(&app, "Doctor", doctor_email).await.status,
-        StatusCode::OK
-    );
+    seed_legacy(&fixture.pool, doctor_email);
     let doctor_profile = profile_id(&fixture.pool, doctor_email);
     let promoted = call(
         &app,

@@ -24,7 +24,9 @@ import argparse
 import datetime
 import http.cookiejar
 import http.server
+import importlib
 import json
+from contextlib import closing
 from pathlib import Path
 import sqlite3
 import sys
@@ -73,25 +75,60 @@ def sign_in(base, email, password):
     return client
 
 
+def provision_staff(args, admin, admin_me, name, role, *, exclude=None):
+    persona = importlib.import_module('persona-probe')
+    admin_user = admin.ok('GET', '/api/auth/get-session')['user']['id']
+    clinic_id = admin_me['clinic']['id']
+    base = args.base.rstrip('/')
+    email = args.email.strip().lower()
+    with closing(persona.fixture_connection(base, args.database)) as connection:
+        persona.require_fixture_admin(connection, admin_user, clinic_id)
+        donor = None
+        if not connection.execute('SELECT 1 FROM users WHERE email=?', (email,)).fetchone():
+            donor_email = f'prefill-credential-{uuid.uuid4().hex}@example.invalid'
+            status, signup = persona.signup_clinic(
+                base, http.cookiejar.CookieJar(), donor_email, args.password, 'Synthetic Prefill Credential'
+            )
+            if status != 201:
+                raise RuntimeError(f'Synthetic credential signup returned {status}')
+            donor = signup['user']['id']
+        with connection:
+            profile = persona.seed_legacy_staff(
+                connection, admin_user, clinic_id, email, name, credential_user_id=donor
+            )
+            if profile == exclude:
+                raise RuntimeError('Use a separate email for the synthetic doctor account')
+            if donor:
+                donor_profile, donor_clinic = connection.execute(
+                    "SELECT p.id,m.clinic_id FROM profiles p JOIN clinic_members m ON m.profile_id=p.id "
+                    "WHERE p.auth_user_id=? AND p.account_kind='clinic' AND m.role='administrator'",
+                    (donor,),
+                ).fetchone()
+                connection.execute('DELETE FROM clinics WHERE id=?', (donor_clinic,))
+                connection.execute("UPDATE profiles SET status='disabled' WHERE id=?", (donor_profile,))
+                connection.execute('DELETE FROM users WHERE id=?', (donor,))
+    sign_in(base, email, args.password)
+    users = admin.ok('GET', '/api/settings/users')['users']
+    if not any(user['profileId'] == profile for user in users):
+        raise RuntimeError('Synthetic staff is not visible to the clinic administrator')
+    admin.ok('POST', '/api/settings/users/role', {'profileId': profile, 'role': role})
+    return profile
+
+
 def fixtures(args):
     state_path = Path(args.state)
     if state_path.exists():
         state = json.loads(state_path.read_text())
         client = sign_in(args.base, args.email, args.password)
-        client.ok('GET', '/api/me')
+        me = client.ok('GET', '/api/me')
+        if me.get('role') != 'nursing' or (me.get('clinic') or {}).get('id') != state['clinic']:
+            raise RuntimeError('Synthetic nursing account no longer belongs to the fixture clinic')
         return {'ok': True, 'reused': True, 'state': args.state}
     admin = sign_in(args.base, args.admin_email, args.admin_password)
     admin_me = admin.ok('GET', '/api/me')
     if admin_me.get('role') != 'administrator':
         raise RuntimeError('Disposable administrator required')
-    nurse = Client(args.base)
-    status, _ = nurse.call('POST', '/api/auth/sign-up/email',
-                           {'name': 'Synthetic Prefill Nurse', 'email': args.email, 'password': args.password})
-    if status not in (200, 409):
-        raise RuntimeError(f'Synthetic signup returned {status}')
-    users = admin.ok('GET', '/api/settings/users')['users']
-    profile = next(user['profileId'] for user in users if user['email'] == args.email)
-    admin.ok('POST', '/api/settings/users/role', {'profileId': profile, 'role': 'nursing'})
+    profile = provision_staff(args, admin, admin_me, 'Synthetic Prefill Nurse', 'nursing')
     nurse = sign_in(args.base, args.email, args.password)
     patient = nurse.ok('POST', '/api/patients', {'fullName': 'Synthetic Prefill Patient', 'sex': 'female'})
     state = {'patient': patient['id'], 'profile': profile, 'clinic': admin_me['clinic']['id'], 'templates': {}}
@@ -127,17 +164,10 @@ def fixtures(args):
 def doctor(args):
     state = json.loads(Path(args.state).read_text())
     admin = sign_in(args.base, args.admin_email, args.admin_password)
-    if admin.ok('GET', '/api/me').get('role') != 'administrator':
-        raise RuntimeError('Disposable administrator required')
-    status, _ = Client(args.base).call('POST', '/api/auth/sign-up/email',
-                                     {'name': 'Synthetic Prefill Doctor', 'email': args.email, 'password': args.password})
-    if status not in (200, 409):
-        raise RuntimeError(f'Synthetic doctor signup returned {status}')
-    users = admin.ok('GET', '/api/settings/users')['users']
-    profile = next(user['profileId'] for user in users if user['email'] == args.email)
-    if profile == state['profile']:
-        raise RuntimeError('Use a separate email for the synthetic doctor account')
-    admin.ok('POST', '/api/settings/users/role', {'profileId': profile, 'role': 'doctor'})
+    admin_me = admin.ok('GET', '/api/me')
+    if admin_me.get('role') != 'administrator' or admin_me['clinic']['id'] != state['clinic']:
+        raise RuntimeError('Disposable administrator for the fixture clinic required')
+    profile = provision_staff(args, admin, admin_me, 'Synthetic Prefill Doctor', 'doctor', exclude=state['profile'])
     state['doctor'] = {'profile': profile, 'email': args.email}
     save(Path(args.state), state)
     return {'ok': True, **state['doctor']}

@@ -17,6 +17,8 @@ mod practice_membership_tests;
 mod prescription_authorization_tests;
 #[cfg(all(test, feature = "desktop"))]
 mod prescription_cache_authorization_tests;
+#[cfg(all(test, feature = "server"))]
+mod registration_flow_tests;
 
 #[cfg(feature = "server")]
 mod assets;
@@ -55,6 +57,7 @@ mod update;
 mod verify_server;
 use crate::footer::{Footer, FooterSurface};
 use crate::navbar::Navbar;
+use crate::ui::registration::RegistrationForm;
 use crate::ui::{
     device_name_label, format_date, format_timestamp, last_seen_label, optional_date,
     platform_label, prescription_status_label, role_label, sex_label, template_owner_label,
@@ -86,6 +89,8 @@ enum Route {
     Home {},
     #[route("/login")]
     AuthPage {},
+    #[route("/portal")]
+    Portal {},
     #[route("/dashboard")]
     Dashboard {},
     #[route("/patients")]
@@ -195,6 +200,10 @@ fn persist_local_session(token: Option<&str>, value: &Value, profile: Option<&Me
         return;
     }
     let Some(token) = token else { return };
+    if !profile.is_some_and(|profile| !profile.is_patient()) {
+        desktop_local::clear_local_session();
+        return;
+    }
     let Some((expires_at, assurance)) = value["session"]["expiresAt"]
         .as_str()
         .zip(value["session"]["assurance"].as_str())
@@ -217,12 +226,13 @@ fn persist_local_session(token: Option<&str>, value: &Value, profile: Option<&Me
 fn restore_local_session() -> Option<(SessionUser, Option<Me>)> {
     let stored = desktop_local::load_local_session()?;
     let user = auth::parse_session_user(&stored.user)?;
-    let profile: Option<Me> = stored
-        .profile
-        .as_ref()
-        .and_then(|value| serde_json::from_value(value.clone()).ok());
+    let profile: Me = stored.profile.and_then(|value| serde_json::from_value(value).ok())?;
+    if profile.is_patient() {
+        desktop_local::clear_local_session();
+        return None;
+    }
     http::set_session_token(Some(stored.token));
-    Some((user, profile))
+    Some((user, Some(profile)))
 }
 #[cfg(feature = "desktop")]
 fn refresh_local_profile(user: &SessionUser, profile: Option<&Me>) {
@@ -282,11 +292,16 @@ async fn probe_sync_status() -> SyncStatus {
         #[cfg(feature = "desktop")]
         drain_outbox().await;
     }
-    SyncStatus {
-        online,
-        pending: local_pending_count(),
-        failed: local_failed_count(),
-    }
+    sync_status(online)
+}
+
+fn sync_status(online: bool) -> SyncStatus {
+    let (pending, failed) = if http::practice().is_some() {
+        (local_pending_count(), local_failed_count())
+    } else {
+        (0, 0)
+    };
+    SyncStatus { online, pending, failed }
 }
 
 #[cfg(feature = "desktop")]
@@ -654,8 +669,8 @@ fn finish_prescription_replay(
             true
         }
         Err(http::RequestError::DraftConflict { .. }) => false,
-        Err(http::RequestError::Response(error)) => {
-            let _ = desktop_local::mark_outbox_failed(conn, id, &error);
+        Err(error) => {
+            let _ = desktop_local::mark_outbox_failed(conn, id, error.message());
             false
         }
     }
@@ -885,6 +900,9 @@ async fn refresh_sync_cache(cursor: i64) {
 
 #[cfg(feature = "desktop")]
 async fn poll_sync_state() {
+    if http::practice().is_none() {
+        return;
+    }
     let cursor = sync_cursor();
     if let Ok(state) = api::fetch_sync_state(cursor).await {
         refresh_sync_cache(state.cursor).await;
@@ -932,9 +950,11 @@ fn start_sync_loop() {
     }
     spawn(async move {
         loop {
-            drain_outbox().await;
-            poll_sync_state().await;
-            let _ = run_sse_once().await;
+            if http::practice().is_some() {
+                drain_outbox().await;
+                poll_sync_state().await;
+                let _ = run_sse_once().await;
+            }
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         }
     });
@@ -1551,7 +1571,7 @@ fn App() -> Element {
 
     use_effect(move || {
         if let Some(profile) = actor.read().as_ref() {
-            if sync.peek().online && profile.clinic.is_some() {
+            if !profile.is_patient() && sync.peek().online && profile.clinic.is_some() {
                 populate_local_cache(profile);
             }
         }
@@ -1571,11 +1591,7 @@ fn App() -> Element {
             let offline = matches!(&live, Err(http::RequestError::Network(_)));
             let (session, profile) = match live {
                 Ok(Some((value, user))) => {
-                    let profile = api::fetch_me().await.ok();
-                    http::set_practice(profile.as_ref());
-                    if http::practice().is_some() {
-                        let _ = api::register_current_device().await;
-                    }
+                    let profile = load_client_profile().await;
                     #[cfg(feature = "desktop")]
                     persist_local_session(token.as_deref(), &value, profile.as_ref());
                     #[cfg(not(feature = "desktop"))]
@@ -1601,7 +1617,7 @@ fn App() -> Element {
                 }
             };
             let status = if offline {
-                SyncStatus { online: false, pending: local_pending_count(), failed: local_failed_count() }
+                sync_status(false)
             } else {
                 probe_sync_status().await
             };
@@ -1650,7 +1666,7 @@ fn App() -> Element {
                     true
                 }
             };
-            let status = SyncStatus { online, pending: local_pending_count(), failed: local_failed_count() };
+            let status = sync_status(online);
             if *sync.peek() != status {
                 sync.set(status);
             }
@@ -1909,6 +1925,25 @@ fn DevUi() -> Element {
     return rsx! { div { class: "ui-card", "Esta vista solo existe en compilaciones de desarrollo." } };
 }
 
+fn account_landing(profile: &Me) -> Route {
+    if profile.is_patient() {
+        Route::Portal {}
+    } else if profile.needs_onboarding() {
+        Route::AuthPage {}
+    } else {
+        Route::Dashboard {}
+    }
+}
+
+async fn load_client_profile() -> Option<Me> {
+    let profile = api::fetch_me().await.ok();
+    http::set_practice(profile.as_ref());
+    if http::practice().is_some() {
+        let _ = api::register_current_device().await;
+    }
+    profile
+}
+
 #[component]
 fn AuthPage() -> Element {
     let mut user = use_context::<Signal<Option<SessionUser>>>();
@@ -1916,7 +1951,9 @@ fn AuthPage() -> Element {
     let mut checked = use_context::<Signal<bool>>();
     let navigator = use_navigator();
     let mut sign_up_mode = use_signal(|| false);
-    let mut name = use_signal(String::new);
+    let mut registration_mfa = use_signal(|| false);
+    let mut configure_mfa = use_signal(|| false);
+    let mut registration_back = use_signal(|| false);
     let mut email = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut error = use_signal(String::new);
@@ -1928,12 +1965,55 @@ fn AuthPage() -> Element {
     let mut recovery_mode = use_signal(|| false);
     let mut recovery_code = use_signal(String::new);
     let current = user();
+    let profile = actor();
+    let onboarding = profile.as_ref().is_some_and(Me::needs_onboarding);
 
-    if !checked() {
+    if !checked() || submitting() && (sign_up_mode() || onboarding) {
         return rsx! {
             PageShell { id: "auth-page".to_owned(), LoadingState {} }
         };
     }
+
+    let apply_session = move |value: Value, registration: bool| async move {
+        #[cfg(feature = "desktop")]
+        let token = http::current_session_token();
+        let Some(session) = auth::parse_session_user(&value) else {
+            submitting.set(false);
+            sign_up_mode.set(false);
+            error.set("No se pudo iniciar la sesión.".to_owned());
+            return;
+        };
+        let profile = load_client_profile().await;
+        #[cfg(feature = "desktop")]
+        if registration && profile.as_ref().is_some_and(|profile| !profile.is_patient()) {
+            if let Ok(live) = auth::fetch_session().await {
+                persist_local_session(token.as_deref(), &live, profile.as_ref());
+            }
+        } else {
+            persist_local_session(token.as_deref(), &value, profile.as_ref());
+        }
+        let destination = profile.as_ref().map(account_landing);
+        let codes = auth::recovery_codes(&value);
+        let offer_mfa = registration && value["mfa_enrollment_optional"].as_bool() == Some(true);
+
+        password.write().clear();
+        sign_up_mode.set(false);
+        registration_mfa.set(offer_mfa);
+        actor.set(profile);
+        user.set(Some(session));
+        checked.set(true);
+        submitting.set(false);
+        if !codes.is_empty() {
+            recovery_codes.set(codes);
+            mfa_ticket.write().clear();
+            return;
+        }
+        if !offer_mfa {
+            if let Some(destination) = destination {
+                navigator.push(destination);
+            }
+        }
+    };
 
     if !recovery_codes().is_empty() {
         return rsx! {
@@ -1955,8 +2035,10 @@ fn AuthPage() -> Element {
                                 Button {
                                     variant: ButtonVariant::Primary,
                                     onclick: move |_| {
-                                        recovery_codes.set(Vec::new());
-                                        navigator.push(Route::Dashboard {});
+                                        recovery_codes.write().clear();
+                                        if let Some(profile) = actor.peek().as_ref() {
+                                            navigator.push(account_landing(profile));
+                                        }
                                     },
                                     "He guardado mis códigos"
                                 }
@@ -1965,6 +2047,62 @@ fn AuthPage() -> Element {
                     }
                 }
                 Footer { surface: FooterSurface::Auth }
+            }
+        };
+    }
+
+    if registration_mfa() {
+        if let Some(profile) = profile.as_ref() {
+            let landing = account_landing(profile);
+            let finish = move |_| {
+                registration_mfa.set(false);
+                configure_mfa.set(false);
+                navigator.push(landing.clone());
+            };
+            return rsx! {
+                PageShell { id: "auth-page".to_owned(),
+                    div { id: "account-security", class: "ui-auth-shell ui-stack",
+                        if configure_mfa() {
+                            PageHeader { title: "Seguridad".to_owned(), subtitle: None, focus: true }
+                            MfaSettings { on_continue: finish.clone() }
+                        } else {
+                            PageHeader { title: "Protege tu cuenta".to_owned(), subtitle: None, focus: true }
+                            Card {
+                                div { class: "ui-stack",
+                                    HintText { text: "La verificación en dos pasos es opcional.".to_owned() }
+                                    ActionRow {
+                                        Button {
+                                            onclick: move |_| configure_mfa.set(true),
+                                            "Activar verificación en dos pasos"
+                                        }
+                                        Button { variant: ButtonVariant::Secondary, onclick: finish, "Ahora no" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+        }
+    }
+
+    if onboarding || sign_up_mode() && current.is_none() {
+        return rsx! {
+            PageShell { id: "auth-page".to_owned(),
+                RegistrationForm {
+                    onboarding,
+                    on_back: move |_| {
+                        registration_back.set(true);
+                        sign_up_mode.set(false);
+                    },
+                    on_registered: move |value| {
+                        submitting.set(true);
+                        spawn(apply_session(value, true));
+                    },
+                }
+                if current.is_none() {
+                    Footer { surface: FooterSurface::Auth }
+                }
             }
         };
     }
@@ -1979,12 +2117,42 @@ fn AuthPage() -> Element {
                             DetailItem { label: "Nombre".to_owned(), "{session.name}" }
                             DetailItem { label: "Correo".to_owned(), "{session.email}" }
                         }
+                        if !error().is_empty() {
+                            ErrorText { text: error() }
+                        }
                         ActionRow {
-                            ButtonLink {
-                                to: Route::Dashboard {},
-                                variant: ButtonVariant::Secondary,
-                                active_class: None,
-                                "Panel"
+                            if let Some(profile) = profile.as_ref() {
+                                ButtonLink {
+                                    to: account_landing(profile),
+                                    variant: ButtonVariant::Secondary,
+                                    active_class: None,
+                                    if profile.is_patient() { "Portal del paciente" } else { "Panel" }
+                                }
+                            } else {
+                                Button {
+                                    variant: ButtonVariant::Secondary,
+                                    loading: submitting(),
+                                    onclick: move |_| {
+                                        if submitting() {
+                                            return;
+                                        }
+                                        submitting.set(true);
+                                        error.write().clear();
+                                        spawn(async move {
+                                            let profile = load_client_profile().await;
+                                            #[cfg(feature = "desktop")]
+                                            if let Ok(live) = auth::fetch_session().await {
+                                                persist_local_session(http::current_session_token().as_deref(), &live, profile.as_ref());
+                                            }
+                                            if profile.is_none() {
+                                                error.set("No se pudo cargar tu cuenta. Inténtalo de nuevo.".to_owned());
+                                            }
+                                            actor.set(profile);
+                                            submitting.set(false);
+                                        });
+                                    },
+                                    "Cargar mi cuenta"
+                                }
                             }
                             Button {
                                 variant: ButtonVariant::Ghost,
@@ -2006,62 +2174,30 @@ fn AuthPage() -> Element {
         };
     }
 
-    let apply_session = move |value: Value| async move {
-        #[cfg(feature = "desktop")]
-        let token = http::current_session_token();
-        let codes = auth::recovery_codes(&value);
-        let session = auth::parse_session_user(&value);
-        let profile = match session {
-            Some(_) => api::fetch_me().await.ok(),
-            None => None,
-        };
-        http::set_practice(profile.as_ref());
-        if http::practice().is_some() {
-            let _ = api::register_current_device().await;
-        }
-        #[cfg(feature = "desktop")]
-        if session.is_some() {
-            persist_local_session(token.as_deref(), &value, profile.as_ref());
-        }
-        actor.set(profile);
-        user.set(session.clone());
-        checked.set(true);
-        submitting.set(false);
-        if session.is_none() {
-            error.set("No se pudo iniciar la sesión.".to_string());
-            return;
-        }
-        if !codes.is_empty() {
-            recovery_codes.set(codes);
-            mfa_ticket.set(String::new());
-            return;
-        }
-        navigator.push(Route::Dashboard {});
-    };
-
-    let submit = move |_| {
+    let submit = move |event: FormEvent| {
+        event.prevent_default();
         if submitting() {
             return;
         }
-        let name_value = name().trim().to_string();
-        let email_value = email().trim().to_string();
-        let password_value = password();
-        if email_value.is_empty()
-            || password_value.is_empty()
-            || (sign_up_mode() && name_value.is_empty())
-        {
+        let mut email_value = String::new();
+        let mut password_value = String::new();
+        for (name, value) in event.values() {
+            if let dioxus::html::FormValue::Text(value) = value {
+                match name.as_str() {
+                    "email" => email_value = value.trim().to_owned(),
+                    "password" => password_value = value,
+                    _ => (),
+                }
+            }
+        }
+        if email_value.is_empty() || password_value.is_empty() {
             error.set("Completa todos los campos.".to_string());
             return;
         }
         error.set(String::new());
         submitting.set(true);
         spawn(async move {
-            let result = if sign_up_mode() {
-                auth::sign_up(&name_value, &email_value, &password_value).await
-            } else {
-                auth::sign_in(&email_value, &password_value).await
-            };
-            match result {
+            match auth::sign_in(&email_value, &password_value).await {
                 Ok(value) => {
                     if auth::is_mfa_required(&value) {
                         if let Some(ticket) = auth::mfa_ticket(&value) {
@@ -2071,7 +2207,7 @@ fn AuthPage() -> Element {
                         submitting.set(false);
                         return;
                     }
-                    apply_session(value).await;
+                    apply_session(value, false).await;
                 }
                 Err(message) => {
                     submitting.set(false);
@@ -2096,7 +2232,7 @@ fn AuthPage() -> Element {
         spawn(async move {
             match auth::verify_mfa(&ticket, &code).await {
                 Ok(value) => {
-                    apply_session(value).await;
+                    apply_session(value, false).await;
                 }
                 Err(message) => {
                     submitting.set(false);
@@ -2139,27 +2275,31 @@ fn AuthPage() -> Element {
         });
     };
 
-    let password_autocomplete = if sign_up_mode() {
-        "new-password"
+    let challenge = !mfa_ticket.read().is_empty();
+    let (heading_key, heading) = if recovery_mode() {
+        ("recovery", "Recupera tu cuenta")
+    } else if challenge {
+        ("challenge", "Verifica tu inicio de sesión")
     } else {
-        "current-password"
+        ("login", "Bienvenido de nuevo")
     };
-
     rsx! {
         PageShell { id: "auth-page".to_owned(),
             div { class: "ui-auth-shell",
                 div { class: "ui-auth-head",
-                    h1 { class: "ui-auth-title",
-                        if recovery_mode() {
-                            "Recupera tu cuenta"
-                        } else if sign_up_mode() {
-                            "Crea tu cuenta"
-                        } else {
-                            "Bienvenido de nuevo"
-                        }
+                    h1 {
+                        key: "{heading_key}",
+                        class: "ui-auth-title",
+                        tabindex: "-1",
+                        onmounted: move |event| async move {
+                            if heading_key != "login" {
+                                let _ = event.set_focus(true).await;
+                            }
+                        },
+                        "{heading}"
                     }
                 }
-                if !mfa_ticket().is_empty() {
+                if challenge {
                     Card {
                         FormGrid { columns: FormColumns::One,
                             TextField {
@@ -2276,51 +2416,31 @@ fn AuthPage() -> Element {
                         Button {
                             variant: ButtonVariant::Ghost,
                             disabled: submitting(),
-                            extra_class: (if sign_up_mode() { "" } else { "is-active" }).to_owned(),
-                            onclick: move |_| {
-                                sign_up_mode.set(false);
-                                error.set(String::new());
-                            },
+                            extra_class: "is-active".to_owned(),
                             "Iniciar sesión"
                         }
                         Button {
                             variant: ButtonVariant::Ghost,
                             disabled: submitting(),
-                            extra_class: (if sign_up_mode() { "is-active" } else { "" }).to_owned(),
+                            focus: registration_back(),
                             onclick: move |_| {
+                                registration_back.set(false);
                                 sign_up_mode.set(true);
-                                error.set(String::new());
+                                password.write().clear();
+                                error.write().clear();
                             },
                             "Crear cuenta"
                         }
                     }
                     Card {
+                        form { class: "ui-stack", novalidate: true, onsubmit: submit,
                         FormGrid { columns: FormColumns::One,
-                            if sign_up_mode() {
-                                TextField {
-                                    label: "Nombre".to_owned(),
-                                    value: name(),
-                                    oninput: move |next| name.set(next),
-                                    placeholder: String::new(),
-                                    hint: None,
-                                    error: None,
-                                    autocomplete: "name".to_owned(),
-                                    spellcheck: true,
-                                    required: false,
-                                    disabled: false,
-                                    readonly: false,
-                                    min: None,
-                                    max: None,
-                                    step: None,
-                                    wide: true,
-                                    hide_label: false,
-                                }
-                            }
                             TextField {
                                 label: "Correo".to_owned(),
                                 value: email(),
                                 oninput: move |next| email.set(next),
                                 input_type: "email".to_owned(),
+                                name: "email".to_owned(),
                                 placeholder: String::new(),
                                 hint: None,
                                 error: None,
@@ -2340,10 +2460,11 @@ fn AuthPage() -> Element {
                                 value: password(),
                                 oninput: move |next| password.set(next),
                                 input_type: "password".to_owned(),
+                                name: "password".to_owned(),
                                 placeholder: String::new(),
                                 hint: None,
                                 error: None,
-                                autocomplete: password_autocomplete.to_owned(),
+                                autocomplete: "current-password".to_owned(),
                                 spellcheck: false,
                                 required: false,
                                 disabled: false,
@@ -2363,31 +2484,53 @@ fn AuthPage() -> Element {
                                 variant: ButtonVariant::Primary,
                                 disabled: submitting(),
                                 loading: submitting(),
-                                onclick: submit,
+                                button_type: "submit".to_owned(),
                                 if submitting() {
                                     "Procesando..."
-                                } else if sign_up_mode() {
-                                    "Crear cuenta"
                                 } else {
                                     "Iniciar sesión"
                                 }
                             }
-                            if !sign_up_mode() {
-                                Button {
-                                    variant: ButtonVariant::Ghost,
-                                    disabled: submitting(),
-                                    onclick: move |_| {
-                                        recovery_mode.set(true);
-                                        error.set(String::new());
-                                    },
-                                    "¿Perdiste tu autenticador?"
-                                }
+                            Button {
+                                variant: ButtonVariant::Ghost,
+                                disabled: submitting(),
+                                onclick: move |_| {
+                                    recovery_mode.set(true);
+                                    error.set(String::new());
+                                },
+                                "¿Perdiste tu autenticador?"
                             }
+                        }
                         }
                     }
                 }
             }
             Footer { surface: FooterSurface::Auth }
+        }
+    }
+}
+
+#[component]
+fn Portal() -> Element {
+    let actor = use_context::<Signal<Option<Me>>>();
+    let checked = use_context::<Signal<bool>>();
+    let sync = use_context::<Signal<SyncStatus>>();
+    if !checked() || !actor.read().as_ref().is_some_and(Me::is_patient) {
+        return rsx! {
+            PageShell { id: "patient-portal".to_owned(), LoadingState {} }
+        };
+    }
+
+    rsx! {
+        PageShell { id: "patient-portal".to_owned(),
+            div { class: "ui-portal-shell ui-stack",
+                PageHeader { title: "Portal del paciente".to_owned(), subtitle: None, focus: true }
+                if sync().online {
+                    AccountSecurity {}
+                } else {
+                    HintText { text: "Necesitas conexión a internet para continuar.".to_owned() }
+                }
+            }
         }
     }
 }
@@ -3467,8 +3610,6 @@ fn SettingsUsers() -> Element {
 fn SettingsProfile() -> Element {
     let mut actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
-    let sync = use_context::<Signal<SyncStatus>>();
-    let online = use_memo(move || sync().online);
     let navigator = use_navigator();
     let mut initialized = use_signal(|| false);
     let mut display_name = use_signal(String::new);
@@ -3479,20 +3620,7 @@ fn SettingsProfile() -> Element {
     let mut email = use_signal(String::new);
     let mut message = use_signal(String::new);
     let mut saving = use_signal(|| false);
-    let mut mfa_enabled = use_signal(|| None::<bool>);
-    let mut mfa_password = use_signal(String::new);
-    let mut mfa_setup = use_signal(|| None::<(String, String)>);
-    let mut mfa_code = use_signal(String::new);
-    let mut mfa_message = use_signal(String::new);
-    let mut mfa_codes = use_signal(Vec::<String>::new);
-    let mut current_password = use_signal(String::new);
-    let mut new_password = use_signal(String::new);
-    let mut password_message = use_signal(String::new);
-    let mut mfa_busy = use_signal(|| false);
-    let mut password_busy = use_signal(|| false);
     let mut message_error = use_signal(|| false);
-    let mut mfa_message_error = use_signal(|| false);
-    let mut password_message_error = use_signal(|| false);
 
     use_effect(move || {
         if initialized() {
@@ -3514,21 +3642,6 @@ fn SettingsProfile() -> Element {
             email.set(doctor.email.unwrap_or_default());
         }
         initialized.set(true);
-    });
-
-    use_effect(move || {
-        if online() && initialized() {
-            spawn(async move {
-                match auth::mfa_status().await {
-                    Ok(enabled) => mfa_enabled.set(Some(enabled)),
-                    Err(error) => {
-                        mfa_enabled.set(None);
-                        mfa_message.set(error);
-                        mfa_message_error.set(true);
-                    }
-                }
-            });
-        }
     });
 
     let current = actor();
@@ -3643,7 +3756,57 @@ fn SettingsProfile() -> Element {
                     }
                 }
             }
-            div { class: "ui-columns",
+            AccountSecurity {}
+        }
+    }
+}
+
+#[component]
+fn AccountSecurity() -> Element {
+    rsx! {
+        div { class: "ui-columns",
+            MfaSettings {}
+            PasswordSettings {}
+        }
+    }
+}
+
+#[component]
+fn MfaSettings(#[props(default)] on_continue: Option<EventHandler<MouseEvent>>) -> Element {
+    #[cfg(feature = "desktop")]
+    let actor = use_context::<Signal<Option<Me>>>();
+    let sync = use_context::<Signal<SyncStatus>>();
+    let online = use_memo(move || sync().online);
+    let mut mfa_enabled = use_signal(|| None::<bool>);
+    let mut mfa_password = use_signal(String::new);
+    let mut mfa_setup = use_signal(|| None::<(String, String)>);
+    let mut mfa_code = use_signal(String::new);
+    let mut mfa_message = use_signal(String::new);
+    let mut mfa_codes = use_signal(Vec::<String>::new);
+    let mut mfa_busy = use_signal(|| false);
+    let mut mfa_message_error = use_signal(|| false);
+
+    use_effect(move || {
+        if online() {
+            spawn(async move {
+                match auth::mfa_status().await {
+                    Ok(enabled) => {
+                        mfa_enabled.set(Some(enabled));
+                        mfa_message.write().clear();
+                    }
+                    Err(error) => {
+                        mfa_enabled.set(None);
+                        mfa_message.set(error);
+                        mfa_message_error.set(true);
+                    }
+                }
+            });
+        } else {
+            mfa_enabled.set(None);
+        }
+    });
+
+    rsx! {
                 SectionCard { title: "Verificación en dos pasos".to_owned(), description: None,
                     if !online() {
                         HintText { text: "Conéctate a internet para consultar o cambiar la verificación en dos pasos.".to_owned() }
@@ -3768,6 +3931,8 @@ fn SettingsProfile() -> Element {
                                 "Configurar verificación en dos pasos"
                             }
                         }
+                    } else if mfa_message().is_empty() {
+                        LoadingState {}
                     }
                     if !mfa_codes().is_empty() {
                         HintText { text: "Los códigos se muestran una sola vez. Guárdalos sin conexión y no los compartas.".to_owned() }
@@ -3791,7 +3956,30 @@ fn SettingsProfile() -> Element {
                             HintText { text: mfa_message() }
                         }
                     }
+                    if let Some(on_continue) = on_continue {
+                        if !mfa_busy() && mfa_setup.read().is_none() && mfa_codes.read().is_empty() {
+                            ActionRow {
+                                Button { variant: ButtonVariant::Secondary, onclick: on_continue, "Continuar" }
+                            }
+                        }
+                    }
                 }
+    }
+}
+
+#[component]
+fn PasswordSettings() -> Element {
+    #[cfg(feature = "desktop")]
+    let actor = use_context::<Signal<Option<Me>>>();
+    let sync = use_context::<Signal<SyncStatus>>();
+    let online = sync().online;
+    let mut current_password = use_signal(String::new);
+    let mut new_password = use_signal(String::new);
+    let mut password_message = use_signal(String::new);
+    let mut password_busy = use_signal(|| false);
+    let mut password_message_error = use_signal(|| false);
+
+    rsx! {
                 SectionCard { title: "Cambiar contraseña".to_owned(), description: None,
                     HintText { text: "Al cambiarla se invalidan las demás sesiones.".to_owned() }
                     FormGrid { columns: FormColumns::Two,
@@ -3801,6 +3989,7 @@ fn SettingsProfile() -> Element {
                             oninput: move |next| current_password.set(next),
                             input_type: "password".to_owned(),
                             autocomplete: "current-password".to_owned(),
+                            disabled: !online,
                         }
                         TextField {
                             label: "Nueva contraseña".to_owned(),
@@ -3808,12 +3997,13 @@ fn SettingsProfile() -> Element {
                             oninput: move |next| new_password.set(next),
                             input_type: "password".to_owned(),
                             autocomplete: "new-password".to_owned(),
+                            disabled: !online,
                         }
                     }
                     ActionRow {
                         Button {
                             variant: ButtonVariant::Secondary,
-                            disabled: current_password().is_empty() || new_password().is_empty() || password_busy(),
+                            disabled: !online || current_password().is_empty() || new_password().is_empty() || password_busy(),
                             onclick: move |_| {
                                 if current_password().is_empty() || new_password().is_empty() || password_busy() {
                                     return;
@@ -3850,8 +4040,6 @@ fn SettingsProfile() -> Element {
                         }
                     }
                 }
-            }
-        }
     }
 }
 
@@ -5433,6 +5621,7 @@ fn TemplateNew() -> Element {
     let navigator = use_navigator();
     let mut name = use_signal(String::new);
     let mut preset = use_signal(|| "blank".to_owned());
+    let mut solo_owner_type = use_signal(|| "clinic");
     let mut message = use_signal(String::new);
     let mut saving = use_signal(|| false);
 
@@ -5477,10 +5666,12 @@ fn TemplateNew() -> Element {
             }
         };
     }
-    let owner = if profile.is_administrator() {
-        "Maestra de la clínica"
+    let owner_type = if profile.solo_owner {
+        solo_owner_type()
+    } else if profile.is_administrator() {
+        "clinic"
     } else {
-        "Plantilla del médico"
+        "doctor"
     };
 
     rsx! {
@@ -5528,8 +5719,21 @@ fn TemplateNew() -> Element {
                         option { value: "blank", "En blanco (una columna)" }
                         option { value: "hvq", "HVQ — Recetario ambulatorio (2 paneles)" }
                     }
+                    if profile.solo_owner {
+                        SelectField {
+                            label: "Propietario de la plantilla".to_owned(),
+                            value: owner_type.to_owned(),
+                            onchange: move |value: String| solo_owner_type.set(if value == "clinic" { "clinic" } else { "doctor" }),
+                            option { value: "clinic", "Maestra de la clínica" }
+                            option { value: "doctor", "Plantilla del médico" }
+                        }
+                    }
                 }
-                HintText { text: format!("Tipo: {owner}") }
+                if !profile.solo_owner {
+                    HintText {
+                        text: if owner_type == "clinic" { "Tipo: Maestra de la clínica".to_owned() } else { "Tipo: Plantilla del médico".to_owned() },
+                    }
+                }
             }
             if !message().is_empty() {
                 ErrorText { text: message() }
@@ -5548,11 +5752,6 @@ fn TemplateNew() -> Element {
                             message.set("Escribe el nombre de la plantilla.".to_owned());
                             return;
                         }
-                        let owner_type = if profile.is_administrator() {
-                            "clinic"
-                        } else {
-                            "doctor"
-                        };
                         saving.set(true);
                         let profile = profile.clone();
                         message.set(String::new());

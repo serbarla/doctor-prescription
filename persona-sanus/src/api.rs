@@ -41,6 +41,14 @@ pub struct Practice {
     pub name: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountKind {
+    Patient,
+    SoloDoctor,
+    Clinic,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Me {
@@ -50,11 +58,23 @@ pub struct Me {
     pub clinic: Option<ClinicSummary>,
     pub role: Option<String>,
     pub doctor: Option<DoctorSummary>,
+    #[serde(default)]
+    pub account_kind: Option<AccountKind>,
+    #[serde(default)]
+    pub solo_owner: bool,
 }
 
 impl Me {
+    pub fn is_patient(&self) -> bool {
+        self.account_kind == Some(AccountKind::Patient)
+    }
+
+    pub fn needs_onboarding(&self) -> bool {
+        self.account_kind.is_none() && self.role.is_none() && self.practices.is_empty()
+    }
+
     pub fn is_administrator(&self) -> bool {
-        self.role.as_deref() == Some("administrator")
+        self.solo_owner || self.role.as_deref() == Some("administrator")
     }
 
     pub fn is_doctor(&self) -> bool {

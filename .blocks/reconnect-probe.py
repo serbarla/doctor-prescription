@@ -298,8 +298,9 @@ def probe(port, password, binary, server_binary, data_dir, timeout):
         )
         me = probe_mod.provision_prescription_doctor(
             base, password, doctor_email, admin_jar, doctor_jar, checks,
+            db_path=database_url,
         )
-        if not all(checks[key] for key in ("signup_admin", "doctor_signup", "assign_doctor", "doctor_me")):
+        if not all(checks[key] for key in ("signup_admin", "doctor_signin", "assign_doctor", "doctor_me")):
             checks["seed"] = checks["gui_window"] = checks["drain"] = False
             return {"ok": False, "checks": checks, "error": "account provisioning failed", **verdict_extra}
 

@@ -993,6 +993,8 @@ fn online_first_prescriptions_draft_preview_obeys_identity_changes() {
         practices: Vec::new(),
         role: Some("doctor".into()),
         doctor: None,
+        account_kind: None,
+        solo_owner: false,
     };
     let preview = crate::build_local_preview(&mut conn, "draft", &profile)
         .unwrap()

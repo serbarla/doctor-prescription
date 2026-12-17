@@ -539,6 +539,8 @@ fn me_json(actor: &ActorContext) -> Value {
         "clinic": clinic_json(actor),
         "role": actor.role().map(Role::as_str),
         "doctor": doctor_json(actor),
+        "accountKind": actor.profile.account_kind,
+        "soloOwner": actor.is_solo_owner(),
     })
 }
 

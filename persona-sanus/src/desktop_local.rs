@@ -1160,7 +1160,8 @@ fn local_identity(conn: &mut SqliteConnection) -> Result<Option<Value>, String> 
 
 fn valid_session_profile(profile: &Value) -> bool {
     let clinic = profile.pointer("/clinic/id").and_then(Value::as_str);
-    clinic.is_some_and(|id| !id.is_empty())
+    profile["accountKind"].as_str() != Some("patient")
+        && clinic.is_some_and(|id| !id.is_empty())
         && profile
             .pointer("/profile/id")
             .and_then(Value::as_str)
@@ -1643,6 +1644,7 @@ struct DraftScope {
     clinic_id: String,
     role: String,
     doctor_id: String,
+    solo_owner: bool,
 }
 
 fn active_scope(conn: &mut SqliteConnection) -> Result<Option<DraftScope>, String> {
@@ -1651,6 +1653,7 @@ fn active_scope(conn: &mut SqliteConnection) -> Result<Option<DraftScope>, Strin
         clinic_id: identity["clinic"]["id"].as_str().unwrap_or_default().to_owned(),
         role: identity["role"].as_str().unwrap_or_default().to_owned(),
         doctor_id: identity["doctor"]["id"].as_str().unwrap_or_default().to_owned(),
+        solo_owner: identity["soloOwner"].as_bool() == Some(true),
     }))
 }
 
@@ -1663,7 +1666,7 @@ fn draft_owner_allowed(scope: &DraftScope, owner_type: &str, owner_id: &str) -> 
         "doctor" => {
             scope.role == "doctor" && !scope.doctor_id.is_empty() && scope.doctor_id == owner_id
         }
-        "clinic" => scope.role == "administrator" && scope.clinic_id == owner_id,
+        "clinic" => (scope.role == "administrator" || scope.solo_owner) && scope.clinic_id == owner_id,
         _ => false,
     }
 }
@@ -4697,6 +4700,8 @@ mod draft_conflict_tests {
                 clinic: None,
                 role: Some("doctor".into()),
                 doctor: None,
+                account_kind: None,
+                solo_owner: false,
             };
             let preview = crate::build_local_preview(&mut conn, "draft", &profile)
                 .unwrap()

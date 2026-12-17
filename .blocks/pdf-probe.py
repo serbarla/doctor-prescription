@@ -17,6 +17,7 @@
 # hvq = { type = "bool", default = false, help = "HVQ mode: compose persona-probe --flow hvq and assert landscape MediaBox plus HVQ text" }
 # qr-attempts = { type = "int", default = 10, min = 1, max = 10, help = "maximum QR version tested by the independent decoder" }
 # logo-replacement-mfa = { type = "str", help = "check pinned logo replacement on a disposable loopback stack; path to that fixture's private MFA state file" }
+# db = { type = "path", default = "", help = "disposable server SQLite file for same-practice staff fixtures; defaults to DATABASE_URL" }
 #
 # [provenance]
 # created = "2026-11-12"
@@ -54,7 +55,7 @@ M_BLOCKS = {
 }
 
 
-def _persona_probe_cmd(base, password, flow):
+def _persona_probe_cmd(base, password, flow, db_path):
     import shutil
 
     cmd = [
@@ -66,11 +67,14 @@ def _persona_probe_cmd(base, password, flow):
             "python3", ".blocks/persona-probe.py",
             "--base", base, "--password", password, "--flow", flow,
         ]
+    if db_path:
+        cmd.extend(["--db", db_path])
     return cmd
 
-def run_probe(base, password):
+
+def run_probe(base, password, db_path):
     """Run persona-probe --flow rx and return its verdict dict."""
-    cmd = _persona_probe_cmd(base, password, "rx")
+    cmd = _persona_probe_cmd(base, password, "rx", db_path)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired):
@@ -669,9 +673,9 @@ def open_json(base, path, jar):
         return status, {}
 
 
-def run_probe_hvq(base, password):
+def run_probe_hvq(base, password, db_path):
     """Run persona-probe --flow hvq and return its verdict dict."""
-    cmd = _persona_probe_cmd(base, password, "hvq")
+    cmd = _persona_probe_cmd(base, password, "hvq", db_path)
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
     except (OSError, subprocess.TimeoutExpired):
@@ -682,7 +686,7 @@ def run_probe_hvq(base, password):
         return {}
 
 
-def probe_logo_replacement(base, password, mfa_file, attempts):
+def probe_logo_replacement(base, password, mfa_file, attempts, db_path):
     if urllib.parse.urlsplit(base).hostname not in ("127.0.0.1", "::1", "localhost"):
         raise ValueError("logo replacement requires a disposable loopback stack")
     persona = load_probe("persona-probe")
@@ -693,10 +697,12 @@ def probe_logo_replacement(base, password, mfa_file, attempts):
     checks = {}
     if not persona.signup_or_signin(base, admin, "pdf-logo-admin@example.test", password, "Synthetic Logo Admin"):
         raise ValueError("synthetic administrator sign-in failed")
-    persona.provision_prescription_doctor(base, password, "pdf-logo-doctor@example.test", admin, doctor, checks)
+    persona.provision_prescription_doctor(
+        base, password, "pdf-logo-doctor@example.test", admin, doctor, checks, db_path=db_path
+    )
     run = uuid.uuid4().hex
     device_status, _ = persona.register_device(base, doctor, run, "Synthetic PDF probe")
-    if not checks.get("doctor_me") or device_status != 200:
+    if not all(checks.values()) or device_status != 200:
         raise ValueError("synthetic doctor or device setup failed")
 
     def send(path, jar, payload=None):
@@ -771,11 +777,11 @@ def probe_logo_replacement(base, password, mfa_file, attempts):
     return {"ok": True, "checks": checks} if all(checks.values()) else {"ok": False, "checks": checks, "error": "logo replacement checks failed"}
 
 
-def probe(base, email, password, attempts, hvq=False):
+def probe(base, email, password, attempts, hvq=False, db_path=""):
     """Run the PDF probe; return the verdict dict."""
     checks = {}
     run = run_probe_hvq if hvq else run_probe
-    verdict = run(base, password)
+    verdict = run(base, password, db_path)
     checks["fixture"] = bool(verdict.get("ok"))
     prescription_id = verdict.get("prescription_id")
     code = verdict.get("code")
@@ -881,14 +887,17 @@ def main():
     parser.add_argument("--qr-attempts", type=int, default=10)
     parser.add_argument("--hvq", action="store_true", default=False)
     parser.add_argument("--logo-replacement-mfa")
+    parser.add_argument("--db", default="")
     args = parser.parse_args()
     if args.logo_replacement_mfa:
-        return probe_logo_replacement(args.base.rstrip("/"), args.password, args.logo_replacement_mfa, args.qr_attempts)
+        return probe_logo_replacement(
+            args.base.rstrip("/"), args.password, args.logo_replacement_mfa, args.qr_attempts, args.db
+        )
     email = args.email or (
         "probe-hvq-doctor@example.com" if args.hvq else "probe-rx-doctor@example.com"
     )
     return probe(
-        args.base.rstrip("/"), email, args.password, args.qr_attempts, args.hvq
+        args.base.rstrip("/"), email, args.password, args.qr_attempts, args.hvq, args.db
     )
 
 

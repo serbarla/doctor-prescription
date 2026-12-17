@@ -207,6 +207,11 @@ pub struct Profile {
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
+    pub account_kind: Option<String>,
+    pub national_id: Option<String>,
+    pub birth_date: Option<String>,
+    pub phone: Option<String>,
+    pub identity_status: Option<String>,
 }
 
 #[derive(Debug, Insertable)]
@@ -238,6 +243,8 @@ pub struct Clinic {
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
+    pub legal_identifier: Option<String>,
+    pub identifier_status: Option<String>,
 }
 
 #[derive(Debug, Insertable)]
@@ -269,6 +276,13 @@ pub struct ClinicMember {
     pub updated_at: String,
     pub created_by: Option<String>,
     pub status: String,
+    pub solo_owner: bool,
+}
+
+impl ClinicMember {
+    pub fn can_administer(&self) -> bool {
+        self.role == "administrator" || self.solo_owner
+    }
 }
 
 #[derive(Debug, Insertable)]
@@ -296,6 +310,8 @@ pub struct Doctor {
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
+    pub license_status: Option<String>,
+    pub identity_status: Option<String>,
 }
 
 #[derive(Debug, Insertable)]
@@ -773,10 +789,6 @@ pub fn trim_clinic(
     })
 }
 
-pub fn count_clinics(connection: &mut SqliteConnection) -> QueryResult<i64> {
-    clinics::table.count().get_result(connection)
-}
-
 pub fn find_clinic_by_id(
     connection: &mut SqliteConnection,
     id: &str,
@@ -791,9 +803,14 @@ pub fn find_clinic_by_id(
 pub fn insert_clinic(
     connection: &mut SqliteConnection,
     clinic: &NewClinic<'_>,
+    legal_identifier: Option<&str>,
 ) -> QueryResult<usize> {
     diesel::insert_into(clinics::table)
-        .values(clinic)
+        .values((
+            clinic,
+            clinics::legal_identifier.eq(legal_identifier),
+            clinics::identifier_status.eq(legal_identifier.map(|_| "unverified")),
+        ))
         .execute(connection)
 }
 
@@ -825,6 +842,25 @@ pub fn insert_profile(
 ) -> QueryResult<usize> {
     diesel::insert_into(profiles::table)
         .values(profile)
+        .execute(connection)
+}
+
+pub fn set_account_kind(
+    connection: &mut SqliteConnection,
+    id: &str,
+    kind: &str,
+    patient_identity: Option<(&str, &str, &str)>,
+    at: &str,
+) -> QueryResult<usize> {
+    diesel::update(profiles::table.find(id))
+        .set((
+            profiles::account_kind.eq(kind),
+            profiles::national_id.eq(patient_identity.map(|(id, _, _)| id)),
+            profiles::birth_date.eq(patient_identity.map(|(_, date, _)| date)),
+            profiles::phone.eq(patient_identity.map(|(_, _, phone)| phone)),
+            profiles::identity_status.eq(patient_identity.map(|_| "unverified")),
+            profiles::updated_at.eq(at),
+        ))
         .execute(connection)
 }
 
@@ -911,6 +947,13 @@ pub fn membership_for_admin(
         .optional()
 }
 
+pub fn has_membership(connection: &mut SqliteConnection, profile_id: &str) -> QueryResult<bool> {
+    diesel::select(diesel::dsl::exists(
+        clinic_members::table.filter(clinic_members::profile_id.eq(profile_id)),
+    ))
+    .get_result(connection)
+}
+
 pub fn has_other_membership(
     connection: &mut SqliteConnection,
     clinic_id: &str,
@@ -939,9 +982,10 @@ pub fn update_membership_status(
 pub fn insert_clinic_member(
     connection: &mut SqliteConnection,
     member: &NewClinicMember<'_>,
+    solo_owner: bool,
 ) -> QueryResult<usize> {
     diesel::insert_into(clinic_members::table)
-        .values(member)
+        .values((member, clinic_members::solo_owner.eq(solo_owner)))
         .execute(connection)
 }
 
@@ -950,6 +994,7 @@ pub fn update_clinic_member_role(
     clinic_id: &str,
     profile_id: &str,
     role: &str,
+    solo_owner: bool,
     now: &str,
 ) -> QueryResult<usize> {
     diesel::update(
@@ -959,6 +1004,7 @@ pub fn update_clinic_member_role(
     )
     .set((
         clinic_members::role.eq(role),
+        clinic_members::solo_owner.eq(solo_owner),
         clinic_members::updated_at.eq(now),
     ))
     .execute(connection)
@@ -984,7 +1030,7 @@ pub fn count_administrators(
     clinic_members::table
         .inner_join(profiles::table)
         .filter(clinic_members::clinic_id.eq(clinic_id))
-        .filter(clinic_members::role.eq("administrator"))
+        .filter(clinic_members::role.eq("administrator").or(clinic_members::solo_owner.eq(true)))
         .filter(clinic_members::status.eq("active"))
         .filter(profiles::status.eq("active"))
         .count()
@@ -1007,7 +1053,11 @@ pub fn insert_doctor(
     doctor: &NewDoctor<'_>,
 ) -> QueryResult<usize> {
     diesel::insert_into(doctors::table)
-        .values(doctor)
+        .values((
+            doctor,
+            doctors::license_status.eq(doctor.license_no.map(|_| "unverified")),
+            doctors::identity_status.eq(doctor.national_id.map(|_| "unverified")),
+        ))
         .execute(connection)
 }
 
@@ -1029,7 +1079,9 @@ pub fn update_doctor(
         .set((
             doctors::specialty.eq(fields.specialty),
             doctors::license_no.eq(fields.license_no),
+            doctors::license_status.eq(fields.license_no.map(|_| "unverified")),
             doctors::national_id.eq(fields.national_id),
+            doctors::identity_status.eq(fields.national_id.map(|_| "unverified")),
             doctors::phone.eq(fields.phone),
             doctors::email.eq(fields.email),
             doctors::updated_at.eq(now),
@@ -1498,14 +1550,21 @@ pub fn soft_delete_patient(
 pub fn list_profiles_with_membership(
     connection: &mut SqliteConnection,
     clinic_id: &str,
+    include_unaffiliated_legacy: bool,
 ) -> QueryResult<Vec<(Profile, Option<String>, String, Option<String>)>> {
-    profiles::table
+    let query = profiles::table
         .left_join(clinic_members::table.on(clinic_members::profile_id.eq(profiles::id)))
         .inner_join(users::table.on(users::id.eq(profiles::auth_user_id)))
-        .filter(
-            clinic_members::clinic_id.nullable().is_null()
-                .or(clinic_members::clinic_id.eq(clinic_id)),
-        )
+        .into_boxed();
+    let member = clinic_members::clinic_id.eq(clinic_id);
+    let query = if include_unaffiliated_legacy {
+        query.filter(member.or(
+            clinic_members::clinic_id.nullable().is_null().and(profiles::account_kind.is_null()),
+        ))
+    } else {
+        query.filter(member)
+    };
+    query
         .select((
             Profile::as_select(),
             clinic_members::role.nullable(),

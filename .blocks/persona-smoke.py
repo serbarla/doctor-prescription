@@ -37,7 +37,7 @@ import urllib.request
 GRACE = 5
 ORDERED = [
     "fmt", "check", "clippy", "build", "health",
-    "home", "login", "dashboard", "signup", "session", "signout",
+    "home", "login", "dashboard", "signup", "enroll", "session", "signout",
     "session_after_signout", "signin",
 ]
 

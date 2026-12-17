@@ -31,6 +31,7 @@
 import argparse
 import base64
 import http.cookiejar
+import importlib
 import json
 import struct
 import sys
@@ -161,11 +162,9 @@ def sign_in(base, email, password, name, jar):
         if data.get("mfaRequired"):
             return complete_mfa(base, jar, email, data.get("mfaTicket", ""))
         return True
-    status, _, _ = http_json(
-        base, "POST", "/api/auth/sign-up/email", jar,
-        {"name": name, "email": email, "password": password},
-    )
-    return status == 200
+    persona = importlib.import_module("persona-probe")
+    status, _ = persona.signup_clinic(base, jar, email, password, name)
+    return status == 201
 
 
 def get_asset_url(base, jar, asset_id):
@@ -335,13 +334,12 @@ def spec48_probe(base, database, outage_base):
     uncovered = []
     run = uuid.uuid4().hex
     accounts = {}
-    clinics = [str(uuid.uuid4()), str(uuid.uuid4())]
+    clinics = []
     password = uuid.uuid4().hex + "aA1!"
-    connection = sqlite3.connect(database, timeout=20)
-    connection.execute("PRAGMA foreign_keys = ON")
+    persona = importlib.import_module("persona-probe")
+    connection = persona.fixture_connection(base, database)
     connection.row_factory = sqlite3.Row
     now = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    retention = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=1)).isoformat()
 
     def record(name, ok, status=None, data=None):
         checks[name] = {"ok": bool(ok)}
@@ -413,35 +411,32 @@ def spec48_probe(base, database, outage_base):
             return None, b""
 
     try:
-        for actor in ("admin", "doctor", "other_doctor", "nursing", "secretary", "foreign_admin"):
+        for actor in ("admin", "foreign_admin"):
             jar = http.cookiejar.CookieJar()
             email = f"spec48-{run}-{actor}@example.invalid"
             accounts[actor] = {"jar": jar, "email": email}
-            status, signup, _ = http_json(base, "POST", "/api/auth/sign-up/email", jar, {
-                "name": "Synthetic " + actor, "email": email, "password": password,
-                "rememberMe": True,
-            })
+            status, signup = persona.signup_clinic(base, jar, email, password, "Synthetic " + actor)
+            require("signup_" + actor, status == 201, status)
+            user_id = signup["user"]["id"]
             row = connection.execute(
-                "SELECT p.id,p.auth_user_id FROM profiles p JOIN users u "
-                "ON u.id=p.auth_user_id WHERE u.email=?", (email,),
+                "SELECT p.id,m.clinic_id FROM profiles p JOIN clinic_members m ON m.profile_id=p.id "
+                "WHERE p.auth_user_id=? AND m.role='administrator' AND m.status='active'", (user_id,),
             ).fetchone()
-            if row:
-                accounts[actor].update(profile_id=row["id"], user_id=row["auth_user_id"])
-            require("signup_" + actor, status == 200 and row is not None, status)
+            require("clinic_" + actor, row is not None)
+            accounts[actor].update(profile_id=row["id"], user_id=user_id)
+            clinics.append(row["clinic_id"])
 
         with connection:
-            for clinic_id, actor in zip(clinics, ("admin", "foreign_admin")):
-                profile_id = accounts[actor]["profile_id"]
-                connection.execute(
-                    "INSERT INTO clinics(id,name,server_retention_until,created_at,updated_at,created_by) "
-                    "VALUES(?,?,?,?,?,?)",
-                    (clinic_id, "Synthetic spec48", retention, now, now, profile_id),
+            for actor in ("doctor", "other_doctor", "nursing", "secretary"):
+                email = f"spec48-{run}-{actor}@example.invalid"
+                profile_id = persona.seed_legacy_staff(
+                    connection, accounts["admin"]["user_id"], clinics[0], email, "Synthetic " + actor
                 )
-                connection.execute(
-                    "INSERT INTO clinic_members(clinic_id,profile_id,role,created_at,updated_at,created_by) "
-                    "VALUES(?,?,'administrator',?,?,?)",
-                    (clinic_id, profile_id, now, now, profile_id),
-                )
+                user_id = connection.execute(
+                    "SELECT auth_user_id FROM profiles WHERE id=?", (profile_id,),
+                ).fetchone()[0]
+                accounts[actor] = {"jar": http.cookiejar.CookieJar(), "email": email,
+                                   "profile_id": profile_id, "user_id": user_id}
 
         for actor in accounts:
             if actor not in ("admin", "foreign_admin"):
@@ -473,7 +468,9 @@ def spec48_probe(base, database, outage_base):
             expected_role = "administrator" if actor.endswith("admin") else (
                 "doctor" if actor == "other_doctor" else actor
             )
-            require("role_" + actor, status == 200 and me.get("role") == expected_role, status)
+            expected_clinic = clinics[1 if actor == "foreign_admin" else 0]
+            require("role_" + actor, status == 200 and me.get("role") == expected_role
+                    and (me.get("clinic") or {}).get("id") == expected_clinic, status)
             accounts[actor]["me"] = me
 
         own = template("doctor", "own")

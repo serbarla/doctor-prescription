@@ -68,12 +68,21 @@ impl ActorContext {
             .ok_or_else(|| AuthError::Forbidden("Sin pertenencia a una clínica.".to_owned()))
     }
 
+    pub fn is_solo_owner(&self) -> bool {
+        self.member.as_ref().is_some_and(|member| member.solo_owner)
+    }
+
+    fn can_administer(&self) -> bool {
+        self.member.as_ref().is_some_and(db::ClinicMember::can_administer)
+    }
+
     pub fn require_administrator(&self) -> Result<(), AuthError> {
-        match self.role() {
-            Some(Role::Administrator) => Ok(()),
-            _ => Err(AuthError::Forbidden(
+        if self.can_administer() {
+            Ok(())
+        } else {
+            Err(AuthError::Forbidden(
                 "Se requiere el rol de administrador.".to_owned(),
-            )),
+            ))
         }
     }
 
@@ -99,13 +108,25 @@ impl ActorContext {
     }
 }
 
-pub struct RegisterUser {
-    pub user_id: String,
-    pub profile_id: String,
-    pub email: String,
-    pub display_name: String,
-    pub password_hash: String,
-    pub created_at: String,
+pub(crate) enum RegistrationKind {
+    Patient { cedula: String, birth_date: String },
+    SoloDoctor { cedula: String, license: String, specialty: String },
+    Clinic { legal_name: String, identifier: String, address: String },
+}
+
+pub(crate) struct Registration {
+    pub kind: RegistrationKind,
+    pub phone: String,
+}
+
+impl Registration {
+    pub fn kind(&self) -> &'static str {
+        match self.kind {
+            RegistrationKind::Patient { .. } => "patient",
+            RegistrationKind::SoloDoctor { .. } => "solo_doctor",
+            RegistrationKind::Clinic { .. } => "clinic",
+        }
+    }
 }
 
 pub struct ProfileUpdate {
@@ -200,10 +221,11 @@ pub fn record_audit(
 
 pub fn create_clinic(
     connection: &mut SqliteConnection,
-    creator: Option<&str>,
+    creator: &str,
     name: &str,
+    registration: Option<(&str, &str, &str)>,
     created_at: &str,
-) -> Result<db::Clinic, AuthError> {
+) -> Result<String, AuthError> {
     let created = Utc::now();
     let server_retention = created
         .checked_add_months(Months::new(3))
@@ -217,8 +239,8 @@ pub fn create_clinic(
         &NewClinic {
             id: &id,
             name,
-            address: None,
-            phone: None,
+            address: registration.map(|(address, _, _)| address),
+            phone: registration.map(|(_, phone, _)| phone),
             logo_asset_id: None,
             timezone: "America/Guayaquil",
             llm_url_template: None,
@@ -227,105 +249,171 @@ pub fn create_clinic(
             data_grace_ends_at: Some(&data_grace_ends_at),
             created_at,
             updated_at: created_at,
-            created_by: creator,
+            created_by: Some(creator),
         },
+        registration.map(|(_, _, identifier)| identifier),
     )?;
-    Ok(db::Clinic {
-        id,
-        name: name.to_owned(),
-        address: None,
-        phone: None,
-        logo_asset_id: None,
-        timezone: "America/Guayaquil".to_owned(),
-        llm_url_template: None,
-        retention_days: 30,
-        server_retention_until,
-        data_grace_ends_at: Some(data_grace_ends_at),
-        created_at: created_at.to_owned(),
-        updated_at: created_at.to_owned(),
-        created_by: creator.map(str::to_owned),
-    })
+    Ok(id)
 }
 
-pub async fn register_user(pool: &DbPool, input: RegisterUser) -> Result<db::User, AuthError> {
-    auth_server::with_conn(pool, move |connection| {
-        db::immediate_transaction(connection, |connection| {
-            if db::find_user_by_email(connection, &input.email)?.is_some() {
-                return Err(AuthError::Conflict(
-                    "Ya existe una cuenta con este correo.".to_owned(),
-                ));
-            }
-            db::insert_user(
+pub(crate) fn register_user(
+    connection: &mut SqliteConnection,
+    user: &NewUser<'_>,
+    registration: &Registration,
+) -> Result<(), AuthError> {
+    if db::find_user_by_email(connection, user.email)?.is_some() {
+        return Err(AuthError::EmailInUse);
+    }
+    db::insert_user(connection, user)?;
+    let profile_id = Uuid::now_v7().to_string();
+    db::insert_profile(
+        connection,
+        &NewProfile {
+            id: &profile_id,
+            auth_user_id: user.id,
+            display_name: user.display_name,
+            status: "active",
+            created_at: user.created_at,
+            updated_at: user.created_at,
+            created_by: None,
+        },
+    )?;
+    provision_account(
+        connection,
+        &profile_id,
+        user.display_name,
+        user.email,
+        registration,
+        user.created_at,
+    )?;
+    record_audit(
+        connection,
+        Some(&profile_id),
+        "sign_up",
+        "auth",
+        user.id,
+        Some(json!({ "kind": registration.kind() })),
+        user.created_at,
+    )
+}
+
+pub(crate) fn onboard_user(
+    connection: &mut SqliteConnection,
+    user: &db::User,
+    profile: &db::Profile,
+    registration: &Registration,
+    at: &str,
+) -> Result<Option<String>, AuthError> {
+    if profile.account_kind.is_some() || db::has_membership(connection, &profile.id)? {
+        return Err(AuthError::Conflict("Esta cuenta ya tiene un perfil configurado.".to_owned()));
+    }
+    let clinic_id = provision_account(
+        connection,
+        &profile.id,
+        &profile.display_name,
+        &user.email,
+        registration,
+        at,
+    )
+    .map_err(|_| AuthError::Internal)?;
+    record_audit(
+        connection,
+        Some(&profile.id),
+        "onboard",
+        "auth",
+        &user.id,
+        Some(json!({ "kind": registration.kind() })),
+        at,
+    )
+    .map_err(|_| AuthError::Internal)?;
+    Ok(clinic_id)
+}
+
+fn provision_account(
+    connection: &mut SqliteConnection,
+    profile_id: &str,
+    name: &str,
+    email: &str,
+    registration: &Registration,
+    at: &str,
+) -> Result<Option<String>, AuthError> {
+    let phone = registration.phone.as_str();
+    let patient_identity = match &registration.kind {
+        RegistrationKind::Patient { cedula, birth_date } => {
+            Some((cedula.as_str(), birth_date.as_str(), phone))
+        }
+        _ => None,
+    };
+    db::set_account_kind(connection, profile_id, registration.kind(), patient_identity, at)?;
+    let (clinic_id, role) = match &registration.kind {
+        RegistrationKind::Patient { .. } => return Ok(None),
+        RegistrationKind::SoloDoctor { cedula, license, specialty } => {
+            let clinic_id = create_clinic(
                 connection,
-                &NewUser {
-                    id: &input.user_id,
-                    email: &input.email,
-                    password_hash: &input.password_hash,
-                    display_name: &input.display_name,
-                    created_at: &input.created_at,
-                    updated_at: &input.created_at,
-                },
+                profile_id,
+                &format!("Consultorio de {name}"),
+                None,
+                at,
             )?;
-            db::insert_profile(
-                connection,
-                &NewProfile {
-                    id: &input.profile_id,
-                    auth_user_id: &input.user_id,
-                    display_name: &input.display_name,
-                    status: "active",
-                    created_at: &input.created_at,
-                    updated_at: &input.created_at,
-                    created_by: None,
-                },
-            )?;
-            if db::count_clinics(connection)? == 0 {
-                let clinic = create_clinic(
+            if let Some(doctor) = db::find_doctor_by_profile_id(connection, profile_id)? {
+                db::update_doctor(
                     connection,
-                    Some(&input.profile_id),
-                    &format!("Clínica de {}", input.display_name),
-                    &input.created_at,
+                    &doctor.id,
+                    &db::DoctorFields {
+                        specialty: Some(specialty),
+                        license_no: Some(license),
+                        national_id: Some(cedula),
+                        phone: Some(phone),
+                        email: Some(email),
+                    },
+                    at,
                 )?;
-                db::insert_clinic_member(
+            } else {
+                db::insert_doctor(
                     connection,
-                    &NewClinicMember {
-                        clinic_id: &clinic.id,
-                        profile_id: &input.profile_id,
-                        role: Role::Administrator.as_str(),
-                        created_at: &input.created_at,
-                        updated_at: &input.created_at,
-                        created_by: None,
+                    &NewDoctor {
+                        id: &Uuid::now_v7().to_string(),
+                        profile_id,
+                        specialty: Some(specialty),
+                        license_no: Some(license),
+                        national_id: Some(cedula),
+                        phone: Some(phone),
+                        email: Some(email),
+                        created_at: at,
+                        updated_at: at,
+                        created_by: Some(profile_id),
                     },
                 )?;
-                record_audit(
-                    connection,
-                    Some(&input.profile_id),
-                    "create_clinic",
-                    "clinic",
-                    &clinic.id,
-                    Some(json!({ "bootstrap": true })),
-                    &input.created_at,
-                )?;
             }
-            record_audit(
-                connection,
-                None,
-                "register_user",
-                "profile",
-                &input.profile_id,
-                Some(json!({ "email": input.email.clone() })),
-                &input.created_at,
-            )?;
-            Ok(db::User {
-                id: input.user_id.clone(),
-                email: input.email.clone(),
-                password_hash: input.password_hash.clone(),
-                display_name: input.display_name.clone(),
-                created_at: input.created_at.clone(),
-                updated_at: input.created_at.clone(),
-            })
-        })
-    })
-    .await
+            (clinic_id, Role::Doctor)
+        }
+        RegistrationKind::Clinic { legal_name, identifier, address } => (
+            create_clinic(connection, profile_id, legal_name, Some((address, phone, identifier)), at)?,
+            Role::Administrator,
+        ),
+    };
+    db::insert_clinic_member(
+        connection,
+        &NewClinicMember {
+            clinic_id: &clinic_id,
+            profile_id,
+            role: role.as_str(),
+            created_at: at,
+            updated_at: at,
+            created_by: Some(profile_id),
+        },
+        role == Role::Doctor,
+    )?;
+    record_audit(
+        connection,
+        Some(profile_id),
+        "create_clinic",
+        "clinic",
+        &clinic_id,
+        None,
+        at,
+    )?;
+    Ok(Some(clinic_id))
 }
 
 pub async fn resolve_actor(
@@ -546,7 +634,7 @@ pub async fn list_devices(pool: &DbPool, actor: &ActorContext) -> Result<DeviceL
     let profile_id = actor.profile.id.clone();
     let profile_name = actor.profile.display_name.clone();
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let current_device_id = actor.device_id.clone();
     auth_server::with_conn(pool, move |connection| {
         let rows = if is_administrator {
@@ -589,7 +677,7 @@ pub async fn revoke_device(
         ));
     }
     let actor_profile_id = actor.profile.id.clone();
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
@@ -630,8 +718,9 @@ pub async fn revoke_device(
 pub async fn list_users(pool: &DbPool, actor: &ActorContext) -> Result<Vec<UserRow>, AuthError> {
     actor.require_administrator()?;
     let clinic_id = actor.clinic_id()?.to_owned();
+    let include_unaffiliated_legacy = actor.role() == Some(Role::Administrator);
     auth_server::with_conn(pool, move |connection| {
-        let rows = db::list_profiles_with_membership(connection, &clinic_id)?;
+        let rows = db::list_profiles_with_membership(connection, &clinic_id, include_unaffiliated_legacy)?;
         Ok(rows
             .into_iter()
             .map(|(mut profile, role, email, status)| {
@@ -653,16 +742,10 @@ fn require_current_admin(
     connection: &mut SqliteConnection,
     clinic_id: &str,
     actor_id: &str,
-) -> Result<(), AuthError> {
-    if db::find_membership(connection, clinic_id, actor_id)?
-        .is_some_and(|member| member.role == Role::Administrator.as_str())
-    {
-        Ok(())
-    } else {
-        Err(AuthError::Forbidden(
-            "Se requiere el rol de administrador.".to_owned(),
-        ))
-    }
+) -> Result<db::ClinicMember, AuthError> {
+    db::find_membership(connection, clinic_id, actor_id)?
+        .filter(db::ClinicMember::can_administer)
+        .ok_or_else(|| AuthError::Forbidden("Se requiere el rol de administrador.".to_owned()))
 }
 
 fn protect_last_admin(
@@ -670,7 +753,7 @@ fn protect_last_admin(
     member: &db::ClinicMember,
 ) -> Result<(), AuthError> {
     if member.status == "active"
-        && member.role == Role::Administrator.as_str()
+        && member.can_administer()
         && db::count_administrators(connection, &member.clinic_id)? <= 1
         && db::find_profile_by_id(connection, &member.profile_id)?
             .is_some_and(|profile| profile.status == "active")
@@ -697,11 +780,13 @@ pub async fn set_member_role(
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
-            require_current_admin(connection, &clinic_id, &actor_id)?;
+            let admin = require_current_admin(connection, &clinic_id, &actor_id)?;
             let profile = db::find_profile_by_id(connection, &profile_id)?
+                .filter(|profile| profile.account_kind.as_deref() != Some("patient"))
                 .ok_or_else(|| AuthError::NotFound("Perfil no encontrado.".to_owned()))?;
             if let Some(member) = db::membership_for_admin(connection, &clinic_id, &profile_id)? {
-                if role != Role::Administrator {
+                let solo_owner = member.solo_owner && role == Role::Doctor;
+                if role != Role::Administrator && !solo_owner {
                     protect_last_admin(connection, &member)?;
                 }
                 db::update_clinic_member_role(
@@ -709,10 +794,14 @@ pub async fn set_member_role(
                     &clinic_id,
                     &profile_id,
                     role.as_str(),
+                    solo_owner,
                     &at,
                 )?;
             } else {
-                if db::has_other_membership(connection, &clinic_id, &profile_id)? {
+                if admin.role != Role::Administrator.as_str()
+                    || profile.account_kind.is_some()
+                    || db::has_other_membership(connection, &clinic_id, &profile_id)?
+                {
                     return Err(AuthError::NotFound("Perfil no encontrado.".to_owned()));
                 }
                 db::insert_clinic_member(
@@ -725,6 +814,7 @@ pub async fn set_member_role(
                         updated_at: &at,
                         created_by: Some(&actor_id),
                     },
+                    false,
                 )?;
             }
             db::delete_role_sessions(connection, &profile.auth_user_id, &clinic_id)?;
@@ -1367,7 +1457,7 @@ pub async fn list_templates(
     pool: &DbPool,
     actor: &ActorContext,
 ) -> Result<Vec<(db::Template, Option<db::TemplateVersion>)>, AuthError> {
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let is_nursing = actor.role() == Some(Role::Nursing);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic_id()?.to_owned();
@@ -1378,7 +1468,7 @@ pub async fn list_templates(
     }
     auth_server::with_conn(pool, move |connection| {
         let mut rows = Vec::new();
-        if let Some(doctor_id) = doctor_id.as_deref().filter(|_| !is_administrator && !is_nursing) {
+        if let Some(doctor_id) = doctor_id.as_deref() {
             rows.extend(db::list_templates_by_owner(
                 connection, &clinic_id, "doctor", doctor_id,
             )?);
@@ -1404,7 +1494,7 @@ pub async fn get_template(
     actor: &ActorContext,
     template_id: String,
 ) -> Result<(db::Template, Vec<db::TemplateVersion>), AuthError> {
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let is_nursing = actor.role() == Some(Role::Nursing);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
@@ -1434,7 +1524,7 @@ pub async fn create_template(
     preset: Option<String>,
 ) -> Result<db::Template, AuthError> {
     let name = template_name(&name)?;
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic_id()?.to_owned();
     let preset = preset.unwrap_or_else(|| "blank".to_owned());
@@ -1466,24 +1556,15 @@ pub async fn create_template(
             "doctor".to_owned()
         }
     });
-    let (owner_type, owner_id) = match (is_administrator, requested.as_str()) {
-        (true, "clinic") => ("clinic".to_owned(), clinic_id.clone()),
-        (false, "doctor") => (
+    let (owner_type, owner_id) = match requested.as_str() {
+        "clinic" if is_administrator => ("clinic".to_owned(), clinic_id.clone()),
+        "doctor" => (
             "doctor".to_owned(),
             doctor_id
                 .clone()
                 .ok_or_else(|| AuthError::Forbidden("El rol de doctor es necesario.".to_owned()))?,
         ),
-        (true, _) => {
-            return Err(AuthError::Forbidden(
-                "El administrador solo crea plantillas maestras de la clínica.".to_owned(),
-            ))
-        }
-        (false, _) => {
-            return Err(AuthError::Forbidden(
-                "El doctor solo crea sus propias plantillas.".to_owned(),
-            ))
-        }
+        _ => return Err(AuthError::Forbidden("No puedes crear este tipo de plantilla.".to_owned())),
     };
     let actor_id = actor.profile.id.clone();
     auth_server::with_conn(pool, move |connection| {
@@ -1593,7 +1674,7 @@ pub async fn create_template_version(
     let doc_json = template_document(&input.doc_json)?;
     let theme = template_theme(input.theme)?;
     let variables_spec = canonical_variables()?;
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let is_nursing = false;
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
@@ -1661,7 +1742,7 @@ pub async fn update_template_version(
     let doc_json = template_document(&input.doc_json)?;
     let theme = template_theme(input.theme)?;
     let variables_spec = canonical_variables()?;
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let is_nursing = false;
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
@@ -1722,7 +1803,7 @@ pub async fn publish_template_version(
     template_id: String,
     version_id: String,
 ) -> Result<db::Template, AuthError> {
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let is_nursing = actor.role() == Some(Role::Nursing);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
@@ -1795,7 +1876,7 @@ pub async fn archive_template(
     actor: &ActorContext,
     template_id: String,
 ) -> Result<db::Template, AuthError> {
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let is_nursing = actor.role() == Some(Role::Nursing);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
@@ -1870,7 +1951,7 @@ fn upload_owner(
             Ok(("clinic", clinic_id.clone(), clinic_id))
         }
         AssetKind::Image => match actor.role() {
-            Some(Role::Administrator) => Ok(("clinic", clinic_id.clone(), clinic_id)),
+            _ if actor.can_administer() => Ok(("clinic", clinic_id.clone(), clinic_id)),
             Some(Role::Doctor) => {
                 let doctor_id = actor
                     .doctor
@@ -1896,7 +1977,7 @@ pub async fn authorize_template_image_upload(
     template_id: String,
 ) -> Result<(), AuthError> {
     upload_owner(actor, AssetKind::Image)?;
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     let clinic_id = actor.clinic_id()?.to_owned();
     auth_server::with_conn(pool, move |connection| {
@@ -2069,7 +2150,7 @@ pub async fn delete_asset(
     asset_id: String,
 ) -> Result<(), AuthError> {
     let clinic_id = actor.clinic_id()?.to_owned();
-    let is_administrator = actor.role() == Some(Role::Administrator);
+    let is_administrator = actor.can_administer();
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     if !is_administrator && doctor_id.is_none() {
         return Err(AuthError::Forbidden(
@@ -2273,6 +2354,7 @@ pub async fn update_clinic_settings(
     auth_server::with_conn(pool, move |connection| {
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
+            require_current_admin(connection, &clinic_id, &actor_id)?;
             db::set_clinic_branding(
                 connection,
                 &clinic_id,
@@ -2322,10 +2404,7 @@ pub(crate) async fn export_patient_data(
     let actor_id = actor.profile.id.clone();
     auth_server::with_conn(pool, move |connection| {
         db::immediate_transaction(connection, |connection| {
-            let member = db::find_membership(connection, &clinic_id, &actor_id)?;
-            if !member.is_some_and(|m| m.role == "administrator") {
-                return Err(AuthError::Forbidden("Se requiere el rol de administrador.".to_owned()));
-            }
+            require_current_admin(connection, &clinic_id, &actor_id)?;
             let patient = db::find_patient_by_id(connection, &clinic_id, &patient_id)?
                 .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
             let records = rx::table
@@ -3560,18 +3639,20 @@ pub async fn get_prescription(
     actor: &ActorContext,
     prescription_id: String,
 ) -> Result<PrescriptionDetail, AuthError> {
-    actor
+    let role = actor
         .role()
         .ok_or_else(|| AuthError::Forbidden("Se necesita un rol en la clínica.".to_owned()))?;
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
-    let role = actor.role();
+    let can_administer = actor.can_administer();
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     auth_server::with_conn(pool, move |connection| {
         let prescription =
             db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                 .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-        require_prescription_read(role, doctor_id.as_deref(), &prescription)?;
+        if !can_administer {
+            require_prescription_read(Some(role), doctor_id.as_deref(), &prescription)?;
+        }
         let items = db::list_prescription_items(connection, &prescription.id)?;
         let verification =
             db::find_verification_code_by_prescription(connection, &prescription.id)?;
@@ -3995,19 +4076,21 @@ pub async fn prescription_document(
     prescription_id: String,
     allow_draft: bool,
 ) -> Result<PrescriptionDocument, AuthError> {
-    actor
+    let role = actor
         .role()
         .ok_or_else(|| AuthError::Forbidden("Se necesita un rol en la clínica.".to_owned()))?;
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let actor_name = actor.profile.display_name.clone();
-    let role = actor.role();
+    let can_administer = actor.can_administer();
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     auth_server::with_conn(pool, move |connection| {
         let prescription =
             db::find_prescription_by_id(connection, &clinic_id, &prescription_id)?
                 .ok_or_else(|| AuthError::NotFound("Receta no encontrada.".to_owned()))?;
-        require_prescription_read(role, doctor_id.as_deref(), &prescription)?;
+        if !can_administer {
+            require_prescription_read(Some(role), doctor_id.as_deref(), &prescription)?;
+        }
         if prescription.status == "draft" && !allow_draft {
             return Err(AuthError::Unprocessable(
                 "La receta todavía no está firmada.".to_owned(),
@@ -4305,7 +4388,7 @@ pub async fn list_prescriptions(
     let clinic_id = actor.clinic_id()?.to_owned();
     let actor_id = actor.profile.id.clone();
     let doctor_filter = match role {
-        Role::Doctor => Some(
+        Role::Doctor if !actor.can_administer() => Some(
             actor
                 .doctor
                 .as_ref()

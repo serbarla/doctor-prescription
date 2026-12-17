@@ -62,7 +62,7 @@ Without the wrapper, run the following direct commands from `persona-sanus/`:
 dx serve --fullstack
 ```
 
-Open `http://127.0.0.1:8080`, sign up at `/login`, then visit the protected `/dashboard` route.
+Open `http://127.0.0.1:8080` and choose patient, independent doctor, or clinic registration at `/login`. Patients land at `/portal`; independent doctors and clinic administrators land at `/dashboard`. MFA enrollment is optional. Existing accounts without a practice can sign in and complete onboarding without creating another account.
 
 ### Desktop
 

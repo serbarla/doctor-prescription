@@ -32,7 +32,7 @@ import sys
 import time
 
 ORDERED = [
-    "deployed", "health", "home", "login", "dashboard", "signup", "session",
+    "deployed", "health", "home", "login", "dashboard", "signup", "enroll", "session",
     "signout", "session_after_signout", "signin", "recreated", "persistent_signin",
 ]
 ASSETS = [

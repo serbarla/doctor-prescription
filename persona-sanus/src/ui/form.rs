@@ -39,6 +39,7 @@ pub fn TextField(
     value: String,
     oninput: EventHandler<String>,
     #[props(default = "text".to_string())] input_type: String,
+    name: Option<String>,
     #[props(default)] placeholder: String,
     #[props(default)] wide: bool,
     hint: Option<String>,
@@ -53,6 +54,7 @@ pub fn TextField(
     step: Option<String>,
     inputmode: Option<String>,
     #[props(default)] onblur: Option<EventHandler<FocusEvent>>,
+    #[props(default)] onmounted: Option<EventHandler<Event<MountedData>>>,
     #[props(default)] hide_label: bool,
 ) -> Element {
     let invalid = error.is_some();
@@ -62,6 +64,7 @@ pub fn TextField(
             input {
                 class: "ui-input",
                 r#type: input_type,
+                name,
                 placeholder,
                 value,
                 autocomplete,
@@ -76,6 +79,11 @@ pub fn TextField(
                 step: step.unwrap_or_default(),
                 inputmode: inputmode.unwrap_or_default(),
                 oninput: move |event| oninput.call(event.value()),
+                onmounted: move |event| {
+                    if let Some(onmounted) = onmounted {
+                        onmounted.call(event);
+                    }
+                },
                 onblur: move |event| {
                     if let Some(onblur) = onblur {
                         onblur.call(event)

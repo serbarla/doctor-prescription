@@ -252,7 +252,7 @@ pub(crate) fn opaque_segment(id: &str) -> Result<&str, RequestError> {
 #[cfg(feature = "desktop")]
 pub(crate) async fn portal_pdf(id: &str) -> Result<impl AsRef<[u8]>, RequestError> {
     let path = crate::api::portal_pdf_path(id)?;
-    let response = pdf_response(with_session(client().get(url(&path)))).await?;
+    let response = binary_response(with_session(client().get(url(&path)))).await?;
     if !response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -284,7 +284,7 @@ fn pdf_request(client: &reqwest::Client, base: &str, id: &str) -> reqwest::Reque
 }
 
 #[cfg(feature = "desktop")]
-async fn pdf_response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, RequestError> {
+async fn binary_response(request: reqwest::RequestBuilder) -> Result<reqwest::Response, RequestError> {
     let response = request
         .send()
         .await
@@ -301,7 +301,7 @@ async fn pdf_response(request: reqwest::RequestBuilder) -> Result<reqwest::Respo
 async fn prescription_pdf_request(
     request: reqwest::RequestBuilder,
 ) -> Result<(Vec<u8>, String), RequestError> {
-    let response = pdf_response(request).await?;
+    let response = binary_response(request).await?;
     let header = response
         .headers()
         .get(reqwest::header::CONTENT_DISPOSITION)
@@ -338,6 +338,19 @@ async fn prescription_pdf_request(
         .to_vec();
     Ok((bytes, filename))
 }
+#[cfg(feature = "desktop")]
+pub(crate) async fn get_authenticated_bytes(path: &str) -> Result<impl AsRef<[u8]>, String> {
+    let scope = practice();
+    let response = binary_response(with_credentials(client().get(url(path))))
+        .await
+        .map_err(|error| error.to_string())?;
+    let bytes = response.bytes().await.map_err(|_| UNREADABLE.to_owned())?;
+    if scope != practice() {
+        return Err("El consultorio activo cambió.".to_owned());
+    }
+    Ok(bytes)
+}
+
 #[cfg(feature = "desktop")]
 pub async fn get_bytes(url_str: &str) -> Result<Vec<u8>, String> {
     let response = client()

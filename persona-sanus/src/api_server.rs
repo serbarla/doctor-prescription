@@ -1121,6 +1121,71 @@ pub async fn delete_patient(
     Ok(Json(json!({ "ok": true })).into_response())
 }
 
+#[derive(Deserialize)]
+struct TemplateShareSubmission {
+    version_id: String,
+}
+
+#[derive(Deserialize)]
+struct TemplateShareTransition {
+    action: String,
+}
+
+fn template_share_json(share: crate::template_sharing::TemplateShare, actor: &ActorContext) -> Value {
+    json!({
+        "id": share.id,
+        "templateId": share.template_id,
+        "versionId": share.version_id,
+        "templateName": share.template_name,
+        "versionNo": share.version_no,
+        "status": share.status,
+        "canReview": actor.require_administrator().is_ok(),
+        "canWithdraw": actor.role() == Some(Role::Doctor) && share.author_id == actor.profile.id,
+    })
+}
+
+fn private_template_json(value: Value) -> Response {
+    ([(axum::http::header::CACHE_CONTROL, "no-store")], Json(value)).into_response()
+}
+
+async fn list_template_shares(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AuthError> {
+    let actor = require_actor(&state, &headers).await?;
+    let shares = crate::template_sharing::list_template_shares(&state.pool, &actor).await?
+        .into_iter().map(|share| template_share_json(share, &actor)).collect::<Vec<_>>();
+    Ok(private_template_json(json!({ "shares": shares })))
+}
+
+async fn submit_template_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<TemplateShareSubmission>,
+) -> Result<Response, AuthError> {
+    let actor = require_actor(&state, &headers).await?;
+    let share = crate::template_sharing::submit_template_share(&state.pool, &actor, request.version_id).await?;
+    Ok(private_template_json(template_share_json(share, &actor)))
+}
+
+async fn transition_template_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(request): Json<TemplateShareTransition>,
+) -> Result<Response, AuthError> {
+    let actor = require_actor(&state, &headers).await?;
+    let share = crate::template_sharing::transition_template_share(&state.pool, &actor, id, request.action).await?;
+    Ok(private_template_json(template_share_json(share, &actor)))
+}
+
+fn readable_template_json(template: &db::Template, versions: &[db::TemplateVersion], actor: &ActorContext) -> Value {
+    let mut value = template_json(template, versions);
+    value["shared"] = json!(template.owner_type == "doctor"
+        && actor.doctor.as_ref().is_none_or(|doctor| doctor.id != template.owner_id));
+    value
+}
+
 pub async fn list_templates(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1129,12 +1194,9 @@ pub async fn list_templates(
     let rows = service::list_templates(&state.pool, &actor).await?;
     let templates: Vec<Value> = rows
         .into_iter()
-        .map(|(template, version)| {
-            let versions: Vec<db::TemplateVersion> = version.into_iter().collect();
-            template_json(&template, &versions)
-        })
+        .map(|(template, version)| readable_template_json(&template, version.as_slice(), &actor))
         .collect();
-    Ok(Json(json!({ "templates": templates })).into_response())
+    Ok(private_template_json(json!({ "templates": templates })))
 }
 
 pub async fn create_template(
@@ -1162,7 +1224,7 @@ pub async fn get_template(
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
     let (template, versions) = service::get_template(&state.pool, &actor, id).await?;
-    Ok(Json(template_json(&template, &versions)).into_response())
+    Ok(private_template_json(readable_template_json(&template, &versions, &actor)))
 }
 
 pub async fn create_template_version(
@@ -1230,12 +1292,16 @@ pub async fn archive_template(
     Ok(Json(template_json(&template, &versions)).into_response())
 }
 
-async fn object_storage(state: &AppState) -> Result<&crate::assets::AssetStorage, AuthError> {
-    let storage = state.assets.as_deref().ok_or_else(|| {
+fn configured_object_storage(state: &AppState) -> Result<&crate::assets::AssetStorage, AuthError> {
+    state.assets.as_deref().ok_or_else(|| {
         AuthError::StorageUnavailable(
             "El almacenamiento de imágenes no está configurado.".to_owned(),
         )
-    })?;
+    })
+}
+
+async fn object_storage(state: &AppState) -> Result<&crate::assets::AssetStorage, AuthError> {
+    let storage = configured_object_storage(state)?;
     storage.ensure_ready().await?;
     Ok(storage)
 }
@@ -1276,11 +1342,7 @@ pub async fn list_assets(
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
     let storage = object_storage(&state).await?;
-    let assets = service::list_assets(&state.pool, &actor).await?;
-    let used = assets
-        .iter()
-        .filter(|asset| asset.kind == "image" && asset.deleted_at.is_none())
-        .count();
+    let (assets, used) = service::list_assets(&state.pool, &actor).await?;
     let payload: Vec<Value> = assets
         .iter()
         .map(|asset| asset_json(asset, storage.presigned_get(&asset.object_key).ok()))
@@ -1346,15 +1408,49 @@ pub async fn asset_url(
     Path(id): Path<String>,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
-    let storage = object_storage(&state).await?;
     let asset = service::asset_for_read(&state.pool, &actor, id).await?;
-    let url = storage.presigned_get(&asset.object_key)?;
+    let (url, expires_in) = if asset.owner_type == "doctor"
+        && actor
+            .doctor
+            .as_ref()
+            .is_none_or(|doctor| doctor.id != asset.owner_id)
+    {
+        (format!("/api/assets/{}/content", asset.id), None)
+    } else {
+        let storage = object_storage(&state).await?;
+        (
+            storage.presigned_get(&asset.object_key)?,
+            Some(storage.ttl_seconds()),
+        )
+    };
     Ok(Json(json!({
         "url": url,
-        "expiresIn": storage.ttl_seconds(),
+        "expiresIn": expires_in,
         "asset": asset_json(&asset, None),
     }))
     .into_response())
+}
+
+async fn asset_content(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AuthError> {
+    use axum::http::header::{CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS};
+    let actor = require_actor(&state, &headers).await?;
+    let asset = service::asset_for_read(&state.pool, &actor, id).await?;
+    let bytes = configured_object_storage(&state)?
+        .get_object(&asset.object_key)
+        .await?
+        .ok_or_else(|| AuthError::NotFound("Imagen no encontrada.".to_owned()))?;
+    Ok((
+        [
+            (CONTENT_TYPE, asset.content_type.as_str()),
+            (X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 pub async fn get_clinic(
@@ -1423,6 +1519,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/assets", get(list_assets).post(upload_asset))
         .route("/api/assets/{id}", delete(delete_asset))
         .route("/api/assets/{id}/url", get(asset_url))
+        .route("/api/assets/{id}/content", get(asset_content))
+        .layer(tower_http::set_header::SetResponseHeaderLayer::overriding(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        ))
         .route("/api/clinic", get(get_clinic).put(update_clinic))
         .route("/api/clinic/export", get(export_clinic))
         .route("/api/clinic/logo", post(upload_logo))
@@ -1451,6 +1552,8 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/patients/{id}/export", post(export_patient))
         .route("/api/templates", get(list_templates).post(create_template))
+        .route("/api/template-shares", get(list_template_shares).post(submit_template_share))
+        .route("/api/template-shares/{id}", post(transition_template_share))
         .route("/api/templates/{id}", get(get_template))
         .route(
             "/api/templates/{id}/versions",

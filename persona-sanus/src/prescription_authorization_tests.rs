@@ -67,7 +67,7 @@ pub(super) async fn fixture_with_pool(pool: db::DbPool) -> db::DbPool {
     pool
 }
 
-fn actor(pool: &db::DbPool, id: &str) -> ActorContext {
+pub(super) fn actor(pool: &db::DbPool, id: &str) -> ActorContext {
     let mut conn = pool.get().unwrap();
     let user = db::find_user_by_email(&mut conn, id).unwrap().unwrap();
     let profile = db::find_profile_by_auth_user_id(&mut conn, id)
@@ -2759,4 +2759,136 @@ async fn draft_conflict_create_preserves_explicit_local_uuid_and_rejects_identit
     assert_eq!(status, StatusCode::OK);
     assert_eq!(serde_json::from_slice::<Value>(&bytes).unwrap(), generated);
     server.abort();
+}
+
+#[tokio::test]
+async fn shared_prescription_creation_rechecks_approval_on_replay_but_issued_snapshot_stays_readable() {
+    use axum::http::{Method, StatusCode};
+    use serde_json::{json, Value};
+
+    use crate::approved_template_sharing_tests::{
+        doctor_template, install_private_assets, publish, PRIVATE_ASSET,
+    };
+
+    let pool = fixture().await;
+    let app = http_router(&pool);
+    let author = actor(&pool, "a");
+    let admin = actor(&pool, "admin");
+    let outsider = actor(&pool, "x");
+    install_private_assets(&pool);
+    let template = doctor_template(&pool, &author, "prescription-shared-template").await;
+    let first = publish(&pool, &author, &template, "Issued fixture letterhead", Some(PRIVATE_ASSET)).await;
+    let foreign_template = doctor_template(&pool, &outsider, "prescription-foreign-template").await;
+    let foreign = publish(&pool, &outsider, &foreign_template, "Foreign author letterhead", None).await;
+    let share = crate::template_sharing::submit_template_share(&pool, &author, first.id.clone()).await.unwrap();
+    let create_path = "/api/prescriptions";
+    let payload = json!({"patientId":"p", "templateVersionId":first.id, "clientId":"shared-rx", "diagnosis":"Synthetic shared issue"});
+
+    for (who, data) in [
+        ("b", payload.clone()),
+        ("b", json!({"patientId":"p", "templateVersionId":foreign.id,"clientId":"foreign-rx"})),
+        ("x", json!({"patientId":"px", "templateVersionId":first.id,"clientId":"foreign-rx"})),
+    ] {
+        let denied = dispatch(&app, Some(who), Method::POST, create_path, Some(data)).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
+    let forged_replay = dispatch(
+        &app, Some("b"), Method::POST, create_path,
+        Some(json!({"patientId":"p", "templateVersionId":first.id,"clientId":"client-b"})),
+    ).await;
+    assert_eq!(forged_replay.status(), StatusCode::CONFLICT);
+    assert!(!String::from_utf8_lossy(&body(forged_replay).await).contains("private B"));
+
+    let mut owner_payload = payload.clone();
+    owner_payload["clientId"] = json!("owner-without-approval");
+    let owner = dispatch(&app, Some("a"), Method::POST, create_path, Some(owner_payload)).await;
+    assert_eq!(owner.status(), StatusCode::OK);
+
+    crate::template_sharing::transition_template_share(&pool, &admin, share.id.clone(), "approve".into()).await.unwrap();
+    let later = publish(&pool, &author, &template, "Unapproved replacement letterhead", None).await;
+    let mut later_payload = payload.clone();
+    later_payload["templateVersionId"] = json!(later.id);
+    let mut nursing_payload = payload.clone();
+    nursing_payload["clientId"] = json!("nursing-not-allowed");
+    for (who, data) in [("b", later_payload.clone()), ("n", nursing_payload)] {
+        let denied = dispatch(&app, Some(who), Method::POST, create_path, Some(data)).await;
+        assert!(matches!(denied.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND));
+    }
+    let nursing_master = dispatch(
+        &app, Some("n"), Method::POST, create_path,
+        Some(json!({"patientId":"p", "templateVersionId":"v", "clientId":"nursing-master-still-allowed"})),
+    ).await;
+    assert_eq!(nursing_master.status(), StatusCode::OK);
+
+    let created = dispatch(&app, Some("b"), Method::POST, create_path, Some(payload.clone())).await;
+    assert_eq!(created.status(), StatusCode::OK);
+    let created: Value = serde_json::from_slice(&body(created).await).unwrap();
+    assert_eq!(created["templateVersionId"], first.id);
+    let replay = dispatch(&app, Some("b"), Method::POST, create_path, Some(payload.clone())).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body(replay).await).unwrap(), created);
+    let forged = dispatch(&app, Some("b"), Method::POST, create_path, Some(later_payload)).await;
+    assert!(matches!(forged.status(), StatusCode::NOT_FOUND | StatusCode::CONFLICT));
+    let identity_replay = dispatch(&app, Some("a"), Method::POST, create_path, Some(payload.clone())).await;
+    assert_eq!(identity_replay.status(), StatusCode::NOT_FOUND);
+
+    let mut draft_payload = payload.clone();
+    draft_payload["clientId"] = json!("shared-draft-rx");
+    let draft = dispatch(&app, Some("b"), Method::POST, create_path, Some(draft_payload.clone())).await;
+    assert_eq!(draft.status(), StatusCode::OK);
+    let draft: Value = serde_json::from_slice(&body(draft).await).unwrap();
+    let id = created["id"].as_str().unwrap();
+    let path = format!("/api/prescriptions/{id}");
+    let signed = dispatch(
+        &app, Some("b"), Method::POST, &format!("{path}/sign"),
+        Some(json!({"expectedRevision":0,"acknowledgeWarnings":true})),
+    ).await;
+    assert_eq!(signed.status(), StatusCode::OK);
+    let signed: Value = serde_json::from_slice(&body(signed).await).unwrap();
+    assert_eq!(signed["templateVersionId"], first.id);
+    let snapshot = &signed["issuedSnapshot"];
+    assert!(snapshot.is_object());
+    assert!(snapshot.to_string().contains("Issued fixture letterhead"));
+    assert!(snapshot.to_string().contains(PRIVATE_ASSET));
+    let prescriber = actor(&pool, "b");
+    let issued = service::prescription_document(&pool, &prescriber, id.into(), false).await.unwrap();
+    assert_eq!(issued.asset_ids, vec![PRIVATE_ASSET.to_owned()]);
+
+    crate::template_sharing::transition_template_share(&pool, &admin, share.id, "revoke".into()).await.unwrap();
+    let mut new_payload = payload.clone();
+    new_payload["clientId"] = json!("new-after-revoke");
+    for data in [draft_payload, new_payload] {
+        let denied = dispatch(&app, Some("b"), Method::POST, create_path, Some(data)).await;
+        assert!(matches!(denied.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND));
+        assert!(!String::from_utf8_lossy(&body(denied).await).contains("Synthetic shared issue"));
+    }
+    for who in ["b", "n"] {
+        let read = dispatch(&app, Some(who), Method::GET, &path, None).await;
+        assert_eq!(read.status(), StatusCode::OK);
+        let read: Value = serde_json::from_slice(&body(read).await).unwrap();
+        assert_eq!(read["templateVersionId"], first.id);
+        assert_eq!(read["issuedSnapshot"], *snapshot);
+    }
+    let replay = dispatch(&app, Some("b"), Method::POST, create_path, Some(payload)).await;
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(serde_json::from_slice::<Value>(&body(replay).await).unwrap()["issuedSnapshot"], *snapshot);
+    let draft_id = draft["id"].as_str().unwrap();
+    let attempt_to_issue = dispatch(
+        &app, Some("b"), Method::POST, &format!("/api/prescriptions/{draft_id}/sign"),
+        Some(json!({"expectedRevision":0,"acknowledgeWarnings":true})),
+    ).await;
+    assert!(matches!(attempt_to_issue.status(), StatusCode::FORBIDDEN | StatusCode::NOT_FOUND));
+    let after = service::prescription_document(&pool, &prescriber, id.into(), false).await.unwrap();
+    assert_eq!(after.issued_snapshot, issued.issued_snapshot);
+    assert_eq!(after.asset_ids, issued.asset_ids);
+    assert_eq!(after.doc_json, issued.doc_json);
+    for who in ["a", "x"] {
+        let denied = dispatch(&app, Some(who), Method::GET, &path, None).await;
+        assert_eq!(denied.status(), StatusCode::NOT_FOUND);
+    }
+    let mut conn = pool.get().unwrap();
+    assert_eq!(db::list_template_version_asset_ids(&mut conn, &first.id).unwrap(), vec![PRIVATE_ASSET.to_owned()]);
+    for (clinic, client) in [("c", "new-after-revoke"), ("c", "nursing-not-allowed"), ("c", "foreign-rx"), ("other", "foreign-rx")] {
+        assert!(db::find_prescription_by_client_id(&mut conn, clinic, client).unwrap().is_none());
+    }
 }

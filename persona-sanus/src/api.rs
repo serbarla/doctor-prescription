@@ -1158,6 +1158,8 @@ pub struct Template {
     pub id: String,
     pub owner_type: String,
     pub owner_id: String,
+    #[serde(default)]
+    pub shared: bool,
     pub name: String,
     pub status: String,
     pub current_version_id: Option<String>,
@@ -1173,11 +1175,52 @@ struct TemplatesResponse {
     templates: Vec<Template>,
 }
 
-pub async fn fetch_templates() -> Result<Vec<Template>, String> {
-    let value = get_json("/api/templates").await?;
-    let response: TemplatesResponse = serde_json::from_value(value)
-        .map_err(|_| "No se pudo leer la lista de plantillas.".to_owned())?;
+pub async fn fetch_templates() -> Result<Vec<Template>, RequestError> {
+    let value = get_json_typed("/api/templates").await?;
+    let response: TemplatesResponse = serde_json::from_value(value).map_err(|_| {
+        RequestError::Response("No se pudo leer la lista de plantillas.".to_owned())
+    })?;
     Ok(response.templates)
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TemplateShare {
+    pub id: String,
+    pub version_id: String,
+    pub template_name: String,
+    pub version_no: i32,
+    pub status: String,
+    pub can_review: bool,
+    pub can_withdraw: bool,
+}
+
+#[derive(Deserialize)]
+struct TemplateSharesResponse {
+    shares: Vec<TemplateShare>,
+}
+
+pub async fn fetch_template_shares() -> Result<Vec<TemplateShare>, String> {
+    let value = get_json("/api/template-shares").await?;
+    let response: TemplateSharesResponse = serde_json::from_value(value)
+        .map_err(|_| "No se pudo leer la lista de solicitudes.".to_owned())?;
+    Ok(response.shares)
+}
+
+pub async fn submit_template_share(version_id: &str) -> Result<(), String> {
+    post_json("/api/template-shares", json!({ "version_id": version_id }))
+        .await
+        .map(|_| ())
+}
+
+pub async fn transition_template_share(id: &str, action: &str) -> Result<(), String> {
+    let id = opaque_segment(id).map_err(|error| error.to_string())?;
+    post_json(
+        &format!("/api/template-shares/{id}"),
+        json!({ "action": action }),
+    )
+    .await
+    .map(|_| ())
 }
 
 pub async fn fetch_template(id: &str) -> Result<Template, String> {
@@ -1304,6 +1347,27 @@ pub async fn fetch_assets() -> Result<AssetLibrary, String> {
     let value = get_json("/api/assets").await?;
     serde_json::from_value(value)
         .map_err(|_| "No se pudo leer la biblioteca de imágenes.".to_owned())
+}
+
+pub(crate) async fn template_image_source(asset_id: &str) -> Result<String, String> {
+    let asset_id = opaque_segment(asset_id).map_err(|error| error.to_string())?;
+    let value = get_json(&format!("/api/assets/{asset_id}/url")).await?;
+    let source = value["url"]
+        .as_str()
+        .ok_or_else(|| "No se pudo leer la dirección de la imagen.".to_owned())?;
+    #[cfg(feature = "desktop")]
+    if source == format!("/api/assets/{asset_id}/content") {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+        let content_type = value["asset"]["contentType"]
+            .as_str()
+            .ok_or_else(|| "No se pudo leer el tipo de imagen.".to_owned())?;
+        let bytes = crate::http::get_authenticated_bytes(source).await?;
+        let mut data_url = format!("data:{content_type};base64,");
+        STANDARD.encode_string(bytes, &mut data_url);
+        return Ok(data_url);
+    }
+    Ok(source.to_owned())
 }
 
 pub async fn upload_asset(file_name: String, bytes: Vec<u8>) -> Result<AssetRow, String> {

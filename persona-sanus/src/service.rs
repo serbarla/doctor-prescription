@@ -1427,21 +1427,10 @@ fn template_access(
     if clinic_id.is_none() || template.clinic_id.as_deref() != clinic_id {
         return Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()));
     }
-    if is_administrator || (is_nursing && !write) {
-        if template.owner_type == "clinic" && Some(template.owner_id.as_str()) == clinic_id {
-            return Ok(());
-        }
-        return Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()));
-    }
-    let Some(doctor_id) = doctor_id else {
-        return Err(AuthError::Forbidden(
-            "El rol de doctor es necesario para gestionar plantillas.".to_owned(),
-        ));
-    };
-    let own = template.owner_type == "doctor" && template.owner_id == doctor_id;
+    let own = template.owner_type == "doctor" && Some(template.owner_id.as_str()) == doctor_id;
     let clinic_master =
         template.owner_type == "clinic" && Some(template.owner_id.as_str()) == clinic_id;
-    if own || (!write && clinic_master) {
+    if own || (clinic_master && (is_administrator || (!write && (is_nursing || doctor_id.is_some())))) {
         return Ok(());
     }
     Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()))
@@ -1473,14 +1462,35 @@ pub async fn list_templates(
         let mut result = Vec::with_capacity(rows.len());
         for template in rows {
             let version = match template.current_version_id.as_deref() {
-                Some(id) => db::find_template_version_by_id(connection, id)?,
+                Some(id) => db::find_template_version(connection, &template.id, id)?,
                 None => None,
             };
             result.push((template, version));
         }
+        let mut previous = String::new();
+        for (template_id, version_id) in crate::template_sharing::approved_versions(connection, &clinic_id, None)? {
+            if template_id == previous {
+                continue;
+            }
+            previous = template_id;
+            let template = db::find_template_by_id(connection, &previous)?.ok_or(AuthError::Internal)?;
+            if Some(template.owner_id.as_str()) == doctor_id.as_deref() {
+                continue;
+            }
+            let version = db::find_template_version(connection, &template.id, &version_id)?.ok_or(AuthError::Internal)?;
+            result.push((shared_template_head(template, &version), Some(version)));
+        }
         Ok(result)
     })
     .await
+}
+
+fn shared_template_head(mut template: db::Template, version: &db::TemplateVersion) -> db::Template {
+    template.current_version_id = Some(version.id.clone());
+    template.status = "published".to_owned();
+    template.updated_at.clone_from(&version.updated_at);
+    template.client_id = None;
+    template
 }
 
 pub async fn get_template(
@@ -1491,20 +1501,37 @@ pub async fn get_template(
     let is_administrator = actor.can_administer();
     let is_nursing = actor.role() == Some(Role::Nursing);
     let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
-    let clinic_id = actor.clinic.as_ref().map(|clinic| clinic.id.clone());
+    let clinic_id = actor.clinic_id()?.to_owned();
     auth_server::with_conn(pool, move |connection| {
         let template = db::find_template_by_id(connection, &template_id)?
             .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
-        template_access(
+        match template_access(
             is_administrator,
             is_nursing,
             doctor_id.as_deref(),
-            clinic_id.as_deref(),
+            Some(&clinic_id),
             &template,
             false,
-        )?;
-        let versions = db::list_template_versions(connection, &template.id)?;
-        Ok((template, versions))
+        ) {
+            Ok(()) => {
+                let versions = db::list_template_versions(connection, &template.id)?;
+                Ok((template, versions))
+            }
+            Err(error) => {
+                if !(is_administrator || is_nursing || doctor_id.is_some())
+                    || template.owner_type != "doctor"
+                    || template.clinic_id.as_deref() != Some(&clinic_id)
+                {
+                    return Err(error);
+                }
+                let versions = crate::template_sharing::approved_versions(connection, &clinic_id, Some(&template.id))?
+                    .into_iter()
+                    .map(|(_, version)| db::find_template_version(connection, &template.id, &version)?.ok_or(AuthError::Internal))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let version = versions.first().ok_or(error)?;
+                Ok((shared_template_head(template, version), versions))
+            }
+        }
     })
     .await
 }
@@ -1570,14 +1597,13 @@ pub async fn create_template(
                 .filter(|value| !value.is_empty());
             if let Some(client_id) = client_id {
                 if let Some(existing) = db::find_template_by_client_id(connection, client_id)? {
-                    template_access(
-                        is_administrator,
-                        false,
-                        doctor_id.as_deref(),
-                        Some(&clinic_id),
-                        &existing,
-                        true,
-                    )?;
+                    if existing.clinic_id.as_deref() != Some(&clinic_id)
+                        || existing.owner_type != owner_type
+                        || existing.owner_id != owner_id
+                        || existing.created_by.as_deref() != Some(&actor_id)
+                    {
+                        return Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()));
+                    }
                     return Ok(existing);
                 }
             }
@@ -1638,7 +1664,7 @@ pub async fn create_template(
 
 fn validated_template_assets(
     connection: &mut SqliteConnection,
-    clinic_id: Option<&str>,
+    template: &db::Template,
     doc_json: &str,
 ) -> Result<crate::forms::TemplateDocument, AuthError> {
     let document = crate::forms::parse_document(doc_json).map_err(AuthError::BadRequest)?;
@@ -1649,7 +1675,13 @@ fn validated_template_assets(
         .chain(document.letterhead.logo_asset_id.as_deref())
     {
         db::find_asset_by_id(connection, asset_id)?
-            .filter(|asset| clinic_id == Some(asset.clinic_id.as_str()) && asset.status == "ready")
+            .filter(|asset| {
+                template.clinic_id.as_deref() == Some(asset.clinic_id.as_str())
+                    && asset.status == "ready"
+                    && (asset.owner_type == "clinic"
+                        || (template.owner_type == "doctor"
+                            && doctor_owns_asset(asset, Some(&template.owner_id))))
+            })
             .ok_or_else(|| {
                 AuthError::BadRequest(
                     "La plantilla referencia una imagen que no está disponible.".to_owned(),
@@ -1691,7 +1723,7 @@ pub async fn create_template_version(
                     "La plantilla está archivada.".to_owned(),
                 ));
             }
-            validated_template_assets(connection, clinic_id.as_deref(), &doc_json)?;
+            validated_template_assets(connection, &template, &doc_json)?;
             let version_no =
                 db::latest_template_version_no(connection, &template_id)?.unwrap_or(0) + 1;
             let id = Uuid::now_v7().to_string();
@@ -1761,7 +1793,7 @@ pub async fn update_template_version(
             }
             let version = db::find_template_version(connection, &template.id, &version_id)?
                 .ok_or_else(|| AuthError::NotFound("Versión no encontrada.".to_owned()))?;
-            validated_template_assets(connection, clinic_id.as_deref(), &doc_json)?;
+            validated_template_assets(connection, &template, &doc_json)?;
             let updated = db::update_template_version_draft(
                 connection,
                 &version.id,
@@ -1834,8 +1866,7 @@ pub async fn publish_template_version(
                 ));
             }
             db::set_template_published(connection, &template.id, &version.id, &at)?;
-            let document =
-                validated_template_assets(connection, clinic_id.as_deref(), &version.doc_json)?;
+            let document = validated_template_assets(connection, &template, &version.doc_json)?;
             let mut asset_ids: Vec<String> = document
                 .images
                 .into_iter()
@@ -2156,12 +2187,13 @@ pub async fn delete_asset(
         let at = auth_server::now();
         db::immediate_transaction(connection, |connection| {
             let asset = db::find_asset_by_id(connection, &asset_id)?
-                .filter(|asset| asset.clinic_id == clinic_id)
+                .filter(|asset| {
+                    asset.clinic_id == clinic_id
+                        && (asset.owner_type == "clinic"
+                            || doctor_owns_asset(asset, doctor_id.as_deref()))
+                })
                 .ok_or_else(|| AuthError::NotFound("Imagen no encontrada.".to_owned()))?;
-            let owns = is_administrator
-                || (asset.owner_type == "doctor"
-                    && doctor_id.as_deref() == Some(asset.owner_id.as_str()));
-            if !owns {
+            if asset.owner_type == "clinic" && !is_administrator {
                 return Err(AuthError::Forbidden(
                     "No puedes eliminar esta imagen.".to_owned(),
                 ));
@@ -2194,11 +2226,25 @@ pub async fn delete_asset(
     storage.delete_object(&object_key).await
 }
 
-pub async fn list_assets(pool: &DbPool, actor: &ActorContext) -> Result<Vec<db::Asset>, AuthError> {
+fn doctor_owns_asset(asset: &db::Asset, doctor_id: Option<&str>) -> bool {
+    asset.owner_type == "doctor" && doctor_id == Some(asset.owner_id.as_str())
+}
+
+pub async fn list_assets(
+    pool: &DbPool,
+    actor: &ActorContext,
+) -> Result<(Vec<db::Asset>, usize), AuthError> {
     actor.require_patient_read()?;
     let clinic_id = actor.clinic_id()?.to_owned();
+    let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
     auth_server::with_conn(pool, move |connection| {
-        db::list_assets_by_clinic(connection, &clinic_id).map_err(AuthError::from)
+        let mut assets = db::list_assets_by_clinic(connection, &clinic_id)?;
+        let used = assets.iter().filter(|asset| asset.kind == "image").count();
+        assets.retain(|asset| {
+            asset.status == "ready"
+                && (asset.owner_type == "clinic" || doctor_owns_asset(asset, doctor_id.as_deref()))
+        });
+        Ok((assets, used))
     })
     .await
 }
@@ -2210,12 +2256,53 @@ pub async fn asset_for_read(
 ) -> Result<db::Asset, AuthError> {
     actor.require_patient_read()?;
     let clinic_id = actor.clinic_id()?.to_owned();
+    let doctor_id = actor.doctor.as_ref().map(|doctor| doctor.id.clone());
+    let can_read_shared =
+        actor.can_administer() || actor.role() == Some(Role::Nursing) || doctor_id.is_some();
     auth_server::with_conn(pool, move |connection| {
-        db::find_asset_by_id(connection, &asset_id)?
+        let not_found = || AuthError::NotFound("Imagen no encontrada.".to_owned());
+        let asset = db::find_asset_by_id(connection, &asset_id)?
             .filter(|asset| asset.clinic_id == clinic_id && asset.status == "ready")
-            .ok_or_else(|| AuthError::NotFound("Imagen no encontrada.".to_owned()))
+            .ok_or_else(not_found)?;
+        if asset.owner_type == "clinic"
+            || doctor_owns_asset(&asset, doctor_id.as_deref())
+            || (can_read_shared
+                && asset.owner_type == "doctor"
+                && asset_has_approved_pin(connection, &asset)?)
+        {
+            Ok(asset)
+        } else {
+            Err(not_found())
+        }
     })
     .await
+}
+
+fn asset_has_approved_pin(connection: &mut SqliteConnection, asset: &db::Asset) -> QueryResult<bool> {
+    use diesel::sql_types::{Bool, Text};
+
+    #[derive(QueryableByName)]
+    struct ApprovedPin {
+        #[diesel(sql_type = Bool)]
+        approved: bool,
+    }
+
+    Ok(diesel::sql_query(
+        "SELECT EXISTS (
+            SELECT 1 FROM template_version_assets pin
+            JOIN template_versions v ON v.id = pin.template_version_id
+            JOIN template_shares s ON s.version_id = v.id
+            JOIN templates t ON t.id = v.template_id AND t.clinic_id = s.clinic_id
+            WHERE pin.asset_id = ? AND s.clinic_id = ? AND t.owner_id = ?
+                AND s.status = 'approved' AND v.status = 'published'
+                AND t.owner_type = 'doctor' AND t.status <> 'archived'
+        ) AS approved",
+    )
+    .bind::<Text, _>(&asset.id)
+    .bind::<Text, _>(&asset.clinic_id)
+    .bind::<Text, _>(&asset.owner_id)
+    .get_result::<ApprovedPin>(connection)?
+    .approved)
 }
 
 fn clinic_name(value: &str) -> Result<String, AuthError> {
@@ -2872,6 +2959,23 @@ fn template_version_for_prescription(
     Ok(version)
 }
 
+fn require_template_pin_access(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    doctor_id: Option<&str>,
+    version_id: &str,
+    allow_share: bool,
+) -> Result<(), AuthError> {
+    let version = template_version_for_prescription(connection, clinic_id, version_id)?;
+    let template = db::find_template_by_id(connection, &version.template_id)?.ok_or(AuthError::Internal)?;
+    if template.owner_type == "clinic" || Some(template.owner_id.as_str()) == doctor_id
+        || (allow_share && crate::template_sharing::is_approved(connection, clinic_id, version_id)?)
+    {
+        return Ok(());
+    }
+    Err(AuthError::NotFound("Versión de plantilla no encontrada.".to_owned()))
+}
+
 fn prescription_warnings(
     connection: &mut SqliteConnection,
     prescription: &db::Prescription,
@@ -2987,6 +3091,14 @@ pub async fn create_prescription(
                 db::find_prescription_by_client_id(connection, &clinic_id, &client_id)?
             {
                 require_prescription_read(Some(role), doctor_id.as_deref(), &existing)?;
+                if existing.patient_id != patient_id
+                    || existing.template_version_id.as_deref() != Some(template_version_id.as_str())
+                {
+                    return Err(AuthError::Conflict("El identificador de cliente ya está en uso.".to_owned()));
+                }
+                if existing.status == "draft" {
+                    require_template_pin_access(connection, &clinic_id, doctor_id.as_deref(), &template_version_id, role == Role::Doctor)?;
+                }
                 if prescription_id
                     .as_ref()
                     .is_some_and(|id| id != &existing.id)
@@ -3012,17 +3124,25 @@ pub async fn create_prescription(
                 })?;
             let template = db::find_template_by_id(connection, &version.template_id)?
                 .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
-            template_access(
+            let shared = match template_access(
                 false,
                 role == Role::Nursing,
                 doctor_id.as_deref(),
                 Some(&clinic_id),
                 &template,
                 false,
-            )?;
+            ) {
+                Ok(()) => false,
+                Err(error) => {
+                    if role != Role::Doctor || !crate::template_sharing::is_approved(connection, &clinic_id, &version.id)? {
+                        return Err(error);
+                    }
+                    true
+                }
+            };
             if template.status == "archived"
                 || version.status != "published"
-                || template.current_version_id.as_deref() != Some(version.id.as_str())
+                || (!shared && template.current_version_id.as_deref() != Some(version.id.as_str()))
             {
                 return Err(AuthError::BadRequest(
                     "Selecciona la versión publicada vigente de una plantilla no archivada."
@@ -4091,6 +4211,9 @@ pub async fn prescription_document(
             ));
         }
         let document = if prescription.status == "draft" {
+            if let Some(version_id) = prescription.template_version_id.as_deref() {
+                require_template_pin_access(connection, &clinic_id, doctor_id.as_deref(), version_id, role != Role::Secretary)?;
+            }
             live_document_locked(connection, prescription, clinic_id, actor_name)?
         } else {
             issued_prescription_document(connection, &prescription)?
@@ -4478,6 +4601,9 @@ pub async fn sign_prescription(
                 ));
             }
             prescription_sign_allowed(role, Some(doctor_id), &prescription)?;
+            if let Some(version_id) = prescription.template_version_id.as_deref() {
+                require_template_pin_access(connection, &clinic_id, Some(doctor_id), version_id, true)?;
+            }
             let warnings = prescription_warnings(connection, &prescription)?;
             if !warnings.is_empty() && !input.acknowledge_warnings {
                 return Err(AuthError::UnacknowledgedWarnings(warnings));
@@ -4636,6 +4762,9 @@ pub async fn supersede_prescription(
                 return prescription_detail_locked(connection, existing);
             }
             prescription_transition_allowed(role, doctor_id.as_deref(), &original)?;
+            if let Some(version_id) = original.template_version_id.as_deref() {
+                require_template_pin_access(connection, &clinic_id, doctor_id.as_deref(), version_id, true)?;
+            }
             let warnings = prescription_warnings(connection, &original)?;
             if !warnings.is_empty() && !input.acknowledge_warnings {
                 return Err(AuthError::UnacknowledgedWarnings(warnings));

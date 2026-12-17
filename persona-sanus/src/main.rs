@@ -3,6 +3,8 @@ mod api;
 
 #[cfg(feature = "server")]
 mod api_server;
+#[cfg(all(test, feature = "server"))]
+mod approved_template_sharing_tests;
 mod auth;
 #[cfg(feature = "desktop")]
 mod desktop_local;
@@ -57,6 +59,8 @@ mod server;
 mod service;
 #[cfg(feature = "server")]
 mod sync_server;
+#[cfg(feature = "server")]
+mod template_sharing;
 mod ui;
 #[cfg(any(feature = "server", feature = "desktop"))]
 #[allow(dead_code)]
@@ -413,7 +417,7 @@ fn populate_local_cache(profile: &Me) {
             if !current() {
                 return;
             }
-            for template in templates {
+            for template in templates.into_iter().filter(|template| !template.shared) {
                 let value = serde_json::json!({
                     "id": template.id,
                     "clinic_id": clinic_id,
@@ -428,13 +432,12 @@ fn populate_local_cache(profile: &Me) {
                     "created_by": actor_id,
                 });
                 let _ = desktop_local::cache_template(&mut conn, &value);
-                let mut versions = template.versions.clone();
-                if let Some(current) = template.current_version.as_ref() {
-                    if !versions.iter().any(|version| version.id == current.id) {
-                        versions.push(current.clone());
-                    }
-                }
-                for version in &versions {
+                let versions = &template.versions;
+                for version in versions.iter().chain(
+                    template.current_version.iter().filter(|current| {
+                        !versions.iter().any(|version| version.id == current.id)
+                    }),
+                ) {
                     let version_value = serde_json::json!({
                         "id": version.id,
                         "template_id": template.id,
@@ -1275,14 +1278,16 @@ fn cache_template_for_offline(
     conn: &mut diesel::sqlite::SqliteConnection,
     template: &api::Template,
 ) {
-    let _ = desktop_local::cache_template(conn, &cache_template_value(template));
-    let mut versions = template.versions.clone();
-    if let Some(current) = template.current_version.as_ref() {
-        if !versions.iter().any(|version| version.id == current.id) {
-            versions.push(current.clone());
-        }
+    if template.shared {
+        return;
     }
-    for version in &versions {
+    let _ = desktop_local::cache_template(conn, &cache_template_value(template));
+    let versions = &template.versions;
+    for version in versions.iter().chain(
+        template.current_version.iter().filter(|current| {
+            !versions.iter().any(|version| version.id == current.id)
+        }),
+    ) {
         let _ = desktop_local::cache_template_version(
             conn,
             &cache_version_value(&template.id, version),
@@ -1490,6 +1495,7 @@ fn create_template_offline(
         id: created.id,
         owner_type: owner_type.to_owned(),
         owner_id,
+        shared: false,
         name: name.trim().to_owned(),
         status: "draft".to_owned(),
         current_version_id: None,
@@ -5652,61 +5658,47 @@ fn PatientEdit(id: String) -> Element {
     }
 }
 
+fn template_editable(profile: &Me, template: &api::Template) -> bool {
+    !template.shared
+        && match template.owner_type.as_str() {
+            "doctor" => profile.doctor.as_ref().is_some_and(|doctor| doctor.id == template.owner_id),
+            "clinic" => profile.is_administrator()
+                && profile.clinic.as_ref().is_some_and(|clinic| clinic.id == template.owner_id),
+            _ => false,
+        }
+}
+
+fn template_scope_key(profile: &Me) -> String {
+    format!(
+        "{}:{}:{}:{}:{}",
+        profile.profile.id,
+        profile.clinic.as_ref().map(|clinic| clinic.id.as_str()).unwrap_or_default(),
+        profile.role.as_deref().unwrap_or_default(),
+        profile.doctor.as_ref().map(|doctor| doctor.id.as_str()).unwrap_or_default(),
+        profile.solo_owner,
+    )
+}
+
+#[cfg(feature = "desktop")]
+fn offline_templates(conn: &mut diesel::sqlite::SqliteConnection) -> Result<Vec<api::Template>, String> {
+    desktop_local::list_templates(conn).map(|rows| {
+        rows.into_iter()
+            .filter_map(|row| serde_json::from_value::<api::Template>(row).ok())
+            .filter(|template| !template.shared)
+            .collect()
+    })
+}
+
 #[component]
 fn Templates() -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
     let navigator = use_navigator();
-    let mut templates = use_signal(Vec::<api::Template>::new);
-    let mut message = use_signal(String::new);
-    let mut loaded = use_signal(|| false);
-    let refresh = use_signal(|| 0);
-
     use_effect(move || {
-        let _ = refresh();
-        if !checked() {
-            return;
-        }
-        if user().is_none() {
+        if checked() && user().is_none() {
             navigator.replace(Route::AuthPage {});
-            return;
         }
-        spawn(async move {
-            match http::get_json_typed("/api/templates").await {
-                Ok(value) => {
-                    match serde_json::from_value::<Vec<api::Template>>(value["templates"].clone()) {
-                        Ok(rows) => {
-                            message.set(String::new());
-                            templates.set(rows);
-                        }
-                        Err(_) => message.set("No se pudo leer la lista de plantillas.".to_owned()),
-                    }
-                }
-                Err(_error) => {
-                    #[cfg(feature = "desktop")]
-                    if let Ok(mut conn) = open_cache_for_network_error(&_error).await {
-                        match desktop_local::list_templates(&mut conn).and_then(|rows| {
-                            rows.into_iter()
-                                .map(|row| {
-                                    serde_json::from_value(row).map_err(|error| error.to_string())
-                                })
-                                .collect::<Result<Vec<api::Template>, String>>()
-                        }) {
-                            Ok(rows) => {
-                                templates.set(rows);
-                                message.set(String::new());
-                                loaded.set(true);
-                                return;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                    message.set("No se pudo cargar la lista de plantillas.".to_owned());
-                }
-            }
-            loaded.set(true);
-        });
     });
 
     if !checked() || user().is_none() {
@@ -5733,31 +5725,99 @@ fn Templates() -> Element {
             }
         };
     }
-    if !loaded() {
-        return rsx! {
-            PageShell { id: "templates-page".to_owned(),
-                PageHeader {
-                    title: "Plantillas".to_owned(),
-                    subtitle: Some("Plantillas del médico y maestras de la clínica, con su versión vigente.".to_owned()),
-                    ButtonLink {
-                        to: Route::TemplateNew {},
-                        variant: ButtonVariant::Primary,
-                        active_class: None,
-                        extra_class: String::new(),
-                        "Nueva plantilla"
+    let scope = template_scope_key(&profile);
+    rsx! { TemplateShelf { key: "{scope}", profile } }
+}
+
+enum TemplateShareChange {
+    Submit(String),
+    Transition(String, &'static str),
+}
+
+#[component]
+fn TemplateShelf(profile: Me) -> Element {
+    let mut templates = use_signal(|| None::<Result<Vec<api::Template>, String>>);
+    let mut shares = use_signal(|| None::<Result<Vec<api::TemplateShare>, String>>);
+    let mut feedback = use_signal(|| None::<Result<&'static str, String>>);
+    let mut busy = use_signal(|| false);
+    let mut loading = use_signal(|| true);
+    let mut refresh = use_signal(|| 0_u32);
+    let mut load_epoch = use_signal(|| 0_u32);
+    let sync = use_context::<Signal<SyncStatus>>();
+    let online = use_memo(move || !cfg!(feature = "desktop") || sync.read().online);
+
+    use_effect(move || {
+        let _ = refresh();
+        let online = online();
+        let request = *load_epoch.peek() + 1;
+        load_epoch.set(request);
+        loading.set(true);
+        if !online {
+            shares.set(None);
+        }
+        spawn(async move {
+            let rows = match api::fetch_templates().await {
+                Ok(rows) => Ok(rows),
+                Err(error) => {
+                    #[cfg(feature = "desktop")]
+                    if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                        if let Ok(rows) = offline_templates(&mut conn) {
+                            if request == *load_epoch.peek() {
+                                templates.set(Some(Ok(rows)));
+                            }
+                            return;
+                        }
                     }
+                    Err(error.to_string())
                 }
-                LoadingState {}
+            };
+            if request == *load_epoch.peek() {
+                templates.set(Some(rows));
             }
-        };
-    }
-    let rows = templates();
+        });
+        if online {
+            spawn(async move {
+                let result = api::fetch_template_shares().await;
+                if request == *load_epoch.peek() {
+                    shares.set(Some(result));
+                    loading.set(false);
+                }
+            });
+        }
+    });
+
+    let mut change_share = move |change: TemplateShareChange| {
+        if *busy.peek() || *loading.peek() || !*online.peek() {
+            return;
+        }
+        busy.set(true);
+        feedback.set(None);
+        spawn(async move {
+            let result = match change {
+                TemplateShareChange::Submit(version_id) => api::submit_template_share(&version_id)
+                    .await
+                    .map(|_| "Versión enviada a revisión."),
+                TemplateShareChange::Transition(id, action) => api::transition_template_share(&id, action)
+                    .await
+                    .map(|_| "Solicitud actualizada."),
+            };
+            feedback.set(Some(result));
+            busy.set(false);
+            loading.set(true);
+            refresh += 1;
+        });
+    };
+    let share_disabled = busy() || loading() || !online();
+    let templates = templates.read();
+    let shares_result = shares.read();
+    let share_rows = shares_result.as_ref().and_then(|result| result.as_ref().ok());
+    let online = online();
 
     rsx! {
         PageShell { id: "templates-page".to_owned(),
             PageHeader {
                 title: "Plantillas".to_owned(),
-                subtitle: Some("Plantillas del médico y maestras de la clínica, con su versión vigente.".to_owned()),
+                subtitle: Some("Plantillas propias, maestras y versiones compartidas aprobadas.".to_owned()),
                 ButtonLink {
                     to: Route::TemplateNew {},
                     variant: ButtonVariant::Primary,
@@ -5766,19 +5826,20 @@ fn Templates() -> Element {
                     "Nueva plantilla"
                 }
             }
-            if !message().is_empty() {
-                ErrorText { text: message() }
-            }
-            if rows.is_empty() && message().is_empty() {
-                EmptyState { title: "Todavía no hay plantillas.".to_owned(), description: String::new() }
-            } else {
-                div { class: "ui-list",
-                    for template in rows {
+            match templates.as_ref() {
+                None => rsx! { LoadingState {} },
+                Some(Err(error)) => rsx! { ErrorText { text: error.clone() } },
+                Some(Ok(rows)) if !rows.iter().any(|row| online || !row.shared) => rsx! {
+                    EmptyState { title: "Todavía no hay plantillas.".to_owned(), description: String::new() }
+                },
+                Some(Ok(rows)) => rsx! {
+                    div { class: "ui-list",
+                    for template in rows.iter().filter(|row| online || !row.shared) {
                         ListRow {
                             key: "{template.id}",
                             title: template.name.clone(),
                             meta: vec![
-                                template_owner_label(&template.owner_type).to_owned(),
+                                if template.shared { "Compartida por la clínica" } else { template_owner_label(&template.owner_type) }.to_owned(),
                                 template_status_label(&template.status).to_owned(),
                                 template
                                     .current_version
@@ -5794,23 +5855,32 @@ fn Templates() -> Element {
                                 TemplateStatusBadge { status: template.status.clone() }
                             }),
                             if template.status != "archived" {
-                                if profile.can_create_prescriptions() && template.status == "published" {
-                                    if let Some(version) = template.current_version.as_ref().filter(|version| version.status == "published") {
-                                        ButtonLink {
-                                            to: Route::PrescriptionNew { patient_id: None, template_id: Some(version.id.clone()) },
-                                            variant: ButtonVariant::Secondary,
-                                            active_class: None,
-                                            extra_class: String::new(),
-                                            "Usar para receta"
-                                        }
+                                if let Some(version) = eligible_prescription_version(template, &profile) {
+                                    ButtonLink {
+                                        to: Route::PrescriptionNew { patient_id: None, template_id: Some(version.id.clone()) },
+                                        variant: ButtonVariant::Secondary,
+                                        active_class: None,
+                                        extra_class: String::new(),
+                                        "Usar para receta"
                                     }
                                 }
-                                ButtonLink {
-                                    to: Route::TemplateEdit { id: template.id.clone() },
-                                    variant: ButtonVariant::Secondary,
-                                    active_class: None,
-                                    extra_class: String::new(),
-                                    "Editar"
+                                if template_editable(&profile, template) {
+                                    ButtonLink {
+                                        to: Route::TemplateEdit { id: template.id.clone() },
+                                        variant: ButtonVariant::Secondary,
+                                        active_class: None,
+                                        extra_class: String::new(),
+                                        "Editar"
+                                    }
+                                    if profile.is_doctor() && template.owner_type == "doctor" && eligible_current_version(template).is_some() && online {
+                                        TemplateShareSubmission {
+                                            template_id: template.id.clone(),
+                                            template_name: template.name.clone(),
+                                            shares,
+                                            disabled: share_disabled,
+                                            on_submit: move |version_id| change_share(TemplateShareChange::Submit(version_id)),
+                                        }
+                                    }
                                 }
                                 ButtonLink {
                                     to: Route::TemplatePreview { id: template.id.clone() },
@@ -5820,6 +5890,213 @@ fn Templates() -> Element {
                                     "Vista previa"
                                 }
                             }
+                        }
+                    }
+                    }
+                },
+            }
+            SectionCard {
+                title: "Solicitudes para compartir".to_owned(),
+                description: Some("La aprobación solo permite usar la versión revisada. Publicar otra versión no la comparte.".to_owned()),
+                if busy() {
+                    LoadingState { label: "Actualizando solicitud...".to_owned() }
+                }
+                if let Some(result) = feedback() {
+                    div {
+                        tabindex: "-1",
+                        onmounted: move |event| async move { let _ = event.set_focus(true).await; },
+                        match result {
+                            Ok(text) => rsx! {
+                                div { role: "status",
+                                    Notice { tone: NoticeTone::Success, p { "{text}" } }
+                                }
+                            },
+                            Err(error) => rsx! { ErrorText { text: error } },
+                        }
+                    }
+                }
+                if !online {
+                    HintText { text: "Conéctate a internet para revisar o compartir plantillas.".to_owned() }
+                } else if let Some(rows) = share_rows {
+                    if rows.is_empty() {
+                        EmptyState { title: "No hay solicitudes para compartir.".to_owned(), description: String::new() }
+                    } else {
+                        div { class: "ui-list",
+                            for share in rows {
+                                TemplateShareRow {
+                                    key: "{share.id}",
+                                    share: share.clone(),
+                                    disabled: share_disabled,
+                                    on_action: {
+                                        let id = share.id.clone();
+                                        move |action| change_share(TemplateShareChange::Transition(id.clone(), action))
+                                    },
+                                }
+                            }
+                        }
+                    }
+                } else if loading() {
+                    LoadingState { label: "Cargando solicitudes...".to_owned() }
+                } else if let Some(Err(error)) = shares_result.as_ref() {
+                    ErrorText { text: error.clone() }
+                }
+                if online {
+                    Button {
+                        variant: ButtonVariant::Secondary,
+                        disabled: share_disabled,
+                        onclick: move |_| {
+                            loading.set(true);
+                            refresh += 1;
+                        },
+                        "Actualizar plantillas y solicitudes"
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn TemplateShareSubmission(
+    template_id: String,
+    template_name: String,
+    shares: Signal<Option<Result<Vec<api::TemplateShare>, String>>>,
+    disabled: bool,
+    on_submit: EventHandler<String>,
+) -> Element {
+    let mut open = use_signal(|| false);
+    let mut selected = use_signal(String::new);
+    let mut versions = use_signal(|| None::<Result<Vec<(String, i32)>, String>>);
+    let mut fetching = use_signal(|| false);
+    let share_rows = shares.read();
+    let ready = share_rows.as_ref().is_some_and(Result::is_ok);
+    let available = |id: &str| {
+        share_rows.as_ref().and_then(|rows| rows.as_ref().ok()).is_some_and(|rows| {
+            !rows.iter().any(|row| row.version_id == id)
+        })
+    };
+    let version_rows = versions.read();
+    let chosen = selected();
+    let valid = version_rows.as_ref().and_then(|rows| rows.as_ref().ok())
+        .is_some_and(|rows| rows.iter().any(|(id, _)| id == &chosen && available(id)));
+    rsx! {
+        div { class: "ui-stack",
+            Button {
+                variant: ButtonVariant::Secondary,
+                disabled: !open() && (!ready || disabled),
+                onclick: move |_| {
+                    if open() {
+                        open.set(false);
+                        return;
+                    }
+                    open.set(true);
+                    selected.set(String::new());
+                    if *fetching.peek() || versions.peek().as_ref().is_some_and(Result::is_ok) {
+                        return;
+                    }
+                    versions.set(None);
+                    fetching.set(true);
+                    let id = template_id.clone();
+                    spawn(async move {
+                        let result = api::fetch_template(&id).await.map(|template| {
+                            template.versions.into_iter()
+                                .filter(|version| version.status == "published")
+                                .map(|version| (version.id, version.version_no))
+                                .collect()
+                        });
+                        versions.set(Some(result));
+                        fetching.set(false);
+                    });
+                },
+                if open() { "Cerrar envío" } else { "Compartir versión" }
+            }
+            if open() {
+                match version_rows.as_ref() {
+                    None => rsx! { LoadingState { label: "Cargando versiones publicadas...".to_owned() } },
+                    Some(Err(error)) => rsx! { ErrorText { text: error.clone() } },
+                    Some(Ok(rows)) if !rows.iter().any(|(id, _)| available(id)) => rsx! {
+                        HintText { text: "No hay versiones publicadas disponibles para enviar.".to_owned() }
+                    },
+                    Some(Ok(rows)) => rsx! {
+                        SelectField {
+                            label: format!("Versión publicada de {template_name}"),
+                            value: if valid { chosen } else { String::new() },
+                            onchange: move |value| selected.set(value),
+                            hint: None,
+                            error: None,
+                            disabled: !ready || disabled,
+                            option { value: "", "Selecciona una versión" }
+                            for (id, number) in rows.iter().filter(|(id, _)| available(id)) {
+                                option { key: "{id}", value: "{id}", "Versión {number}" }
+                            }
+                        }
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            disabled: !valid || disabled,
+                            onclick: move |_| on_submit.call(selected()),
+                            "Enviar a revisión"
+                        }
+                    },
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn TemplateShareRow(
+    share: api::TemplateShare,
+    disabled: bool,
+    on_action: EventHandler<&'static str>,
+) -> Element {
+    let (status, tone) = match share.status.as_str() {
+        "pending" => ("Pendiente de revisión", BadgeTone::Cream),
+        "approved" => ("Aprobada", BadgeTone::Mint),
+        "rejected" => ("Rechazada", BadgeTone::Blossom),
+        "withdrawn" => ("Retirada", BadgeTone::Neutral),
+        "revoked" => ("Revocada", BadgeTone::Blossom),
+        _ => ("Desconocida", BadgeTone::Neutral),
+    };
+    let pending = share.status == "pending";
+    let approved = share.status == "approved";
+    let withdraw = share.can_withdraw && (pending || approved);
+    let version = format!("Versión {}", share.version_no);
+    let action_label = format!("Solicitud de {} — {version}", share.template_name);
+    rsx! {
+        ListRow {
+            title: share.template_name,
+            meta: vec![version],
+            badge: Some(rsx! { Badge { tone, "{status}" } }),
+            if withdraw || (share.can_review && (pending || approved)) {
+                div { class: "ui-actions", role: "group", aria_label: action_label,
+                    if share.can_review && pending {
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            disabled,
+                            onclick: move |_| on_action.call("approve"),
+                            "Aprobar"
+                        }
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            disabled,
+                            onclick: move |_| on_action.call("reject"),
+                            "Rechazar"
+                        }
+                    }
+                    if share.can_review && approved {
+                        Button {
+                            variant: ButtonVariant::Danger,
+                            disabled,
+                            onclick: move |_| on_action.call("revoke"),
+                            "Revocar"
+                        }
+                    }
+                    if withdraw {
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            disabled,
+                            onclick: move |_| on_action.call("withdraw"),
+                            "Retirar"
                         }
                     }
                 }
@@ -5999,6 +6276,13 @@ fn TemplateNew() -> Element {
 
 #[component]
 fn TemplateEdit(id: String) -> Element {
+    let actor = use_context::<Signal<Option<Me>>>();
+    let scope = actor.read().as_ref().map(template_scope_key).unwrap_or_default();
+    rsx! { TemplateEditor { key: "{scope}:{id}", id } }
+}
+
+#[component]
+fn TemplateEditor(id: String) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
@@ -6041,6 +6325,9 @@ fn TemplateEdit(id: String) -> Element {
         }
         if user().is_none() {
             navigator.replace(Route::AuthPage {});
+            return;
+        }
+        if !actor.peek().as_ref().is_some_and(Me::can_manage_templates) {
             return;
         }
         template.set(None);
@@ -6204,6 +6491,20 @@ fn TemplateEdit(id: String) -> Element {
             }
         };
     };
+    if !template_editable(&profile, &model) {
+        return rsx! {
+            PageShell { id: "templates-page".to_owned(),
+                ErrorText { text: "Solo el propietario puede editar esta plantilla.".to_owned() }
+                ButtonLink {
+                    to: Route::TemplatePreview { id: model.id },
+                    variant: ButtonVariant::Secondary,
+                    active_class: None,
+                    extra_class: String::new(),
+                    "Vista previa"
+                }
+            }
+        };
+    }
     let draft = model
         .versions
         .iter()
@@ -6459,6 +6760,15 @@ fn TemplateEdit(id: String) -> Element {
 
 #[component]
 fn TemplatePreview(id: String) -> Element {
+    let actor = use_context::<Signal<Option<Me>>>();
+    let scope = actor.read().as_ref().map(template_scope_key).unwrap_or_default();
+    #[cfg(feature = "desktop")]
+    let scope = format!("{scope}:{}", use_context::<Signal<SyncStatus>>().read().online);
+    rsx! { TemplatePreviewDocument { key: "{scope}:{id}", id } }
+}
+
+#[component]
+fn TemplatePreviewDocument(id: String) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
@@ -6468,7 +6778,10 @@ fn TemplatePreview(id: String) -> Element {
     let mut margin = use_signal(|| 15_u32);
     let mut margin_text = use_signal(|| "15".to_owned());
     let mut message = use_signal(String::new);
-    let mut image_sources = use_signal(Vec::<(String, String)>::new);
+    let mut image_sources = use_signal(|| None::<(String, Vec<(String, String)>)>);
+    let mut image_error = use_signal(|| None::<String>);
+    #[cfg(feature = "desktop")]
+    let sync = use_context::<Signal<SyncStatus>>();
     let local_doc = use_signal(|| None::<String>);
     let local_margin_mm = use_signal(|| None::<u32>);
     let local_unsynced = use_signal(|| false);
@@ -6486,32 +6799,34 @@ fn TemplatePreview(id: String) -> Element {
             navigator.replace(Route::AuthPage {});
             return;
         }
+        if !actor.peek().as_ref().is_some_and(Me::can_manage_templates) {
+            return;
+        }
         let load_id = load_id.clone();
-        #[cfg(feature = "desktop")]
-        let local_state = match desktop_local::open_local_db().and_then(|mut conn| {
-            let Some(draft) = desktop_local::load_template_draft(&mut conn, &load_id)? else {
-                return Ok(None);
-            };
-            let template_value = desktop_local::get_local_template(&mut conn, &load_id)?;
-            let images = desktop_local::cached_template_image_sources(&mut conn, &draft.doc_json)?;
-            Ok(Some((draft, template_value, images)))
-        }) {
-            Ok(state) => state,
-            Err(error) => {
-                message.set(format!("No se pudo leer la copia local: {error}"));
-                return;
-            }
-        };
         spawn(async move {
+            #[cfg(feature = "desktop")]
+            let load_local = || {
+                desktop_local::open_local_db().and_then(|mut conn| {
+                    let Some(draft) = desktop_local::load_template_draft(&mut conn, &load_id)? else {
+                        return Ok(None);
+                    };
+                    let template_value = desktop_local::get_local_template(&mut conn, &load_id)?;
+                    let images = desktop_local::cached_template_image_sources(&mut conn, &draft.doc_json)?;
+                    Ok(Some((draft, template_value, images)))
+                })
+            };
             match api::fetch_template(&load_id).await {
                 Ok(found) => {
                     #[cfg(feature = "desktop")]
-                    if let Some((draft, _, images)) = local_state.as_ref() {
+                    if let Some((draft, _, images)) = (!found.shared)
+                        .then(|| load_local().ok().flatten())
+                        .flatten()
+                    {
                         let draft_margin = forms::template_theme_margin(Some(&draft.theme));
                         local_unsynced.set(draft.unsynced);
                         local_margin_mm.set(Some(draft_margin));
-                        local_doc.set(Some(draft.doc_json.clone()));
-                        cached_images.set(images.clone());
+                        local_doc.set(Some(draft.doc_json));
+                        cached_images.set(images);
                         selected.set(Some("__local".to_owned()));
                         margin.set(draft_margin);
                         margin_text.set(draft_margin.to_string());
@@ -6534,8 +6849,10 @@ fn TemplatePreview(id: String) -> Element {
                         return;
                     }
                     #[cfg(feature = "desktop")]
-                    if let Some((draft, Some(template_value), images)) = local_state {
-                        if let Ok(mapped) = serde_json::from_value::<api::Template>(template_value)
+                    if let Ok(Some((draft, Some(template_value), images))) = load_local() {
+                        if let Some(mapped) = serde_json::from_value::<api::Template>(template_value)
+                            .ok()
+                            .filter(|template| !template.shared)
                         {
                             let draft_margin = forms::template_theme_margin(Some(&draft.theme));
                             local_unsynced.set(draft.unsynced);
@@ -6565,57 +6882,64 @@ fn TemplatePreview(id: String) -> Element {
     });
 
     use_effect(move || {
-        let Some(version_id) = selected() else {
+        image_error.set(None);
+        let Some(version_id) = selected().filter(|id| id != "__local") else {
             return;
         };
-        if version_id == "__local" {
-            image_sources.set(cached_images());
-            return;
-        }
-        let Some(found) = template() else {
+        let template = template.read();
+        let Some(found) = template.as_ref() else {
             return;
         };
-        let Some(doc_json) = found
+        let Some(version) = found
             .versions
             .iter()
+            .chain(found.current_version.iter())
             .find(|version| version.id == version_id)
-            .map(|version| version.doc_json.clone())
-            .or_else(|| {
-                found
-                    .current_version
-                    .as_ref()
-                    .map(|version| version.doc_json.clone())
-            })
         else {
             return;
         };
+        let Ok(document) = forms::parse_document(&version.doc_json) else {
+            return;
+        };
+        let mut referenced: Vec<String> = document.letterhead.logo_asset_id.into_iter().collect();
+        referenced.extend(document.images.into_iter().filter_map(|slot| slot.asset_id));
+        if referenced.is_empty() {
+            return;
+        }
+        let shared = found.shared;
         spawn(async move {
-            if let Ok(library) = api::fetch_assets().await {
-                let referenced: Vec<String> = forms::parse_document(&doc_json)
-                    .map(|document| {
-                        let mut ids: Vec<String> =
-                            document.letterhead.logo_asset_id.into_iter().collect();
-                        ids.extend(
-                            document
-                                .images
-                                .iter()
-                                .filter_map(|slot| slot.asset_id.clone()),
-                        );
-                        ids
+            let mut missing = false;
+            let sources = if shared {
+                referenced.sort_unstable();
+                referenced.dedup();
+                let mut sources = Vec::with_capacity(referenced.len());
+                for id in referenced {
+                    if selected.peek().as_deref() != Some(version_id.as_str()) {
+                        return;
+                    }
+                    match api::template_image_source(&id).await {
+                        Ok(url) => sources.push((id, url)),
+                        Err(_) => missing = true,
+                    }
+                }
+                sources
+            } else if let Ok(library) = api::fetch_assets().await {
+                library
+                    .assets
+                    .into_iter()
+                    .filter(|asset| {
+                        (asset.kind == "logo" || asset.kind == "image")
+                            && asset.status == "ready"
+                            && referenced.contains(&asset.id)
                     })
-                    .unwrap_or_default();
-                image_sources.set(
-                    library
-                        .assets
-                        .into_iter()
-                        .filter(|asset| {
-                            (asset.kind == "logo" || asset.kind == "image")
-                                && asset.status == "ready"
-                                && referenced.iter().any(|id| id == &asset.id)
-                        })
-                        .filter_map(|asset| asset.url.map(|url| (asset.id, url)))
-                        .collect(),
-                );
+                    .filter_map(|asset| asset.url.map(|url| (asset.id, url)))
+                    .collect()
+            } else {
+                return;
+            };
+            if selected.peek().as_deref() == Some(version_id.as_str()) {
+                image_sources.set(Some((version_id, sources)));
+                image_error.set(missing.then(|| "No se pudieron cargar todas las imágenes de esta versión.".to_owned()));
             }
         });
     });
@@ -6663,6 +6987,22 @@ fn TemplatePreview(id: String) -> Element {
             }
         };
     };
+    #[cfg(feature = "desktop")]
+    if model.shared && !sync.read().online {
+        return rsx! {
+            PageShell { id: "templates-page".to_owned(),
+                ErrorText { text: "Conéctate a internet para ver una plantilla compartida.".to_owned() }
+                ButtonLink {
+                    to: Route::Templates {},
+                    variant: ButtonVariant::Secondary,
+                    active_class: None,
+                    extra_class: String::new(),
+                    "Volver a plantillas"
+                }
+            }
+        };
+    }
+    let editable = template_editable(&profile, &model);
     let draft_doc = local_doc();
     let selected_local =
         selected().as_deref() == Some("__local") || (selected().is_none() && draft_doc.is_some());
@@ -6688,12 +7028,14 @@ fn TemplatePreview(id: String) -> Element {
                     subtitle: Some("Valores de ejemplo.".to_owned()),
                 }
                 EmptyState { title: "La plantilla todavía no tiene versiones para previsualizar.".to_owned(), description: String::new() }
-                ButtonLink {
-                    to: Route::TemplateEdit { id: model.id.clone() },
-                    variant: ButtonVariant::Secondary,
-                    active_class: None,
-                    extra_class: String::new(),
-                    "Abrir editor"
+                if editable {
+                    ButtonLink {
+                        to: Route::TemplateEdit { id: model.id.clone() },
+                        variant: ButtonVariant::Secondary,
+                        active_class: None,
+                        extra_class: String::new(),
+                        "Abrir editor"
+                    }
                 }
             }
         };
@@ -6714,7 +7056,10 @@ fn TemplatePreview(id: String) -> Element {
     let effective_images = if selected_local {
         cached_images()
     } else {
-        image_sources()
+        image_sources.read().as_ref()
+            .filter(|(id, _)| version.as_ref().is_some_and(|version| &version.id == id))
+            .map(|(_, sources)| sources.clone())
+            .unwrap_or_default()
     };
     let warnings = forms::parse_document(&effective_doc)
         .map(|document| forms::document_warnings(&document))
@@ -6723,6 +7068,8 @@ fn TemplatePreview(id: String) -> Element {
     let versions = model.versions.clone();
     let versions_for_select = versions.clone();
     let versions_for_margin = versions.clone();
+    let prescription_version = eligible_prescription_version(&model, &profile)
+        .filter(|current| version.as_ref().is_some_and(|version| current.id == version.id));
     let local_label = if local_unsynced() {
         "Borrador local sin sincronizar"
     } else {
@@ -6734,6 +7081,15 @@ fn TemplatePreview(id: String) -> Element {
             PageHeader {
                 title: format!("Vista previa A4 — {}", model.name),
                 subtitle: Some("Valores de ejemplo.".to_owned()),
+                if let Some(version) = prescription_version {
+                    ButtonLink {
+                        to: Route::PrescriptionNew { patient_id: None, template_id: Some(version.id.clone()) },
+                        variant: ButtonVariant::Secondary,
+                        active_class: None,
+                        extra_class: String::new(),
+                        "Usar para receta"
+                    }
+                }
                 ButtonLink {
                     to: Route::Templates {},
                     variant: ButtonVariant::Secondary,
@@ -6741,12 +7097,14 @@ fn TemplatePreview(id: String) -> Element {
                     extra_class: String::new(),
                     "Volver a plantillas"
                 }
-                ButtonLink {
-                    to: Route::TemplateEdit { id: model.id.clone() },
-                    variant: ButtonVariant::Secondary,
-                    active_class: None,
-                    extra_class: String::new(),
-                    "Abrir editor"
+                if editable {
+                    ButtonLink {
+                        to: Route::TemplateEdit { id: model.id.clone() },
+                        variant: ButtonVariant::Secondary,
+                        active_class: None,
+                        extra_class: String::new(),
+                        "Abrir editor"
+                    }
                 }
             }
             Card {
@@ -6841,6 +7199,9 @@ fn TemplatePreview(id: String) -> Element {
                         p { class: "ui-hint", "En la proyección se marcan como texto de advertencia, nunca como {{clave}}." }
                     }
                 }
+            }
+            if let Some(error) = image_error() {
+                ErrorText { text: error }
             }
             div { class: "ui-preview-canvas",
                 forms::A4Preview {
@@ -7280,7 +7641,7 @@ fn Prescriptions(status: Option<String>) -> Element {
     }
 }
 
-fn eligible_prescription_version(template: &api::Template) -> Option<&api::TemplateVersion> {
+fn eligible_current_version(template: &api::Template) -> Option<&api::TemplateVersion> {
     template.current_version.as_ref().filter(|version| {
         template.status != "archived"
             && version.status == "published"
@@ -7289,8 +7650,22 @@ fn eligible_prescription_version(template: &api::Template) -> Option<&api::Templ
     })
 }
 
+fn eligible_prescription_version<'a>(template: &'a api::Template, profile: &Me) -> Option<&'a api::TemplateVersion> {
+    if !profile.can_create_prescriptions() || (template.shared && !profile.is_doctor()) {
+        return None;
+    }
+    eligible_current_version(template)
+}
+
 #[component]
 fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> Element {
+    let actor = use_context::<Signal<Option<Me>>>();
+    let scope = actor.read().as_ref().map(template_scope_key).unwrap_or_default();
+    rsx! { PrescriptionDraftForm { key: "{scope}", patient_id, template_id } }
+}
+
+#[component]
+fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>) -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
@@ -7325,14 +7700,20 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
         if version_id.is_empty() {
             return Ok(None);
         }
+        let profile = actor.read();
         let templates = templates.read();
-        let version = templates
-            .iter()
-            .filter_map(eligible_prescription_version)
-            .find(|version| version.id == version_id)
-            .ok_or_else(|| {
-                "La plantilla ya no está disponible. Selecciona otra plantilla.".to_owned()
-            })?;
+        let version = profile.as_ref().and_then(|profile| {
+            templates.iter().find_map(|template| {
+                let version = eligible_prescription_version(template, profile)?;
+                #[cfg(feature = "desktop")]
+                if template.shared && !sync.read().online {
+                    return None;
+                }
+                (version.id == version_id).then_some(version)
+            })
+        }).ok_or_else(|| {
+            "La plantilla ya no está disponible. Selecciona otra plantilla.".to_owned()
+        })?;
         let document = forms::prescription_prefill(&version.doc_json, &version.variables_spec)
             .map_err(|_| "No se pudo cargar la plantilla. Selecciona otra plantilla o pide que corrijan su contenido.".to_owned())?;
         let keys = version
@@ -7399,30 +7780,18 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
             patients_loaded.set(true);
         });
         spawn(async move {
-            if let Ok(found) = api::fetch_templates().await {
-                templates.set(found)
-            } else {
-                #[cfg(feature = "desktop")]
-                {
-                    if let Ok(mut conn) = desktop_local::open_local_db() {
-                        if let Ok(found) = desktop_local::list_templates(&mut conn) {
-                            let mut mapped = Vec::new();
-                            for value in found {
-                                if let Ok(template) = serde_json::from_value::<api::Template>(value)
-                                {
-                                    mapped.push(template);
-                                }
-                            }
-                            templates.set(mapped);
-                        } else {
-                            template_error.set("No se pudieron cargar las plantillas.".to_owned());
-                        }
-                    } else {
-                        template_error.set("No se pudieron cargar las plantillas.".to_owned());
-                    }
+            let result = api::fetch_templates().await;
+            #[cfg(feature = "desktop")]
+            let result = match result {
+                Err(error @ http::RequestError::Network(_)) => {
+                    desktop_local::open_local_db().and_then(|mut conn| offline_templates(&mut conn))
+                        .map_err(|_| error)
                 }
-                #[cfg(not(feature = "desktop"))]
-                template_error.set("No se pudieron cargar las plantillas.".to_owned());
+                result => result,
+            };
+            match result {
+                Ok(found) => templates.set(found),
+                Err(error) => template_error.set(error.to_string()),
             }
             templates_loaded.set(true);
         });
@@ -7445,20 +7814,25 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
             }
         }
         if templates_loaded() && !template_normalized() {
+            let current_profile = actor.read();
+            let Some(profile) = current_profile.as_ref() else {
+                return;
+            };
             template_normalized.set(true);
             if !template_chosen() {
                 let query = template_query.as_deref().unwrap_or_default();
-                selected_template.set(
-                    templates
-                        .read()
-                        .iter()
-                        .find_map(|template| {
-                            let version = eligible_prescription_version(template)?;
-                            (template.id == query || version.id == query)
-                                .then(|| version.id.clone())
-                        })
-                        .unwrap_or_default(),
-                );
+                let matched = templates.read().iter().find_map(|template| {
+                    let version = eligible_prescription_version(template, profile)?;
+                    #[cfg(feature = "desktop")]
+                    if template.shared && !sync.read().online {
+                        return None;
+                    }
+                    (template.id == query || version.id == query).then(|| version.id.clone())
+                });
+                if matched.is_none() && !query.is_empty() && template_error.peek().is_empty() {
+                    message.set("La versión solicitada ya no está disponible. Selecciona otra plantilla.".to_owned());
+                }
+                selected_template.set(matched.unwrap_or_default());
             }
         }
     });
@@ -7512,10 +7886,14 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
         };
     }
 
-    let published = templates()
-        .into_iter()
-        .filter(|template| eligible_prescription_version(template).is_some())
-        .collect::<Vec<_>>();
+    let templates_for_picker = templates.read();
+    let published = templates_for_picker.iter().filter(|template| {
+        #[cfg(feature = "desktop")]
+        if template.shared && !sync.read().online {
+            return false;
+        }
+        eligible_prescription_version(template, &profile).is_some()
+    }).collect::<Vec<_>>();
     let selection_prefill = prefill();
     let prefill_error = selection_prefill.as_ref().err().cloned();
     let (prefill_medications, prefill_variables) = selection_prefill
@@ -7701,12 +8079,14 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                         }
                         let patient = selected_patient();
                         let template = selected_template();
-                        if !patients.read().iter().any(|found| found.id == patient)
-                            || !templates.read().iter().filter_map(eligible_prescription_version).any(|version| version.id == template)
-                        {
+                        let selected = templates.read().iter().find_map(|row| {
+                            let version = eligible_prescription_version(row, &profile)?;
+                            (version.id == template).then_some(row.shared)
+                        });
+                        let Some(shared) = selected.filter(|_| patients.read().iter().any(|found| found.id == patient)) else {
                             message.set("Selecciona paciente y plantilla.".to_string());
                             return;
-                        }
+                        };
                         match &*prefill.read() {
                             Ok(Some(_)) => {}
                             _ => {
@@ -7726,10 +8106,15 @@ fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> E
                         let validity_days = validity_days();
                         let warning_signs = warning_signs();
                         let instructions = instructions();
+                        #[cfg(feature = "desktop")]
                         let profile_clone = profile.clone();
-                        let _ = &profile_clone;
                         spawn(async move {
                             if !http::is_server_reachable().await {
+                                if shared {
+                                    saving.set(false);
+                                    message.set("Conéctate a internet para usar una plantilla compartida.".to_owned());
+                                    return;
+                                }
                                 #[cfg(feature = "desktop")]
                                 {
                                     saving.set(false);

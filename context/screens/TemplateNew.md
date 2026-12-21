@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string; `plantilla`, `clínica`, `médico`. No date, time, cédula, or currency is rendered or formatted on this screen |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2 "Create template: letterhead … + body + footer … No signature or stamp images (D-06)." Shipped: a name-only draft row through `PageShell`/`PageHeader`/`Card`/`FormGrid`/`TextField`/`HintText`/`ErrorText`/`ActionRow`, with a role-derived owner label, blank-name guard, API and desktop-local insert, navigation to the editor; letterhead, body, footer, variables, and the one library image remain editor scope |
 
+> D-24 target (not implemented): a custom template starts a layout, not a substitute for the required prescription and indications blocks. No clinical value or “none” response comes from a template default.
+
 ## 1. Purpose
 
 Create one template record and hand it to the editor. Ordered jobs:

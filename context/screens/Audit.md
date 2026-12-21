@@ -9,6 +9,8 @@
 | Locale | `es-EC` on labels, dates and job error messages. Timestamps `DD-MM-AAAA HH:MM`; 24-hour. Machine tokens and JSON keys stay unchanged. |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: Administrator audit surface, retained 5 years, append-only. Shipped: Administrator gate, `FilterBar` with three free-text filters, generation-driven fetch, `DataTable` with `format_timestamp`, monospace metadata, `loaded`/`LoadingState`, `EmptyState` that does not flash; no pagination/export |
 
+> D-24 target (not implemented): keep protected access, issuance and archive-event audit separate from the signed-copy archive and clinic provision, loss and void registers. Audit retention does not authorize disposal of a prescription copy. Do not log clinical content or credentials.
+
 ## 1. Purpose
 
 The read-only trace of what the clinic's staff and system did, and of who read clinical records. Four jobs, in order:

@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string; `receta`, `cédula`; dates `DD-MM-AAAA`; 24-hour clock |
 | Status | Route implemented under [68-BP](../../specs/done/68-BP-online-first-prescriptions.md). PDF, print, and share stay on the preview route. |
 
+> **First prescription (83-CE):** The editable draft is `2 de 3 · Medicamentos`. `Guardar borrador` saves the clinical fields and all medication edits together; add, remove, and reorder actions do not save individually. Errors leave the editor populated. `Revisar y emitir` opens the saved draft in A4; `Firmar y emitir` is available only in review, online, for the authorized doctor. Where the sections below describe separate medication saves or signing on detail, this flow replaces them.
+
 ## 1. Purpose
 
 One prescription, identified by an opaque id: inspect it, edit a draft, or read a signed document without changing it. Jobs, in order:
@@ -16,7 +18,7 @@ One prescription, identified by an opaque id: inspect it, edit a draft, or read 
 1. Name the patient, state, number, date, and code state from the loaded prescription.
 2. Edit a draft’s diagnosis, validity, general instructions, and free-text medication rows.
 3. Persist those edits online, or through the desktop cache and outbox when the server is unreachable.
-4. Issue an authorized, acknowledged draft explicitly online. The server assigns its clinic number and issue time automatically; the clinician does not manage numbers.
+4. Review the saved draft in A4 before explicit online issuance. The server assigns its clinic number and issue time automatically; the clinician does not manage numbers.
 5. Read a signed row as immutable, then expose only its two legal mutations: a supersede that creates a new row, number, and verification code, or a void that requires a reason and leaves an audit trail.
 
 It never renders:

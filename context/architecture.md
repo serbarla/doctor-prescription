@@ -15,18 +15,22 @@ This document records how the PRD, sitemap, and database design are realized in 
 
 See [68-BP](../specs/done/68-BP-online-first-prescriptions.md) for prescription cutover acceptance and PRD §3 for the prescription vocabulary.
 
-### Approved registration and access target (planned)
+### Implemented registration and access baseline
 
-The following target supersedes the single-clinic membership and first-account bootstrap decisions in PRD D-03, mandatory doctor/administrator MFA, and the patient-app non-goal only for the requested patient portal. The existing implementation and historical contracts below remain descriptions of shipped behavior, not evidence that these targets have shipped. Other non-goals remain unchanged.
+[78-BZ](../specs/done/78-BZ-registration-end-to-end.md) records synthetic browser and desktop evidence. Older bootstrap, one-clinic and mandatory role-based MFA descriptions are historical; this baseline is not proof of real-world identity or regulatory readiness.
 
 - Registration supports a patient account, a solo doctor establishing a practice, and clinic registration. A solo doctor has owner permissions in that practice; clinic staff join through the appropriate membership process. Doctor invitations are bound to the intended account and cannot grant membership to a different account.
 - An account may hold multiple practice memberships. The session selects an active practice; server authorization checks the selected membership and role for every request. Practice switching requires connectivity. Offline work and its outbox remain bound to the practice where they originated and must never be replayed under another practice.
 - A valid password establishes a session when no factor is enabled. MFA is optional and can be enabled after login. Every login for an account with an enabled factor requires a fresh challenge before normal access, regardless of role. Existing enrolled factors are preserved. A disconnected desktop cannot learn remote MFA changes or revocations; it may only resume an eligible previously authorized session under the offline policy, and must reconcile with the server on reconnect.
-- Unverified identifiers never block clinical access. Registration and access do not claim external identity, professional license, clinic, email or other verification, delivery, or real-world proofing.
+- Baseline registration records unverified identifiers. The D-24 pilot adds a separate, documented professional and practice authorization gate before real issuance; implementation is pending.
 - A clinician initiates a link to a specific patient record; the patient explicitly accepts it before the account receives access. Demographic matches alone never grant access. Patient portal authorization is separate from staff authorization and exposes only the accepted patient's eligible issued prescriptions, never drafts, staff APIs, sync, or desktop caches.
-- Clinic template publication requires clinic approval of an immutable version. Preserve existing entity IDs, ownership, enrolled factors, and history when migrating to these targets; previously issued prescriptions retain their pinned versions.
+- A doctor can publish an owned immutable template version; shared use in a clinic requires that clinic's approval of the exact version. Previously issued prescriptions retain their pins after approval is withdrawn or revoked.
 
-Detailed routes, UI states and planned verification belong to the sitemap and screen specifications. Dependent implementation specs must define executable contracts and migration details.
+### Approved pilot boundary (D-24; not implemented)
+
+The authorized service owns the real-issuance and correction gate (current practice, confirmed prescriber, stronger authentication, completeness and eligible medication). The same server decision precedes allocation in the existing issuance transaction. The renderer consumes frozen, mandatory content regardless of template branding. A server `signed` row, regenerated output, or verification code is not a paper signature or the signed archive copy. Desktop continues drafting and reading eligible caches; it cannot issue while offline.
+
+The designated clinic custodian keeps the indexed, verified signed copy for five years from the prescription date (FR-069). Holds override disposal eligibility; approved disposition is recorded. Secure paper delivery and custody are independent of sync, billing, cache, draft, pharmacy, audit and backup lifetimes. Preserve access to signed evidence and dependencies through lapse, tested recovery and reconciled exit handoff. Archive storage or interfaces require a separate owned spec. The pilot excludes public QR lookup, real-data portal documents and contextual LLM links until separately approved. See the [PRD pilot contract](PRD.md#42-approved-paper-first-pilot-contract-not-implemented) and [84-CF](../specs/84-CF-ecuador-prescription-context-alignment.md).
 
 ## 1. System shape
 
@@ -47,7 +51,7 @@ The server process is the unit of deployment. There is no separate API service, 
 | Templates forms and inputs (forms on web + desktop, online and offline, D-21) | ✅ | `src/forms.rs` |
 | A4 PDF + QR | ✅ | `src/pdf.rs`, `src/pdf_server.rs`, PRD §5.4 |
 | Desktop cache + outbox + sync | ✅ | `src/desktop_local.rs`, `src/sync_server.rs`, specs 10-J/11-K |
-| Online-only issuance and desktop draft/issued cache split | ⬜ | Spec 68-BP; existing routes and transport are reused |
+| Online-only issuance and desktop draft/issued cache split | ✅ | [68-BP](../specs/done/68-BP-online-first-prescriptions.md) synthetic evidence; does not prove paper completion or custody |
 | Billing + scheduler (v1.1) | ⬜ | PRD §5.7, D-04 |
 | Image library (1 image in v1; MinIO, 15-min signed URLs) | ✅ | `src/assets.rs`, `/api/assets*` |
 | Branding asset upload (logo only) | ✅ | `/api/clinic/logo`, `/settings/clinic` |
@@ -152,7 +156,7 @@ Server components shipped with the same split rather than new top-level patterns
 | Authorized service layer | `src/service.rs` | mutations/reads with session, role, clinic membership (entitlement is v1.1) | every app write | ✅ |
 | Sync API | `src/sync_server.rs` | sync cursor and SSE change notifications; desktop replays eligible writes through authorized REST handlers | v1: none; v1.1: `can_sync` | ✅ transport; 68-BP changes the prescription payload |
 | Billing (v1.1) | — | PayPhone tokenization client (`ctoken` capture, `/api/transaction/web` charges), consent, entitlement transitions | administrator | ⬜ v1.1 |
-| Jobs | `src/jobs.rs` | v1: retention (on in v1, D-12), session purge, asset cleanup, daily backup; v1.1: trial, renewal, polling, dunning | server-only, single node | ✅ (gaps in `specs/divergences/13-M-*`) |
+| Jobs | `src/jobs.rs` | Legacy trim (enabled by default, not clinical policy), session purge, asset cleanup, daily backup; deferred billing jobs separate | server-only, single node | ✅ baseline; D-24 custody controls not implemented |
 | Assets | `src/assets.rs`, `src/api_server.rs` | image library 1 per clinic in v1 (5/1/0 in v1.1), logo excluded, validation, quota, 15-min signed URLs | role + quota (v1); clinic state (v1.1) | ✅ |
 | PDF renderer | `src/pdf.rs`, `src/pdf_server.rs` | `printpdf` A4 rendering from the pinned `doc_json` + variables, shared by server and desktop | server + desktop | ✅ |
 | Public verification | `src/verify_server.rs` | opaque code → minimal public record, per-IP limit | public | ✅ |
@@ -231,10 +235,10 @@ Rules:
 - A session token is two concatenated UUID v4 values (64 hex characters). Only `SHA-256(token)` is stored, under a unique index, so a database leak yields no usable token.
 - Sessions expire after 30 days. The cookie is `persona_session; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`, plus `Secure` when `PERSONA_COOKIE_SECURE` is true.
 - Sign-out deletes only the presented session; revoking a device invalidates the sessions carrying its `sessions.device_id`.
-- **Mandatory privileged MFA (spec 46-AT).** Doctors and administrators cannot obtain a normal session, call `/api/me`, data, PDF, sync, device registration, or mutations until TOTP is enrolled and confirmed. `resolve_actor` and `get_session` require `clinic_members.role` ∈ {doctor, administrator}, an enabled `user_mfa` factor, and `sessions.mfa_verified = 1`; role is read server-side on every request, never inferred from client state. Nursing and secretary keep the password-only policy.
-- **Synthetic development and staging administrator (specs 53-BA, 66-BN).** Only exact server `PERSONA_ENV=development` or `PERSONA_ENV=staging` provisions reserved user `019ad8f0-0000-7000-8000-000000000001` with exact email `admin@admin.com` and initial password `admin`, active profile and real Administrator membership in a separate empty `Staging Demo Clinic`, after migrations and before jobs. This publicly guessable shared account requires synthetic data and an isolated development or staging deployment. Existing valid seed data and changed passwords are preserved on restart; unrelated email ownership or malformed seed aborts startup without overwriting data. Only this ID/email pair in those environments bypasses enabled-factor/session-MFA requirements, never password verification, membership, clinic permissions, disabled profiles, device revocation or expiry. Its sessions, including password rotations, retain `mfa_verified=0`; MFA status reports `required=false` without fabricating factor enrollment. Every other administrator/doctor retains mandatory MFA. Outside those exact environments, seed login is denied and presented seed sessions are deleted, even if previously MFA-assured.
+- **Account factors (D-23; 78-BZ).** Password-only login is available when no factor is enabled; enabled factors require a fresh challenge. This replaces spec 46-AT's mandatory enrollment by role. D-24 separately requires stronger assurance before real issuance and privileged clinical access. Historical enrollment and recovery descriptions below do not define the D-24 gate.
+- **Synthetic development and staging administrator (specs 53-BA, 66-BN).** The shared demo account is for isolated synthetic environments only; do not use it as clinical authorization. The old 46-AT enrollment rules were superseded by D-23.
 - **Authorized offline resumption (spec 47-AU amendment).** Desktop may restore a previously MFA-authenticated, unexpired cached session without a new challenge after restart. Legacy privileged caches without token-bound local assurance are denied. First login, enrollment, challenge and recovery still require the server. A reachable server refusal clears cached authentication; remote revocation and membership changes cannot be detected while disconnected. Local assurance metadata relies on app-data permissions and OS disk encryption, not on server-verifiable offline credentials.
-- Password authentication for a privileged account returns only a short-lived (5-minute), purpose-bound `mfa_tickets` credential. `purpose='challenge'` is single-use at `mfa/verify`; `purpose='enroll'` drives `mfa/enroll` + `mfa/confirm`. Both are bound to the user, stored as SHA-256 hashes, rate-limited by `AUTH_RATE_LIMIT_PER_MINUTE`, and consumed inside `BEGIN IMMEDIATE` transactions. Successful challenge or confirmation mints a fresh `persona_session`; the old ticket never becomes a cookie.
+- For a factor-enabled account, password login returns a short-lived, purpose-bound challenge ticket before granting a full session. Enrollment and challenge tickets are user-bound and single-use; they are not session cookies.
 - TOTP steps are recorded in `user_mfa.last_step` with a conditional update, so a code replayed across concurrent challenges or enrollment confirmation fails. Recovery codes are 10 single-use values shown once, stored as salted SHA-256 hashes; registration requires a fully MFA-verified session and invalidates the old set.
 - Recovery uses password + one unused recovery code, atomically consumes the code, revokes every session and ticket, deletes the factor, and returns only an enrollment ticket. There is no password-only disable endpoint. Lost factor **and** lost codes require the operator-only offline command below; it does not verify identity itself.
 - `/api/auth/change-password` rotates the session, deletes outstanding tickets, and preserves `mfa_verified` only from a fully verified privileged actor.
@@ -252,6 +256,14 @@ Security findings in the current implementation:
 | No security headers or CORS layer | router composition | no CSP/HSTS surface; a browser-served second origin would fail without CORS | closed: CSP, `nosniff`, `Referrer-Policy`, `X-Frame-Options`, optional HSTS, and credentialed CORS (spec 12-L) |
 
 Debug builds permit JavaScript `unsafe-eval` in CSP because the Dioxus development bundle requires dynamic function construction for hydration. Release builds retain `wasm-unsafe-eval` without JavaScript `unsafe-eval`. This distinction is compile-time, not controlled by deployment environment variables; deployed production artifacts must use release builds.
+
+### Platform administrator
+
+`platform_admin` mounts server-rendered Axum forms outside the Dioxus shell and clinic CORS routes. `/admin/setup` supports first activation and host-authorized recovery; `/admin/login` verifies password before a separate TOTP challenge. Enrollment and challenge cookies carry short-lived opaque tokens, not session authority. Enrollment consumes the host code and records the accepted TOTP step in the same SQLite transaction as the credential change and audit event. Login checks the step monotonically and atomically consumes its challenge before issuing a session.
+
+Only `persona_platform_session` can authorize `/admin` and `/admin/status`; clinic and portal cookies and bearer tokens have no platform authority. The platform cookie is HttpOnly, SameSite=Strict, scoped to `/admin`, and Secure in production. Every protected request checks the server-side session and account lock. Status checks do not renew idle time. A database error renders a generic unavailable state, never account information. All admin responses are `no-store`. Form mutations require the exact same `Origin`; setup, recovery and login use the existing per-client IP auth limit with trusted proxy handling.
+
+The installer commands open the configured, already migrated SQLite database without starting HTTP. They issue a hashed, rotating 15-minute code and append a platform event. Recovery also locks the account and revokes all platform sessions and challenges in the same transaction. See the runbook for terminal handling and snapshot restore.
 
 ## 6. Data access contract
 
@@ -471,6 +483,8 @@ sequenceDiagram
 
 Single-node invariant: in-process scheduler + SQLite + a filesystem volume means exactly one writer replica. Two replicas would split the database and could double-charge a clinic. Horizontal scaling requires an external database and job locking, which is out of v1 scope. Compose restarts the container (`unless-stopped`) and probes `/health` every 5 seconds; TLS must terminate outside the container and is not shipped in Compose.
 
+The [eHost VPS deployment procedure](../deploy/README.md) replaces the runbook's source-build launch on that host. GitHub-hosted runners verify and publish the web and MinIO images; the VPS pulls those digests and keeps its SQLite and MinIO volumes. Host Caddy serves the app and signed asset reads on separate HTTPS hosts, with Docker publishes restricted to loopback. Operator bootstrap, public acceptance and capacity measurements remain tracked in [81-CC](../specs/81-CC-github-actions-vps-deploy.md).
+
 ## 14. Configuration
 
 Root `.env.schema` is an optional host-side Varlock 1.26.0 preflight, not a Rust loader. See [local commands](../persona-sanus/README.md#run-locally) and [production commands](runbook.md#1-deploy). It supplies no defaults. `@sensitive` marks credentials, private paths, device identity and proxy configuration; other entries are non-secret. OS `HOME`/`APPDATA`, Dioxus `DIOXUS_DEVSERVER_IP`/`DIOXUS_DEVSERVER_PORT` and test-only `PDF_FIDELITY_OUTPUT_DIR` are not deployment inputs.
@@ -491,7 +505,7 @@ Production preflight targets the deployed Compose stack, including storage and e
 | `PAYPHONE_TOKEN` | — | server | ⬜ v1.1 secret, never shipped to clients |
 | `PAYPHONE_STORE_ID` | — | server | ⬜ v1.1 |
 | `PAYPHONE_CODING_PASSWORD` | — | server | ⬜ v1.1 AES-256-CBC key for `cardHolder` |
-| `RETENTION_TRIM_ENABLED` | `true` | server | ✅ enforced in v1 (D-12); counsel sign-off before production |
+| `RETENTION_TRIM_ENABLED` | `true` | server | Legacy destructive runtime default, not clinical policy. See [runbook containment](runbook.md#5-retention-and-legal-prerequisites) before real-data use. |
 | `UPDATE_MANIFEST_URL` | — | desktop | ✅ signed auto-update manifest (D-08); HTTPS-only in release builds, loopback-HTTP dev exception behind `PERSONA_UPDATE_ALLOW_INSECURE_HTTP` — see runbook §6 |
 | `UPDATE_PUBLIC_KEY` | — | desktop | ✅ base64 ed25519 public key that verifies the manifest |
 | `UPDATE_SIGNING_KEY` | — | server | ✅ base64 ed25519 seed that signs the served manifest (`GET /api/updates/manifest`) |

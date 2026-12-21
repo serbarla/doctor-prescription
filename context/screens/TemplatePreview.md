@@ -11,6 +11,8 @@
 
 The proof surface for a template: the operator sees the A4 projection at true scale, chooses a stored version, and checks margins, repeated bands, unknown variables, and referenced images before returning to the editor. It does not edit or publish.
 
+> D-24 target (not implemented): review legibility and pagination of both mandatory blocks and the separate signature and stamp spaces using synthetic values. A template preview is neither an issued document nor evidence of a signed specimen.
+
 ## 1. Purpose
 
 Four jobs, in order:

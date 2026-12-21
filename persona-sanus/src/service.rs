@@ -2959,6 +2959,58 @@ fn template_version_for_prescription(
     Ok(version)
 }
 
+const STANDARD_PRESCRIPTION_OWNER: &str = "standard-rx";
+
+fn is_standard_prescription_template(template: &db::Template, clinic_id: &str) -> bool {
+    template.owner_type == "doctor"
+        && template.owner_id == STANDARD_PRESCRIPTION_OWNER
+        && template.clinic_id.as_deref() == Some(clinic_id)
+}
+
+fn insert_standard_prescription_version(
+    connection: &mut SqliteConnection,
+    clinic_id: &str,
+    version_id: &str,
+    at: &str,
+) -> Result<db::TemplateVersion, AuthError> {
+    let template_id = format!("standard-rx-template:{clinic_id}");
+    let document = crate::forms::standard_prescription_document();
+    let doc_json = serde_json::to_string(&document).map_err(|_| AuthError::Internal)?;
+    db::insert_template(
+        connection,
+        &db::NewTemplate {
+            id: &template_id,
+            clinic_id,
+            owner_type: "doctor",
+            owner_id: STANDARD_PRESCRIPTION_OWNER,
+            name: "Receta estándar",
+            current_version_id: None,
+            status: "published",
+            client_id: None,
+            created_at: at,
+            updated_at: at,
+            created_by: None,
+        },
+    )?;
+    db::insert_template_version(
+        connection,
+        &db::NewTemplateVersion {
+            id: version_id,
+            template_id: &template_id,
+            version_no: 1,
+            doc_json: &doc_json,
+            variables_spec: &canonical_variables()?,
+            theme: None,
+            status: "published",
+            created_at: at,
+            updated_at: at,
+            created_by: None,
+        },
+    )?;
+    db::set_template_published(connection, &template_id, version_id, at)?;
+    db::find_template_version(connection, &template_id, version_id)?.ok_or(AuthError::Internal)
+}
+
 fn require_template_pin_access(
     connection: &mut SqliteConnection,
     clinic_id: &str,
@@ -2968,7 +3020,10 @@ fn require_template_pin_access(
 ) -> Result<(), AuthError> {
     let version = template_version_for_prescription(connection, clinic_id, version_id)?;
     let template = db::find_template_by_id(connection, &version.template_id)?.ok_or(AuthError::Internal)?;
-    if template.owner_type == "clinic" || Some(template.owner_id.as_str()) == doctor_id
+    if template.owner_type == "clinic"
+        || Some(template.owner_id.as_str()) == doctor_id
+        || (is_standard_prescription_template(&template, clinic_id)
+            && version_id == crate::forms::standard_prescription_version_id(clinic_id))
         || (allow_share && crate::template_sharing::is_approved(connection, clinic_id, version_id)?)
     {
         return Ok(());
@@ -3045,6 +3100,10 @@ pub async fn create_prescription(
             "Selecciona una plantilla.".to_owned(),
         ));
     }
+    let standard = template_version_id == crate::forms::standard_prescription_version_id(&clinic_id);
+    if standard && input.template_version_id != template_version_id {
+        return Err(AuthError::NotFound("Versión de plantilla no encontrada.".to_owned()));
+    }
     let client_id = input
         .client_id
         .map(|value| value.trim().to_owned())
@@ -3118,26 +3177,34 @@ pub async fn create_prescription(
             }
             let patient = db::find_patient_by_id(connection, &clinic_id, &patient_id)?
                 .ok_or_else(|| AuthError::NotFound("Paciente no encontrado.".to_owned()))?;
-            let version = db::find_template_version_by_id(connection, &template_version_id)?
-                .ok_or_else(|| {
-                    AuthError::NotFound("Versión de plantilla no encontrada.".to_owned())
-                })?;
+            let version = match db::find_template_version_by_id(connection, &template_version_id)? {
+                Some(version) => version,
+                None if standard => insert_standard_prescription_version(connection, &clinic_id, &template_version_id, &at)?,
+                None => return Err(AuthError::NotFound("Versión de plantilla no encontrada.".to_owned())),
+            };
             let template = db::find_template_by_id(connection, &version.template_id)?
                 .ok_or_else(|| AuthError::NotFound("Plantilla no encontrada.".to_owned()))?;
-            let shared = match template_access(
-                false,
-                role == Role::Nursing,
-                doctor_id.as_deref(),
-                Some(&clinic_id),
-                &template,
-                false,
-            ) {
-                Ok(()) => false,
-                Err(error) => {
-                    if role != Role::Doctor || !crate::template_sharing::is_approved(connection, &clinic_id, &version.id)? {
-                        return Err(error);
+            let shared = if standard {
+                if !is_standard_prescription_template(&template, &clinic_id) {
+                    return Err(AuthError::NotFound("Plantilla no encontrada.".to_owned()));
+                }
+                false
+            } else {
+                match template_access(
+                    false,
+                    role == Role::Nursing,
+                    doctor_id.as_deref(),
+                    Some(&clinic_id),
+                    &template,
+                    false,
+                ) {
+                    Ok(()) => false,
+                    Err(error) => {
+                        if role != Role::Doctor || !crate::template_sharing::is_approved(connection, &clinic_id, &version.id)? {
+                            return Err(error);
+                        }
+                        true
                     }
-                    true
                 }
             };
             if template.status == "archived"
@@ -5215,6 +5282,85 @@ mod issued_snapshot_tests {
             UPDATE doctors SET specialty='Changed specialty',license_no='Changed license',national_id='Changed professional id',phone='333',email='changed@example.invalid' WHERE id='doctor';
             UPDATE clinics SET name='Changed clinic',address='Changed address',phone='444' WHERE id='clinic';
         ").unwrap();
+    }
+
+    #[tokio::test]
+    async fn standard_prescription_pins_private_immutable_layout() {
+        let fixture = fixture();
+        let pool = &fixture.pool;
+        let author = actor(pool, "actor");
+        let standard_id = crate::forms::standard_prescription_version_id("clinic");
+        let input = |template_version_id: String, client_id: &str| PrescriptionInput {
+            prescription_id: None,
+            patient_id: "patient".to_owned(),
+            template_version_id,
+            client_id: Some(client_id.to_owned()),
+            diagnosis: None,
+            validity: None,
+            recetario_type: None,
+            validity_days: None,
+            warning_signs: None,
+            instructions: None,
+            seed_template_medications: None,
+        };
+        assert!(matches!(
+            create_prescription(pool, &author, input(format!(" {standard_id}"), "wrong"))
+                .await,
+            Err(AuthError::NotFound(_))
+        ));
+        assert!(matches!(
+            create_prescription(
+                pool,
+                &author,
+                input(crate::forms::standard_prescription_version_id("foreign-clinic"), "foreign"),
+            )
+            .await,
+            Err(AuthError::NotFound(_))
+        ));
+        let draft = create_prescription(pool, &author, input(standard_id.clone(), "standard"))
+            .await
+            .unwrap();
+        assert_eq!(draft.template_version_id.as_deref(), Some(standard_id.as_str()));
+        assert_eq!(draft.diagnosis, None);
+        let replay = create_prescription(pool, &author, input(standard_id.clone(), "standard"))
+            .await
+            .unwrap();
+        assert_eq!(replay.id, draft.id);
+        let second = create_prescription(pool, &actor(pool, "other"), input(standard_id.clone(), "second"))
+            .await
+            .unwrap();
+        assert_eq!(second.template_version_id, draft.template_version_id);
+        let version = db::find_template_version_by_id(&mut pool.get().unwrap(), &standard_id)
+            .unwrap()
+            .unwrap();
+        assert!(list_templates(pool, &author)
+            .await
+            .unwrap()
+            .iter()
+            .all(|(template, _)| template.id != version.template_id));
+        assert!(matches!(
+            get_template(pool, &author, version.template_id.clone()).await,
+            Err(AuthError::NotFound(_))
+        ));
+        assert!(matches!(
+            archive_template(pool, &author, version.template_id.clone()).await,
+            Err(AuthError::NotFound(_))
+        ));
+        assert!(matches!(
+            crate::template_sharing::submit_template_share(pool, &author, standard_id).await,
+            Err(AuthError::NotFound(_))
+        ));
+        let preview = prescription_document(pool, &author, draft.id.clone(), true)
+            .await
+            .unwrap();
+        assert!(preview.medications().is_empty());
+        let issued = sign_prescription(pool, &author, draft.id, online_input())
+            .await
+            .unwrap();
+        let snapshot = read_issued_snapshot(&issued.prescription).unwrap();
+        assert_eq!(snapshot.doc_json, preview.doc_json);
+        assert_eq!(snapshot.template_version_id, version.id);
+        assert_eq!(snapshot.doc_json, version.doc_json);
     }
 
     #[tokio::test]

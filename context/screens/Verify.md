@@ -8,6 +8,9 @@
 | Layout | No `PageShell` and no `#[layout(Navbar)]`: the route is declared before the layout marker at `main.rs:51`, so it renders standalone. Target root `<div id="verify-page" class="ui-public">`; `.ui-public-head` (max 1200px, 24px padding, bottom hairline); `.ui-public-main` (max 720px, margin 48px auto 80px, 24px inline padding) holds the conditional region and the re-entry `SectionCard`; the footer band is appended inside the root by `Footer.md` §2.1 (target; component not shipped) with the disclosure line only |
 | Locale | `es-EC` on every string. `receta`, `cédula` keep Ecuador Spanish spelling. Dates `DD-MM-AAAA`; times 24-hour. The date detail uses `format_date` |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1 ships `/verify/:code`; shipped: public shell without the navbar, four `es-EC` statuses with the three permitted professional facts, typed-code re-entry, per-IP rate limiting, and the footer disclosure band |
+
+> D-24 pilot target: no public lookup or QR for real records. The following describes the existing synthetic surface, including legacy copy; “Receta auténtica” is not proof of signature, prescriber verification, an unaltered document, or dispensability. Any future public copy must reflect only approved record recognition.
+
 ## 1. Purpose
 One public surface answers one question for the holder of a printed prescription: does the opaque code next to the QR correspond to a real, currently valid intermed.ec record, and if not, what happened to it? Ordered jobs:
 

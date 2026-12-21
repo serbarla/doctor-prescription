@@ -2433,6 +2433,74 @@ input[type="file"]:focus-visible {
   margin-inline: auto;
 }
 
+.ui-registration-roles {
+  display: grid;
+  gap: var(--spacing-8);
+  min-inline-size: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.ui-registration-roles legend {
+  padding: 0 0 var(--spacing-8);
+}
+
+.ui-registration-role {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-12);
+  min-height: var(--spacing-44);
+  padding: var(--spacing-8) var(--spacing-12);
+  border: 1px solid var(--color-hairline);
+  border-radius: var(--radius-inputs);
+  cursor: pointer;
+}
+
+.ui-registration-role input {
+  flex: none;
+  margin: 0;
+  accent-color: var(--color-deep-teal);
+}
+
+.ui-registration-role:has(input:checked) {
+  background-color: var(--color-cream);
+}
+
+.ui-registration-role-note {
+  display: block;
+  color: var(--color-mist);
+  font-size: var(--text-body-sm);
+  line-height: 1.5;
+}
+
+.ui-registration-checklist {
+  color: var(--color-mist);
+  margin: var(--spacing-4) 0 0;
+  padding-inline-start: var(--spacing-20);
+}
+
+.ui-registration-shell .ui-button,
+#account-security .ui-button,
+#prescriptions-page .ui-button,
+.ui-issued-pdf .ui-button {
+  min-height: var(--spacing-44);
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.ui-issued-pdf .pdf-action-print {
+  background-color: var(--color-deep-teal);
+  border-color: transparent;
+  color: var(--color-paper);
+}
+
+.ui-issued-pdf .pdf-action-print:hover {
+  background-color: var(--color-bright-teal);
+  color: var(--color-ink);
+}
+
 .ui-portal-shell .ui-columns {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -2545,6 +2613,12 @@ input[type="file"]:focus-visible {
   border-radius: var(--radius-cards);
 }
 
+.ui-draft-fields {
+  border: 0;
+  min-inline-size: 0;
+  padding: 0;
+  margin: 0;
+}
 .ui-item-card {
   background-color: var(--color-paper);
   border: 1px solid var(--color-hairline);

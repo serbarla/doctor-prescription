@@ -1,0 +1,24 @@
+{
+	admin unix//run/caddy/admin.sock|0600
+	log default {
+		exclude http.log.error http.handlers.reverse_proxy
+	}
+}
+
+intermed.ec {
+	reverse_proxy 127.0.0.1:8080
+}
+
+assets.intermed.ec {
+	@signed {
+		method GET
+		path_regexp ^/persona-assets/clinics/[0-9a-f-]{36}/images/[0-9a-f-]{36}$
+		query X-Amz-Algorithm=AWS4-HMAC-SHA256 X-Amz-Credential=* X-Amz-Date=* X-Amz-Expires=* X-Amz-SignedHeaders=host X-Amz-Signature=*
+	}
+	handle @signed {
+		reverse_proxy 127.0.0.1:9000
+	}
+	handle {
+		respond 403
+	}
+}

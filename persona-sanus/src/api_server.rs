@@ -1031,10 +1031,44 @@ pub async fn supersede_prescription(
     Ok(Json(prescription_detail_json(&detail)).into_response())
 }
 
+async fn open_prescription_pdf(
+    state: State<AppState>,
+    headers: HeaderMap,
+    id: Path<String>,
+) -> Result<Response, AuthError> {
+    use axum::http::{header::{CACHE_CONTROL, CONTENT_DISPOSITION}, HeaderValue};
+
+    let mut response = crate::pdf_server::prescription_pdf(state, headers, id).await?;
+    let disposition = response.headers().get(CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("attachment"))
+        .ok_or(AuthError::Internal)?;
+    let inline = format!("inline{disposition}").parse().map_err(|_| AuthError::Internal)?;
+    response.headers_mut().insert(CONTENT_DISPOSITION, inline);
+    response.headers_mut().insert(CACHE_CONTROL, HeaderValue::from_static("private, no-store"));
+    Ok(response)
+}
+
 pub async fn list_patients(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(request): Query<PatientSearchRequest>,
+) -> Result<Response, AuthError> {
+    patient_search(state, headers, request).await
+}
+
+async fn search_patients(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<PatientSearchRequest>,
+) -> Result<Response, AuthError> {
+    patient_search(state, headers, request).await
+}
+
+async fn patient_search(
+    state: AppState,
+    headers: HeaderMap,
+    request: PatientSearchRequest,
 ) -> Result<Response, AuthError> {
     let actor = require_actor(&state, &headers).await?;
     let patients = service::search_patients(&state.pool, &actor, request.q).await?;
@@ -1546,6 +1580,8 @@ pub fn router(state: AppState) -> Router {
             get(get_profile).post(update_profile),
         )
         .route("/api/patients", get(list_patients).post(create_patient))
+        .route("/api/patients/search", post(search_patients))
+        .route("/api/prescriptions/{id}/pdf/open", get(open_prescription_pdf))
         .route(
             "/api/patients/{id}",
             get(get_patient).put(update_patient).delete(delete_patient),

@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string. `perfil`, `contraseña`, `verificación`, `cédula`, `licencia`, `clínica`. Dates are not rendered; no time, money, or image copy |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: display name, specialty, license, cédula, phone/email plus TOTP status and password change. Shipped: step-16 shell adoption with `SectionCard` + `FormGrid` + field primitives; profile fields, mandatory-TOTP status, one-time recovery-code regeneration, password change (spec 46-AT). Enrollment/confirmation moved to forced `AuthPage`; the page has no disable action and no signature/stamp asset |
 
+> The mandatory role-based factor behavior below is historical. The 78-BZ account baseline permits optional MFA enrollment and requires a fresh login challenge when a factor is enabled. D-24 separately requires confirmed prescribing authority and stronger assurance for real issuance and privileged clinical access; self-reported license details are not verification.
+
 ## 1. Purpose
 
 The signed-in staff member's own account and clinical identity. Four jobs, in order:

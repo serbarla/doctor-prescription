@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string. `receta`, `cédula` keep Ecuador spelling. Dates `DD-MM-AAAA`, 24-hour time (`%d-%m-%Y %H:%M`) |
 | Status | Route implemented under [68-BP](../../specs/done/68-BP-online-first-prescriptions.md). See its acceptance checklist for browser and desktop evidence. |
 
+> **First prescription (83-CE):** Draft review is `3 de 3 · Revisar y emitir`. Successful issuance shows `Receta emitida` and the assigned number. `Abrir PDF para imprimir` is the primary action on web and opens the authorized issued PDF inline in a new tab; `Imprimir` is primary on desktop and hands the issued PDF to native print. Download is secondary. History reuses the same issued document.
+
 ## 1. Purpose
 
 An authorized clinician opens one prescription as a document, not as an editor, and does four jobs in order:
@@ -31,7 +33,7 @@ One column: page header, one action row, conditional feedback, then the document
 | — | Navbar (layout) | `header.ui-navbar`, inner `.ui-navbar-inner` | Paper | Owned by `context/screens/done/Header.md`; identity, sync indicator and sign-out only |
 | 1 | Page shell and stack | `#prescriptions-page` · `.ui-page` > `.ui-container.ui-stack` | Paper | Page width and vertical rhythm; one root for every state |
 | 2 | Page header | `header.ui-page-head`, `h1.ui-page-title`, `p.ui-page-subtitle`, `.ui-page-head-actions` | Paper | Patient-specific A4 title, status/number/date subtitle, Secondary back action |
-| 3 | Action row | `.ui-actions` | Paper | At most one primary: online issue or issued download. Existing platform PDF controls, web share, and explicit warning acknowledgment appear as applicable |
+| 3 | Action row | `.ui-actions` | Paper | At most one primary: online issue or print. Existing platform PDF controls, web share, and explicit warning acknowledgment appear as applicable |
 | 4 | Draft notice | `.ui-notice.ui-notice--warning` | Blossom | Explains offline desktop draft output |
 | 5 | Message region | `.ui-error-text` · `.ui-hint-text` | Paper | Load, issue, or render failure; connection and draft-sync hints |
 | 6 | Preview canvas | `.ui-preview-canvas` | Cream | Horizontally scrollable, 24px padded container holding every A4 page |
@@ -110,7 +112,7 @@ Subtitle order is status, number when issued, then server issue date when issued
 | Sign busy | `Firmando...` | Same control, disabled and `aria-busy="true"` while in flight |
 | Acknowledge-warnings sign | `Firmar reconociendo las advertencias` | Secondary, draft and sign role, revealed only after the warning conflict |
 | Download | `Descargar PDF` | Issued only; web uses `GET /api/prescriptions/{id}/pdf`, desktop uses its existing save chooser |
-| Print | `Imprimir` | Secondary; web opens the issued URL in a new context with `noopener noreferrer`, desktop uses native print for issued copies and offline drafts |
+| Print | `Abrir PDF para imprimir` (web) · `Imprimir` (desktop) | Primary for issued copies; web opens the issued PDF inline in a new tab, desktop uses native print. Offline draft output is secondary and unissued. |
 | Open | `Abrir PDF` | Secondary desktop action, including offline drafts; opens in the app-managed viewer |
 | Share | `Compartir` | Secondary wasm only; Web Share sheet |
 | Share title | `Receta médica` | `ShareData.title`; not visible on the page |

@@ -2,14 +2,14 @@
 
 | Field | Value |
 |---|---|
-| Source | `context/sitemap.md` §1.1 (`/login` — all staff pre-auth; sign in / sign up), §2 (`/login` for Administrator, Doctor, Nursing, Secretary; not the public verifier), §3 flow 1 (`/login` → `/dashboard`), §4 (shipped auth module; the sitemap leaves MFA and device registration at M3, shipped under specs 12-L and 04-D), §5 (locale; no PHI in URLs); `context/PRD.md` §3 (roles; server-side authorization), §9 (MFA for doctors/administrators; registered and revocable devices), §11 M3, D-04, D-06, D-21; `context/Design.md` Primary Action Button, Outlined Secondary Button, Ghost Nav Button, Form Input and Textarea, Spacing & Shapes, Elevation, Layout, Imagery; `UI_COMPONENT_LIBRARY_REUSABLE_UI_PLAN.md` step 10, page-adoption shared rules, `PageShell`, `PageHeader`, `Card`, `FormGrid`, `DetailGrid`, `DetailItem`, `ActionRow`, `TextField`, `Button`, `ButtonLink`, `ErrorText`; `context/screens/INDEX.md` §2.2 |
-| Component | `AuthPage` — `persona-sanus/src/main.rs:1462` (body 1462–1698). Composes planned primitives from `persona-sanus/src/ui/` (planned, not shipped): `layout::PageShell`, `layout::PageHeader`, `layout::Card`, `layout::FormGrid`, `layout::DetailGrid`, `layout::DetailItem`, `layout::ActionRow`, `form::TextField`, `button::Button`, `button::ButtonLink`, `feedback::ErrorText` |
-| Route | `/login` (`Route::AuthPage {}`), declared `persona-sanus/src/main.rs:54-55`. Public: no session guard, no role guard, no query params, no path param. Signed-out submit posts to the auth API; a successful sign-in or MFA verification sets the session and pushes `/dashboard` (`Route::Dashboard {}`). `Panel` pushes `/dashboard`; `Cerrar sesión` posts sign-out, clears persisted state, and pushes `/` (`Route::Home {}`). No `next` parameter, no hash form |
-| Layout | Inside `#[layout(Navbar)]`, opened at `persona-sanus/src/main.rs:51` and never closed. `PageShell id="auth-page"` on every branch. Signed-out: `.ui-auth-shell` (max 440, centered vertically, 64px top margin) holding `.ui-auth-head`, `.ui-segmented`, and one `Card`. Signed-in: `PageHeader` plus one `Card`. All bands Paper; no tinted band, no full-bleed region, no sidebar. The navbar band renders above the page and is owned by `context/screens/done/Header.md` |
-| Locale | `es-EC` on every string. `receta`, `cédula` keep Ecuador Spanish spelling. Dates elsewhere use `DD-MM-AAAA`; times use 24-hour. This screen displays no dates or times |
-| Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1 ships `/login` for all staff pre-auth ("Sign in / sign up (Diesel-backed auth module)") and ships the MFA step and device registration/revocation (MFA ✅, device registration/revocation ✅ per spec 04-D and sitemap §4). Shipped: email/password sign-in and sign-up, forced enrollment for privileged accounts, the MFA challenge, one-time recovery-code display, recovery-by-code, silent device registration after session success, the signed-in identity card, and sign-out (spec 46-AT). Presentation uses `PageShell`/`PageHeader`/`Card`/`FormGrid`/`TextField`/`ErrorText`/`HintText`/`ActionRow`; no new route. |
+| Source | `context/sitemap.md` §§1–3, 5 (routes, access flows, locale and no PHI in URLs); `context/PRD.md` §4.1 (registration and MFA); `context/Design.md` (actions, forms, spacing and focus); `specs/83-CE-first-prescription-walkthrough.md` (registration choice and verification). |
+| Component | `AuthPage` in `persona-sanus/src/main.rs`; `RegistrationForm` in `persona-sanus/src/ui/registration.rs` |
+| Route | `/login` (`Route::AuthPage {}`). Public; no query or path parameters. After authentication and any enrollment offer, patients land at `/portal`; independent doctors and clinic administrators land at `/dashboard`. `Cerrar sesión` clears local state and returns to `/`. |
+| Layout | `PageShell id="auth-page"` inside `#[layout(Navbar)]`. Sign-in uses `.ui-auth-shell`; registration and onboarding use `.ui-registration-shell` with `PageHeader` and `Card`. The optional security step uses `.ui-auth-shell`. |
+| Locale | `es-EC`; the patient registration birth-date input expects `AAAA-MM-DD`. |
+| Status | ✅ Implemented: email/password sign-in, registration and practice onboarding, optional two-step verification enrollment, challenge for enabled factors, recovery, signed-in identity and sign-out. See §9 for the current registration flow. |
 
-> **Current behavior:** `/login` offers patient, independent-doctor and clinic registration. Patients land at `/portal`; independent doctors and clinic administrators land at `/dashboard`. Existing accounts without a practice can complete onboarding after sign-in. Enrollment is optional, and every login with an enabled factor requires a fresh challenge. Sections 1–8 describe the historical auth screen. Account-bound invitations in §9 and patient record access remain separate work.
+> **Current behavior:** §9 supersedes the historical sign-up and mandatory-MFA instructions in §§1–8. Clinic invitations and patient record access are separate workflows.
 
 ## 1. Purpose
 
@@ -366,39 +366,24 @@ Verification, in order:
 | `specs/done/20-T-shell-auth-home-and-verify.md` | `20-T` adopts `AuthPage`: `PageShell id="auth-page"`, keyboard-usable sign-in/sign-up switch, es-EC copy, MFA-only challenge state with one Primary `Verificar código`. |
 | `specs/done/25-Y-ui-legacy-css-cleanup-and-docs.md` | `25-Y` removes the legacy auth-page selectors so the adopted markup runs only on `.ui-*` classes. |
 
-## 9. Approved registration and access target — planned
+## 9. Current registration and two-step verification
 
-The sitemap §1.2a owns routes and guards. Keep the existing login as shipped above; none of the following is implemented by this document.
+`Crear cuenta` opens registration on `/login`. Existing accounts that need a practice can enter the same flow under `Completa tu registro`; they do not re-enter account credentials.
 
-### 9.1 Registration and invitation structure
+| Order | Region | State and actions |
+|---|---|---|
+| 1 | Account choice (`#registration-choice`) | The `Tipo de cuenta` radio group shows all three options. None is selected initially. Selecting an option reveals `Ten a mano estos datos obligatorios:` and its checklist. `Continuar` opens the form for that option; it does not submit registration. `Volver` returns new registrants to sign-in. |
+| 2 | Details (`#registration-form`) | All fields in the selected checklist remain required. The form says `Estos datos son declarados por ti y no han sido verificados.` The only primary action submits registration; `Volver` clears the fields and returns to the selected role. |
+| 3 | Optional security (`#account-security`) | After registration, `Protege tu cuenta` explains `La verificación en dos pasos es opcional.` `Activar verificación en dos pasos` opens setup; `Ahora no` skips it and opens the account's destination. An enabled factor always requires a fresh challenge on later sign-ins. |
 
-| Order | Region | id / class | Band tone | Contents |
-|---|---|---|---|---|
-| 1 | Registration choice | `#registration-choice` | Paper | One labeled choice: patient, independent doctor or clinic; continue to the appropriate plain form |
-| 2 | Account and profile form | `#registration-form` | Paper | Name, email, password and relevant self-declared patient, professional or clinic details; no verification claim |
-| 3 | Invitation review | `#invitation-review` | Paper | `/invitations/:id`: clinic and doctor role, account identity, accept or decline; requires the invited account |
-| 4 | Security | `#account-security` | Paper | After login, optional factor setup and recovery; a fresh login challenge when a factor is enabled |
+| Choice | Description | Required details for this role | Form title and submit |
+|---|---|---|---|
+| `Paciente` | `Quiero acceder al portal del paciente` | `Cédula`, `Fecha de nacimiento` (`AAAA-MM-DD`), `Teléfono` | `Datos del paciente` · `Crear cuenta` |
+| `Médico independiente` | `Atiendo en mi propio consultorio` | `Cédula`, `Número de registro profesional`, `Especialidad`, `Teléfono` | `Datos profesionales` · `Crear consultorio` |
+| `Clínica` | `Quiero registrar y administrar una clínica` | `Nombre de la clínica`, `Identificación de la clínica`, `Dirección`, `Teléfono` | `Datos de la clínica` · `Crear clínica` |
 
-| Region / state | Copy (`es-EC`) |
-|---|---|
-| Choice | `Crear cuenta`, `Paciente`, `Médico independiente`, `Clínica`, `Continuar` |
-| Account | `Nombre`, `Correo`, `Contraseña`, `Crear cuenta`, `Volver` |
-| Patient | `Datos del paciente`, `Cédula` |
-| Doctor | `Datos profesionales`, `Número de registro profesional`, `Consultorio` |
-| Clinic | `Datos de la clínica`, `Nombre de la clínica`, `Crear clínica` |
-| Self-declaration | `Estos datos son declarados por ti y no han sido verificados.` |
-| Invitation | `Invitación a una clínica`, `Clínica`, `Rol: médico`, `Aceptar invitación`, `Rechazar invitación` |
-| Invitation unavailable | `Esta invitación no está disponible para esta cuenta.` |
-| Security | `Seguridad`, `Activar verificación en dos pasos`, `La verificación en dos pasos es opcional.`, `Código de verificación`, `Verificar código`, `Desactivar verificación en dos pasos` |
-| Loading / offline | `Cargando...`, `Procesando...`, `Necesitas conexión a internet para continuar.` |
-| Validation / error | `Completa los campos obligatorios.`, `Ingresa un correo válido.`, `La contraseña debe tener al menos 8 caracteres.`, `No se pudo completar la solicitud. Inténtalo de nuevo.` |
+New accounts also provide `Nombre` (`Nombre del administrador` for a clinic), `Correo` and `Contraseña`. Self-declared identifiers never prove identity, licensure, clinic ownership, or authority to prescribe.
 
-Registration creates a patient account, a solo practice owned by its doctor with both clinical and owner permissions, or a clinic and its owner respectively. A self-declared identifier is not proof of identity, licensure, clinic ownership or email delivery and its unverified status never blocks clinical access. Do not promise external verification. An account can hold multiple memberships; the session selects an active practice online. A doctor invitation targets one account and must be explicitly accepted after authentication; a different account, revoked, expired or already handled invitation receives the non-disclosing unavailable state. No automatic membership or clinical access follows a matching name, cédula or email alone. Do not put credentials, invitation secrets or PHI in URLs, logs or analytics.
-
-The empty registration state starts with no chosen type and no prefilled sensitive fields; invalid fields retain nonsensitive input and associate errors with the relevant control. While submitting, disable the active action and announce progress; on network failure preserve safe input and allow an explicit retry, never queue registration, invitation acceptance or security changes offline. A password-only login succeeds when no factor is enabled, including for doctors and owners; an enabled factor always triggers a fresh challenge. Optional enrollment happens after login; failed or canceled setup does not silently enable a factor. Factor changes require connectivity. A cached desktop session cannot learn remote MFA changes while offline and must not assert that its factor status is current.
-
-Use Design.md Paper, Ink and Deep Teal tokens, `--font-mint`, `--spacing-24`, form controls and one primary action per state. Keep one `h1`, semantic form groups, visible labels, associated inline errors and an announced status; Tab follows visual order, Enter submits, and focus moves to the new heading on mode or challenge change, to the first invalid field after validation, and back to the invoking control on cancellation. Maintain visible focus and WCAG AA contrast; avoid color-only state cues.
-
-### 9.2 Future verification — synthetic only
-
-Once implemented, in a browser use synthetic accounts and identifiers to exercise each registration mode, empty/invalid fields, unavailable network, password-only login and enabled-factor challenge; verify invitation acceptance with the intended account and denial for another account or expired invitation. Use test-only factors and recovery material, never real secrets or PHI. With keyboard and a screen reader verify labels, announcements, focus on errors and transitions, and visible focus. On desktop repeat online registration and invitation, then disconnect: confirm no auth/security action is queued, no practice switch succeeds, and an existing practice-bound offline draft remains in its original practice. These are future workflows, not observed results.
+- Use Tab to enter the radio group, arrow keys or Space to choose a role, and Tab then Enter to activate `Continuar`. Each radio has its visible label and separate description. Buttons wrap on narrow screens and have at least 44 CSS px height with visible keyboard focus.
+- The server validates the fields. The client associates returned errors with those fields and focuses the first invalid one. Correcting an error does not erase the other fields, including the password. Input remains in the active form for explicit retries, including after a transport failure; it is cleared when going back or succeeding, never queued or stored. No credentials or identifiers belong in URLs, logs or analytics.
+- For verification, use synthetic accounts only. Register a solo doctor by keyboard, correct an invalid field without re-entering valid values, skip enrollment, and reach `Panel`. Confirm patient and clinic destinations, the fresh challenge on an enabled factor, and focus and action reflow at 200% zoom. Run the browser and desktop workflows in [83-CE](../../specs/83-CE-first-prescription-walkthrough.md).

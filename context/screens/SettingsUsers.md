@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string. Role labels `Administrador`, `Doctor`, `Enfermería`, `Secretaría`; status `Activo`, `Deshabilitado`, `Revocado`, `Nunca`; platform `macOS`, `Windows`, `Web`, `Desconocido`; dates `DD-MM-AAAA`, times 24-hour |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2: staff, roles, disable/remove, devices. Shipped: Administrator gate, `SectionCard` + `DataTable` staff and device tables with role select, row-scoped pending state, inline `ConfirmPanel` destructive confirms for disable/remove/revoke, enable, device list, shared page message, refresh counter; no invite form (not shipped and no endpoint) |
 
+> The roster details below predate account-bound doctor invitations. See [78-BZ](../../specs/done/78-BZ-registration-end-to-end.md) for registration and membership evidence; acceptance changes membership, not professional authority. D-24 requires least-privilege roles and a separate prescribing decision in the active practice.
+
 ## 1. Purpose
 
 The Administrator's staff and device control room for one clinic. Four jobs, in order:
@@ -71,7 +73,7 @@ One row per profile that shares the clinic. Cell contents:
 - **Rol** — `SelectField hide_label`, current role value, options: disabled `Sin rol`, `Administrador`, `Doctor`, `Enfermería`, `Secretaría`. A change calls `set_role(profile_id, role)` immediately; there is no save button. Empty value is ignored.
 - **Acciones** — Secondary `Habilitar` when disabled; Danger `Deshabilitar` when active; Danger `Quitar del equipo` when a role exists. The remove action removes clinic membership, not the auth profile or its devices.
 
-The page has no invite form. A new staff member appears after sign-up joins the clinic elsewhere; this screen edits existing memberships only. No pagination/search/sort is shipped.
+Pending doctor invitations do not grant membership. The intended account must accept before the doctor can access the practice. No pagination/search/sort is specified here.
 
 The server refuses two lockout cases with `400` and the message `The clinic needs an administrator.`:
 - changing the last Administrator to another role;

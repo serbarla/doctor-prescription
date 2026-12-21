@@ -4976,6 +4976,8 @@ dependencies = [
  "unicode-casefold",
  "unicode-normalization",
  "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "web-sys",
  "windows",
 ]

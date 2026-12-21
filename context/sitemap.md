@@ -8,7 +8,7 @@
 | Router | Dioxus 0.7.1 `router` — single `Route` enum, `#[layout(Navbar)]` for authenticated shell |
 | Status key | ✅ Implemented · 🟡 Partial · ⬜ Planned (PRD target) |
 
-> Shipped v1 is a multi-user clinic for prescriptions, without a patient app. The approved registration and patient-portal target below is **planned**, not shipped, and supersedes that patient-app exclusion only for the limited portal. No EHR, clinical/medical billing or diagnosis support is added. Text entry remains plain forms (D-21); subscription billing remains deferred to v1.1, and the shipped clinic image quota remains unchanged.
+> Status cells describe implemented routes, not approved real-data use. [78-BZ](../specs/done/78-BZ-registration-end-to-end.md) provides synthetic registration and limited portal evidence. D-24 keeps the real-data pilot paper-first: verified prescribers, no public lookup or contextual LLM link, and no real-data portal delivery before independent approval. No new routes are approved by this context change.
 
 Prescription routes follow [68-BP](../specs/done/68-BP-online-first-prescriptions.md): issue online; save desktop drafts and view previously synced issued records offline.
 
@@ -73,7 +73,7 @@ flowchart TD
 |---|---|---|---|---|---|
 | `/` | Home | Public verifier, unauthenticated visitor | §7 | ✅ | Landing; entry to `/login` and explanation of `/verify/:code`. No authenticated-user redirect yet (⬜). |
 | `/login` | AuthPage | All staff (pre-auth) | §4 flow 1, §7 | ✅ | Sign in / sign up (Diesel-backed auth module). MFA (TOTP) for enrolled doctors/administrators and silent device registration for desktop/web clients (`devices`, §9) ship (specs 04-D, 12-L). |
-| `/verify/:code` | Public verification | Public verifier (no account) | §3, §4 flow 4, §5.6 FR-050, FR-033/034 | ✅ | Scan QR target `https://<domain>/verify/{code}`. Shows "Receta auténtica — issued by Dr. …, date …, No. …" + status (`valid` / `voided` / `superseded` / `not found`). No PHI. Rate-limited per IP. Also supports re-typing the printed verification code (FR-034). Only the path form is routed; Dioxus does not match `#/verify/:code`. |
+| `/verify/:code` | Public record lookup | Public visitor (no account) | FR-050 | ✅ baseline | Existing opaque-code lookup is not legal signature, integrity or dispensability evidence. Disabled for the real-data pilot target; no runtime change yet. |
 | `/dev/ui` | Component gallery | Developer (debug builds only) | — implementation detail, not PRD | ✅ debug-only | Debug-only developer surface, not a product route: the design-token and `.ui-*` component gallery. Only compiled in debug builds — release builds answer `solo existe en compilaciones de desarrollo` and expose no gallery. |
 
 ### 1.2 Authenticated shell
@@ -104,19 +104,28 @@ All routes below sit under `#[layout(Navbar)]`: persistent nav (Dashboard, Patie
 
 ### 1.2a Registration and access
 
-Registration and the patient landing are available; the table identifies which remaining workflows are planned. Server authorization checks the session, enabled-factor assurance and current membership on protected requests. An unverified email, cédula, professional license or clinic identifier never blocks clinical access and is never represented as externally verified.
+The registration and access routes below have an implemented baseline. Self-declared fields are not verified. The future real-issuance gate checks confirmed prescriber identity, ACESS registration, practice authority and stronger authentication; registration alone remains distinct. See PRD §§4.1–4.2.
 
 | Route or surface | Guard and target behavior | Status |
 |---|---|---|
 | `/login` registration modes | Public online registration: `Paciente`, `Médico independiente`, `Clínica`; collect account credentials and relevant self-declared profile or clinic details. Solo doctor owns their practice with doctor and owner administration permissions; clinic registration creates its administrator. No first-account bootstrap or mandatory factor. | ✅ shipped |
-| `/invitations/:id` | Online authenticated invitee only; an invitation is bound to the intended existing or newly registered doctor account, not transferable by demographic match. Show clinic and role before explicit acceptance; wrong account, expired or revoked invitation cannot join. | ⬜ planned |
-| Practice selector in authenticated staff shell | Only active memberships; session selects one active practice and server scopes all staff operations to it. Selection and switching require online authorization. Offline work remains bound to its original practice; never transfer queued work or cached data on switching. | ⬜ planned |
-| `/portal` | Authenticated patient only, online; patient landing and optional MFA without staff navigation. Record-link requests and consent are planned for 76-BX. | ✅ landing; ⬜ record access |
-| `/portal/prescriptions/:id` | Authenticated patient, online; server checks an accepted link and authorization for that issued prescription on every view and PDF request. Never expose drafts, staff APIs, sync or desktop caches. | ⬜ planned |
-| `/settings/profile` security section | After login any account may enable MFA; password-only session is valid unless a factor is enabled. Enabled factors require a fresh challenge at login; factor changes require online authorization. Remote changes cannot be learned offline, so an offline cached session cannot claim current factor status. | ⬜ planned |
-| Template editor, preview and clinic review | A doctor submits a proposed immutable version for clinic review; an authorized clinic owner or administrator approves or rejects it. Only an approved version is available for clinic use; approval never mutates earlier versions or issued prescriptions. | ⬜ planned |
+| `/invitations/:id` | Online invitee; membership requires explicit acceptance by the intended account. Demographic matching does not grant access. | ✅ baseline |
+| Practice selector in authenticated staff shell | Server-scoped active membership; switching requires connectivity and never reassigns queued work or caches. | ✅ baseline |
+| `/portal` | Online authenticated patient with explicit record-link acceptance; no staff access. Real-data pilot portal delivery not approved. | ✅ baseline |
+| `/portal/prescriptions/:id` | Accepted link and per-record access check, including PDF. Excludes drafts and caches; account acceptance is not identity or representative proofing. | ✅ baseline |
+| `/settings/profile` security section | Optional factor enrollment; enabled factors require a fresh login challenge. The stronger D-24 clinical gate is separate. | ✅ baseline |
+| Template editor, preview and clinic review | Approval authorizes use of an exact immutable version in its practice without mutating history. Pilot layouts cannot bypass the mandatory blocks. | ✅ baseline; pilot checks pending |
 
 Patient sessions do not enter staff routes, and staff membership alone does not grant access to the patient portal. Signed-out protected navigation goes to `/login`; denied or stale access shows a non-disclosing error, not another person's data. The patient portal uses its own online-only surface rather than staff navigation or offline sync.
+
+### Platform administration (browser only)
+
+| Route | Guard and behavior |
+|---|---|
+| `/admin/setup` | Unarmed until the host issues a code. Accepts the code in a POST form and enrolls an authenticator. First-account setup seals after use. Host recovery reopens enrollment only for the existing account. |
+| `/admin/login` | Separate email and password form, followed by a fresh authenticator challenge. Clinic and patient accounts do not sign in here. |
+| `/admin` | Platform session required. Shows only the signed-in email, database availability and `Cerrar sesión`. Signed-out requests go to `/admin/login`; database errors show a generic unavailable state. |
+| `/admin/status`, `/admin/logout` | Status checks platform session validity without renewing idle time. Logout revokes the platform session and returns to `/admin/login`. |
 
 ### 1.3 Non-routes (actions, external, print)
 
@@ -128,7 +137,7 @@ Patient sessions do not enter staff routes, and staff membership alone does not 
 | Sync / outbox status | Navbar indicator + dashboard widget (desktop) | FR-040–043 | Pending draft changes link to `/prescriptions?status=pending_sync`. Reconnect uploads eligible draft changes and downloads authorized issued history; it does not issue a draft. `sync_locked` is v1.1 behavior. |
 | PayPhone checkout (v1.1) | *Subscribe* / *Renew* on `/settings/billing` | §5.7 FR-063/071 | **Not a route, not in v1.** Server creates the transaction and redirects to the PayPhone payment button/box (Visa/Mastercard) with an HTTPS `responseUrl`; the response returns `ctoken` plus cardholder data, stored in `payment_methods` after consent. No card form in intermed.ec. |
 | PayPhone confirmation (v1.1) | Provider → `responseUrl` (first charge) or `/api/transaction/web` response (renewal) | §5.7 FR-064, §9 | **Not a route, not in v1.** Treated as a hint; the server confirms the charge with PayPhone, records `payment_events`, and applies entitlement idempotently. |
-| Renewal / retention jobs | In-process scheduler (single node) | §5.7 FR-061/065/069/072, §7 Jobs | v1: retention trim after `data_grace_ends_at` (on in v1, D-12), session purge, orphan cleanup. v1.1: trial expiry, tokenized charges (`/api/transaction/web`) at `next_charge_at`, dunning retries. |
+| Renewal / retention jobs | In-process scheduler (single node) | §5.7 FR-061/065/069/072, §7 Jobs | v1: legacy trim after `data_grace_ends_at` (enabled by default; real-data release blocker), session purge, orphan cleanup. v1.1: trial expiry, tokenized charges (`/api/transaction/web`) at `next_charge_at`, dunning retries. |
 | Auth API | `/api/auth/*` | README, §7 Backend | Auth module endpoints (`sign-up`, `onboard`, `sign-in/email`, `get-session`, `sign-out`) mounted same-origin; not Dioxus routes. |
 
 ## 2. Navigation by role
@@ -156,6 +165,8 @@ Rules (§3, FR-013): nursing cannot sign or publish; secretary cannot edit signe
 
 ## 3. Primary flows across the sitemap
 
+The diagram below describes the existing synthetic issue flow. The approved pilot flow instead gates issuance before numbering, omits QR and LLM links, and distinguishes printing for physical completion from delivery and signed-copy custody. See [PRD §4.2](PRD.md#42-approved-paper-first-pilot-contract-not-implemented).
+
 ```mermaid
 flowchart LR
     L["/login"] --> D["/dashboard"]
@@ -181,9 +192,9 @@ flowchart LR
 7. **Subscribe / renew (v1.1, not in v1)** — `/settings/billing` → choose $5 monthly / $50 yearly → consent to store a card token → PayPhone payment button/box with a Visa or Mastercard → `ctoken` returned and stored → sync entitlement updates and the local backlog uploads. Each later period is charged with the stored token; a decline gives 7 days of `past_due` with sync, then `locked`. Billing is deferred (PRD D-04, D-14).
 8. **Post-trial free use (v1.1)** — under the deferred lock design, web reads retained data while desktop keeps eligible offline draft and viewing features. Issuance always requires the server; the v1.1 entitlement decision remains open (PRD O-10). No billing gate in v1.
 9. **Image upload** — `/settings/clinic` or `/templates/:id/edit` uploads the single v1 library image (10 MB) → server validates and stores it in the private MinIO bucket → the image is inserted into a template → *Publish* pins it to the immutable version. The five-image state tiers are v1.1.
-10. **Planned registration and invitation** — choose `Paciente`, `Médico independiente` or `Clínica` at `/login`; register online, then select an active practice where applicable. A doctor signs in to the account addressed by `/invitations/:id` and explicitly accepts the displayed clinic membership. Switching practices is online only; offline drafts remain in their originating practice.
-11. **Planned patient consent and prescriptions** — a clinician initiates a link; the authenticated patient reviews and explicitly accepts or declines it at `/portal`. Only an accepted link permits authorized issued prescription and PDF access at `/portal/prescriptions/:id`; drafts and offline caches remain inaccessible.
-12. **Planned security and template review** — optional post-login MFA enrollment; enabled factors require a fresh login challenge. A doctor submits a template version and the authorized clinic reviewer approves or rejects it; published history remains immutable.
+10. **Registration and invitation (implemented)** — choose the account mode online and accept an invitation from its intended account. Practice switching remains online; offline work stays with its originating practice.
+11. **Patient access (implemented; real-data release withheld)** — accepted clinician-initiated link, then server-authorized read or download. Paper is the pilot delivery channel.
+12. **Account security and template review (implemented baseline)** — optional MFA enrollment with fresh challenge for enabled factors; clinic approval binds the exact template version and preserves published history.
 
 ## 4. Current vs. target
 
@@ -197,7 +208,7 @@ The numbered specs' `Depends on` headers govern execution order.
 | M1 — forms + PDF | `/templates*` ✅, `/prescriptions/new` ✅, `/prescriptions/:id` ✅, `/prescriptions/:id/preview` ✅, `/verify/:code` ✅, `printpdf` A4 renderer + QR ✅, logo/one-image upload ✅ (specs 05-E–08-H) |
 | M2 — desktop continuity | Desktop cache/outbox, SSE/polling and retention are present. Online-only issuance, draft print placeholders, and offline viewing verification are tracked in 68-BP. |
 | M3 — hardening | `/audit` ✅, MFA on `/login` ✅, device registration/revocation ✅ (spec 04-D), `/settings/clinic` ✅ (spec 06-F), verification rate limiting ✅ (spec 09-I); update channel implemented, credential-free probe tracked in 35-AI |
-| M4 — beta readiness | Retention/export job ✅ (on in v1, D-12), session purge ✅, orphan cleanup ✅, runbook ✅; beta telemetry ⬜ |
+| M4 — beta readiness | Legacy trim and administrative export are baseline features, not clinical custody. Paper issuance, archive, delivery and privacy controls need [84-CF release evidence](../specs/84-CF-ecuador-prescription-context-alignment.md#how-we-demonstrate-compliance) before real-data use. |
 | M5 — final distribution | Publisher enrollment, signing credentials and signed desktop installer proof ⬜ (79-CA); no new route or native Android surface. |
 | v1.1 — billing (deferred) | `/settings/billing`, trial + `sync_locked` state in the shell, PayPhone Tokenization (payment button, `ctoken`, renewals), renewal/dunning jobs, image library (5/1 tiers × 10 MB), `tax_rates`-based IVA snapshot, quota + signed URLs |
 

@@ -5,7 +5,7 @@ use serde_json::{json, Map, Value};
 
 use super::{
     ActionRow, Button, ButtonVariant, Card, ErrorText, FormColumns, FormGrid, HintText, PageHeader,
-    SelectField, TextField,
+    TextField,
 };
 use crate::{api::AccountKind, auth, http::RequestError};
 
@@ -42,6 +42,27 @@ const CLINIC: &[Field] = &[
 ];
 const PHONE: &[Field] = &[("phone", "Teléfono", "tel", "tel")];
 
+const ROLES: &[(AccountKind, &str, &str, &str)] = &[
+    (
+        AccountKind::Patient,
+        "patient",
+        "Paciente",
+        "Quiero acceder al portal del paciente",
+    ),
+    (
+        AccountKind::SoloDoctor,
+        "solo_doctor",
+        "Médico independiente",
+        "Atiendo en mi propio consultorio",
+    ),
+    (
+        AccountKind::Clinic,
+        "clinic",
+        "Clínica",
+        "Quiero registrar y administrar una clínica",
+    ),
+];
+
 #[component]
 pub(crate) fn RegistrationForm(
     onboarding: bool,
@@ -69,7 +90,13 @@ pub(crate) fn RegistrationForm(
         }
     });
 
-    let Some(kind) = choice().filter(|_| confirmed()) else {
+    let selected = choice();
+    let role = selected.map(|kind| match kind {
+        AccountKind::Patient => (kind, "Datos del paciente", "Crear cuenta", PATIENT),
+        AccountKind::SoloDoctor => (kind, "Datos profesionales", "Crear consultorio", SOLO_DOCTOR),
+        AccountKind::Clinic => (kind, "Datos de la clínica", "Crear clínica", CLINIC),
+    });
+    let Some((kind, title, submit_label, details)) = role.filter(|_| confirmed()) else {
         return rsx! {
             div { id: "registration-choice", class: "ui-registration-shell ui-stack",
                 PageHeader {
@@ -84,29 +111,45 @@ pub(crate) fn RegistrationForm(
                             confirmed.set(true);
                         }
                     },
-                        SelectField {
-                            label: "Tipo de cuenta".to_owned(),
-                            value: match choice() {
-                                Some(AccountKind::Patient) => "patient",
-                                Some(AccountKind::SoloDoctor) => "solo_doctor",
-                                Some(AccountKind::Clinic) => "clinic",
-                                None => "",
-                            }.to_owned(),
-                            onchange: move |next: String| {
-                                choice.set(match next.as_str() {
-                                    "patient" => Some(AccountKind::Patient),
-                                    "solo_doctor" => Some(AccountKind::SoloDoctor),
-                                    "clinic" => Some(AccountKind::Clinic),
-                                    _ => None,
-                                });
-                            },
-                            option { value: "", "Elige un tipo de cuenta" }
-                            option { value: "patient", "Paciente" }
-                            option { value: "solo_doctor", "Médico independiente" }
-                            option { value: "clinic", "Clínica" }
+                        fieldset { class: "ui-registration-roles",
+                            legend { class: "ui-field-label", "Tipo de cuenta" }
+                            for &(kind, value, label, description) in ROLES {
+                                label { key: "{value}", class: "ui-registration-role",
+                                    input {
+                                        r#type: "radio",
+                                        name: "kind",
+                                        value,
+                                        checked: selected == Some(kind),
+                                        aria_labelledby: "registration-role-{value}",
+                                        aria_describedby: "registration-role-note-{value}",
+                                        onchange: move |_| choice.set(Some(kind)),
+                                    }
+                                    span {
+                                        span { id: "registration-role-{value}", class: "ui-field-label", "{label}" }
+                                        span { id: "registration-role-note-{value}", class: "ui-registration-role-note", "{description}" }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((kind, _, _, details)) = role {
+                            div {
+                                p { class: "ui-field-label", "Ten a mano estos datos obligatorios:" }
+                                ul { class: "ui-registration-checklist",
+                                    if !onboarding {
+                                        if kind == AccountKind::Clinic {
+                                            li { "Nombre del administrador, correo y contraseña" }
+                                        } else {
+                                            li { "Nombre, correo y contraseña" }
+                                        }
+                                    }
+                                    for &(_, label, _, _) in details.iter().chain(PHONE) {
+                                        li { "{label}" }
+                                    }
+                                }
+                            }
                         }
                         ActionRow {
-                            Button { button_type: "submit".to_owned(), disabled: choice().is_none(), "Continuar" }
+                            Button { button_type: "submit".to_owned(), disabled: selected.is_none(), "Continuar" }
                             if !onboarding {
                                 Button { variant: ButtonVariant::Secondary, onclick: move |_| on_back.call(()), "Volver" }
                             }
@@ -117,11 +160,6 @@ pub(crate) fn RegistrationForm(
         };
     };
 
-    let (title, submit_label, details) = match kind {
-        AccountKind::Patient => ("Datos del paciente", "Crear cuenta", PATIENT),
-        AccountKind::SoloDoctor => ("Datos profesionales", "Crear consultorio", SOLO_DOCTOR),
-        AccountKind::Clinic => ("Datos de la clínica", "Crear clínica", CLINIC),
-    };
     let account = if onboarding { &[][..] } else { ACCOUNT };
     let fields = move || account.iter().chain(details).chain(PHONE);
     let submit = move |event: FormEvent| {
@@ -134,15 +172,23 @@ pub(crate) fn RegistrationForm(
         body.insert("kind".to_owned(), json!(kind));
         {
             let mut retained = values.write();
-            retained.remove("password");
             for &(key, _, _, _) in fields() {
-                let Some(dioxus::html::FormValue::Text(mut value)) = submitted.remove(key) else {
+                let Some(dioxus::html::FormValue::Text(value)) = submitted.remove(key) else {
                     continue;
                 };
-                if key != "password" {
-                    value = value.trim().to_owned();
+                if retained.get(key) != Some(&value) {
                     retained.insert(key, value.clone());
                 }
+                let value = if key == "password" {
+                    value
+                } else {
+                    let trimmed = value.trim();
+                    if trimmed.len() == value.len() {
+                        value
+                    } else {
+                        trimmed.to_owned()
+                    }
+                };
                 body.insert(key.to_owned(), Value::String(value));
             }
         }
@@ -151,7 +197,10 @@ pub(crate) fn RegistrationForm(
         submitting.set(true);
         spawn(async move {
             match auth::register(Value::Object(body), onboarding).await {
-                Ok(value) => on_registered.call(value),
+                Ok(value) => {
+                    values.write().clear();
+                    on_registered.call(value);
+                }
                 Err(RequestError::Fields(next)) => {
                     let first = fields()
                         .find(|field| next.contains_key(field.0))
@@ -177,7 +226,7 @@ pub(crate) fn RegistrationForm(
         div { id: "registration-form", class: "ui-registration-shell ui-stack",
             PageHeader { title: title.to_owned(), subtitle: None, focus: true }
             Card {
-                form { class: "ui-stack", novalidate: true, onsubmit: submit,
+                form { class: "ui-stack", method: "post", novalidate: true, onsubmit: submit,
                     HintText { text: "Estos datos son declarados por ti y no han sido verificados.".to_owned() }
                     FormGrid { columns: FormColumns::One,
                         for &(key, label, input_type, autocomplete) in fields() {

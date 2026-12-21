@@ -11,6 +11,8 @@
 
 The template shelf: a quiet index of the clinic's reusable prescription documents. It is a list, not an editor. This file freezes region order, copy, geometry, and states for the route; it introduces no route, endpoint, table, column, role, or permission.
 
+> [77-BY](../../specs/done/77-BY-approved-template-sharing.md) adds approval of exact immutable versions for shared clinic use. D-24 (not implemented) applies the same mandatory content rules to standard, private and clinic-approved layouts; version approval is not clinical or legal clearance.
+
 ## 1. Purpose
 
 The screen performs five jobs, in order:

@@ -44,6 +44,8 @@ objc2-pdf-kit = { version = "=0.3.2", default-features = false, features = ["std
 windows = { version = "=0.61.3", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_System_Com", "Win32_System_Memory", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"], optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Window", "Location", "Storage", "Navigator", "ShareData"] }
 
 [features]

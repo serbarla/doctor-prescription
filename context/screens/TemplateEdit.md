@@ -11,6 +11,8 @@
 
 The editor for one reusable prescription template. It edits a doctor's own template, or a clinic master as Administrator, and changes only the template document. This file freezes region order, copy, geometry, and states for the shipped component; it introduces no route, endpoint, table, column, role, permission, or field.
 
+> D-24 target (not implemented): branding, variables and margins cannot suppress, substitute for or obscure the mandatory blocks or their signature/stamp areas. Reject issuance and correction if the selected layout cannot render required content legibly; see PRD FR-020–024 and FR-034.
+
 ## 1. Purpose
 
 The screen performs five jobs, in order:

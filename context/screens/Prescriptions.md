@@ -18,7 +18,7 @@ The screen performs four jobs, in order:
 1. **Find.** Search the visible history by patient name and narrow it by lifecycle state, creation date, or both.
 2. **Read the state.** Show draft, signed, superseded, or voided at row level. Desktop draft sync feedback is separate from lifecycle.
 3. **Open.** Navigate to one prescription's forms and detail through the opaque `id`.
-4. **Regenerate a copy.** For rows that already have a server-backed final document, offer `Descargar PDF` and `Imprimir`, both rendered on demand from the pinned version by the one `printpdf` pipeline (FR-030–FR-033).
+4. **Regenerate a copy.** `Descargar PDF` and `Abrir PDF para imprimir` (web) or `Guardar como PDF` and `Imprimir` (desktop) reuse the same issued document and number. Neither action issues a new prescription (FR-030–FR-033).
 
 It never renders:
 
@@ -150,7 +150,7 @@ No submit button, result counter, sort control, page-size control, or saved filt
 | Unknown status | `Desconocido` | — |
 | Open action, Secondary | `Abrir` | `/prescriptions/{id}` (`Route::PrescriptionDetail { id }`) |
 | Download action, Secondary | `Descargar PDF` | Issued PDF endpoint on web; native save chooser on desktop |
-| Print action, Secondary | `Imprimir` | New browsing context with `noopener noreferrer` on web; native print on desktop |
+| Print action, Secondary | `Abrir PDF para imprimir` (web) · `Imprimir` (desktop) | Inline PDF in a new tab on web; native print on desktop |
 | Open PDF, Secondary desktop | `Abrir PDF` | App-managed viewer for issued copies |
 | Evicted/offline hint | `Requiere conexión para regenerar esta receta.` | `HintText` under the actions |
 

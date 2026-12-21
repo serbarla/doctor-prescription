@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string. `Clínica`, `Dirección`, `Teléfono`, `Retención`, `gracia`, `imagen`, `versión`. Server dates render as sent (`DD-MM-AAAA` target); no money, no time |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.2 ships Administrator-only clinic settings (name/address/phone/logo, timezone, `llm_url_template`, local retention days, one-image library, export). Shipped: step-16 `SectionCard`/`ImageLibrary`/`QuotaMeter` adoption, clinic data + LLM template + timezone/retention save, logo upload, one-image library upload/delete, read-only retention/grace dates, JSON export; timezone and retention days are editable through the existing `clinics` fields (write path threaded 2026-11-20; spec 30-AD §4 divergence 1 cleared) |
 
+> D-24 target (not implemented): clinic-level trim/grace dates and the administrative JSON export below are legacy operations, not custody proof. Separately identify the designated custodian and the indexed signed-copy archive, with holds and verified recovery/exit (PRD FR-069). Distinguish desktop cache settings from the archive and withhold contextual LLM links for clinical use.
+
 ## 1. Purpose
 
 The clinic-branding and data-retention console for one Administrator. It owns five jobs:

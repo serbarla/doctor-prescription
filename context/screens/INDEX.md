@@ -7,10 +7,24 @@
 | Doc status key | ✅ spec complete (sections 1–7 written) · 🟡 partial (file exists, sections incomplete) · ⬜ missing (no file) |
 | Route status key | Copied verbatim from `context/sitemap.md` §1.1/§1.2 — ✅ implemented · 🟡 partial · ⬜ planned. It tracks **code**, not this doc set; the two axes are independent |
 | Component column | Dioxus component and its definition location under `persona-sanus/src/` |
-| Count | 25 specs in scope — 24 written, including the planned patient portal; 1 deferred (`SettingsBilling.md`, v1.1) |
+| Count | 25 specs in scope — 24 written, including the limited patient portal; 1 deferred (`SettingsBilling.md`, v1.1) |
 | Locale | `es-EC` on every quoted label. `receta`, `cédula` keep Ecuador Spanish spelling |
-| Status | Existing screen specs are complete; the portal and registration amendments describe planned behavior, not shipped features. `SettingsBilling.md` stays deferred by PRD D-04/D-14 |
+| Status | Registration, portal, practice switching and template approval have synthetic baseline evidence in [78-BZ](../../specs/done/78-BZ-registration-end-to-end.md). Paper-pilot controls below are approved but unimplemented. Billing remains deferred. |
 | Prescriptions | [68-BP](../../specs/done/68-BP-online-first-prescriptions.md) defines online issuance and offline desktop draft work and issued viewing. See §3 of that spec for verification evidence. |
+
+## Approved paper-first pilot screen requirements (not implemented)
+
+[PRD §§4.2 and 5](../PRD.md#42-approved-paper-first-pilot-contract-not-implemented) govern the target. Existing screen specs describe the baseline where this differs. [83-CE](../../specs/83-CE-first-prescription-walkthrough.md) records the implemented first-prescription walkthrough with participant validation still open. Its standard layout, issuance labels, onboarding and synthetic QR flow are not D-24 enforcement. This overlay does not rewrite its shared screen contracts or authorize their cutover.
+
+| Existing screens | Rule for later implementation |
+|---|---|
+| `AuthPage`, `SettingsProfile`, `SettingsUsers` | Separate account setup and staff membership from verification of prescribing authority. Show what is unverified; do not imply a role or password alone permits real issuance. |
+| `PatientNew`, `PatientEdit` | Capture full name and birth date for age on prescription date. Review the selected patient's identity before issuance; demographic matches alone do not grant access. |
+| `PrescriptionNew`, `PrescriptionDetail` | Review the patient, issuing practice and prescriber, CIE diagnosis, explicit allergies, each FR-011 medicine field, warnings and advice. Distinguish draft from issue-ready; explain missing fields, wrong practice and ineligible medicines without losing draft input. Only an explicitly reviewed online issue or correction can allocate a number; reconnect only syncs drafts. |
+| `PrescriptionPreview`, `Prescriptions` | Show both complete blocks. Distinguish output awaiting physical signature/stamp, unsigned reprint, and access to the retained signed copy. No public QR or contextual external LLM link in the pilot. |
+| `Templates`, `TemplateNew`, `TemplateEdit`, `TemplatePreview` | Branding and immutable version approval cannot remove or obscure mandatory content. A synthetic layout preview is not compliance proof. |
+| `Verify`, `PatientPortal` | Existing synthetic surfaces are not real-data pilot delivery paths. No code is a signature, no accepted link proves real-world identity, and neither condition grants broader access. |
+| `SettingsClinic`, `Audit` | Separate clinic archive and custody actions from temporary desktop cache and technical audit. A clinic JSON export does not establish signed-copy custody. |
 
 ## 1. Rules for this doc set
 
@@ -86,12 +100,12 @@ A screen file never introduces a route, an endpoint, a table, a column, or a rol
 | `SettingsBilling.md` | `/settings/billing` (v1.1) | not routed | ⬜ v1.1 | ⬜ |
 | `Audit.md` | `/audit` | `Audit` · `:3409` | ✅ | ✅ |
 
-### 2.4 Planned patient portal and invitation
+### 2.4 Implemented limited patient portal and invitation
 
 | Screen doc | Route | Component | Route status | Screen spec |
 |---|---|---|:---:|:---:|
-| `PatientPortal.md` | `/portal`, `/portal/prescriptions/:id` | Planned patient portal | ⬜ | ✅ |
-| `AuthPage.md` | `/invitations/:id` | Planned invitation acceptance surface | ⬜ | ✅ |
+| `PatientPortal.md` | `/portal`, `/portal/prescriptions/:id` | Patient portal; real-data pilot release withheld | ✅ | ✅ |
+| `AuthPage.md` | `/invitations/:id` | Account-bound invitation acceptance | ✅ | ✅ |
 
 ## 3. Where `context/sitemap.md` lags the code
 
@@ -106,7 +120,7 @@ Ordered by the primary flows of `context/sitemap.md` §3, so each file lands bef
 - [x] 1. `PrescriptionNew.md` — draft creation and pickers.
 - [x] 2. `PrescriptionDetail.md` — draft editing and issued detail.
 - [x] 3. `PrescriptionPreview.md` — A4 preview and PDF actions.
-- [x] 4. `AuthPage.md` — shipped authentication and planned registration and invitation.
+- [x] 4. `AuthPage.md` — shipped authentication, registration and account-bound invitation baseline; D-24 authority checks are planned.
 - [x] 5. `Dashboard.md` — role-aware blocks and pending sync.
 - [x] 6. `Patients.md` — search and duplicate warnings.
 - [x] 7. `PatientNew.md` — create form.

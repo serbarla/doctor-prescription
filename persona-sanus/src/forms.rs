@@ -115,6 +115,7 @@ pub enum Section {
 #[serde(rename_all = "snake_case")]
 pub enum MedicationTableStyle {
     Full,
+    FullWithObservations,
     Compact,
 }
 
@@ -217,6 +218,61 @@ impl Default for TemplateDocument {
             medications: vec![MedicationBlock::default()],
             diagnosis: String::new(),
         }
+    }
+}
+
+pub(crate) fn standard_prescription_version_id(clinic_id: &str) -> String {
+    format!("standard-rx-v1:{clinic_id}")
+}
+
+#[cfg(any(feature = "server", feature = "desktop"))]
+pub(crate) fn standard_prescription_document() -> TemplateDocument {
+    TemplateDocument {
+        schema_version: 2,
+        page: PageSetup {
+            orientation: Orientation::Portrait,
+            panel_count: 1,
+        },
+        letterhead: Letterhead {
+            logo_asset_id: None,
+            doctor_details: "{{doctor.name}}\nRegistro profesional: {{doctor.license_no}}"
+                .to_owned(),
+            clinic_details: "{{clinic.name}}\n{{clinic.address}} · {{clinic.phone}}".to_owned(),
+            form_code: None,
+            colors: DocumentColors {
+                primary: "#0f6e64".to_owned(),
+                accent: "#e8b04b".to_owned(),
+            },
+        },
+        panels: vec![Panel {
+            title: "Receta estándar".to_owned(),
+            sections: vec![
+                Section::Letterhead,
+                Section::PatientFields {
+                    fields: vec![
+                        FieldKind::PatientName,
+                        FieldKind::PatientNationalId,
+                        FieldKind::PatientAge,
+                        FieldKind::IssueDate,
+                    ],
+                },
+                Section::Diagnosis { show_allergies: true },
+                Section::MedicationTable {
+                    style: MedicationTableStyle::FullWithObservations,
+                    header_captions: medication_table_full_headers(),
+                    show_observations: true,
+                },
+                Section::FreeText {
+                    title: "Indicaciones".to_owned(),
+                    text: "{{prescription.instructions}}".to_owned(),
+                },
+                Section::WarningSigns,
+                Section::SignatureQr,
+            ],
+        }],
+        images: Vec::new(),
+        medications: Vec::new(),
+        diagnosis: String::new(),
     }
 }
 
@@ -555,7 +611,7 @@ pub fn validate_document(document: &TemplateDocument) -> Result<(), String> {
                     ..
                 } => {
                     let expected = match style {
-                        MedicationTableStyle::Full => 6,
+                        MedicationTableStyle::Full | MedicationTableStyle::FullWithObservations => 6,
                         MedicationTableStyle::Compact => 4,
                     };
                     if header_captions.len() != expected {
@@ -1303,6 +1359,7 @@ fn quantity_cell(medication: &MedicationBlock) -> String {
 
 fn make_medication_table_full(
     header: &[String],
+    show_observations: bool,
     medications: &[MedicationBlock],
 ) -> Option<LayoutBlock> {
     if medications.is_empty() {
@@ -1325,6 +1382,13 @@ fn make_medication_table_full(
             span_all: false,
             bold: false,
         });
+        if show_observations && !medication.notes.trim().is_empty() {
+            rows.push(TableRow {
+                cells: vec![format!("Observación: {}", medication.notes)],
+                span_all: true,
+                bold: false,
+            });
+        }
     }
     if rows.is_empty() {
         return None;
@@ -1496,8 +1560,12 @@ fn make_section_blocks(
             show_observations,
         } => {
             let block = match style {
-                MedicationTableStyle::Full => {
-                    make_medication_table_full(header_captions, medications)
+                MedicationTableStyle::Full | MedicationTableStyle::FullWithObservations => {
+                    make_medication_table_full(
+                        header_captions,
+                        *style == MedicationTableStyle::FullWithObservations && *show_observations,
+                        medications,
+                    )
                 }
                 MedicationTableStyle::Compact => {
                     make_medication_table_compact(header_captions, *show_observations, medications)
@@ -3022,6 +3090,7 @@ pub fn TemplateDocumentForm(
                                     label: "Estilo".to_owned(),
                                     value: match style {
                                         MedicationTableStyle::Full => "full".to_owned(),
+                                        MedicationTableStyle::FullWithObservations => "full_with_observations".to_owned(),
                                         MedicationTableStyle::Compact => "compact".to_owned(),
                                     },
                                     onchange: move |value: String| {
@@ -3032,6 +3101,10 @@ pub fn TemplateDocumentForm(
                                             match value.as_str() {
                                                 "full" => {
                                                     *style = MedicationTableStyle::Full;
+                                                    *header_captions = medication_table_full_headers();
+                                                }
+                                                "full_with_observations" => {
+                                                    *style = MedicationTableStyle::FullWithObservations;
                                                     *header_captions = medication_table_full_headers();
                                                 }
                                                 _ => {
@@ -3047,6 +3120,7 @@ pub fn TemplateDocumentForm(
                                     disabled: false,
                                     hide_label: false,
                                     option { value: "full", "Completa (6 columnas)" }
+                                    option { value: "full_with_observations", "Completa con observaciones" }
                                     option { value: "compact", "Compacta (4 columnas)" }
                                 }
                                 for caption_index in 0..header_captions.len() {

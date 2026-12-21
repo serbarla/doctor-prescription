@@ -360,7 +360,7 @@ impl AuthRateLimiter {
         }
     }
 
-    fn allowed(&self, ip: IpAddr) -> bool {
+    pub(crate) fn allowed(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let cutoff = now - Duration::from_secs(60);
         let mut windows = self
@@ -1338,7 +1338,7 @@ where
     .map_err(|_| AuthError::Internal)?
 }
 
-async fn hash_password_async(password: String) -> Result<String, AuthError> {
+pub(crate) async fn hash_password_async(password: String) -> Result<String, AuthError> {
     tokio::task::spawn_blocking(move || hash_password(&password))
         .await
         .map_err(|_| AuthError::Internal)?
@@ -1352,10 +1352,19 @@ fn hash_password(password: &str) -> Result<String, AuthError> {
 }
 
 async fn check_password(user: &db::User, password: String) -> Result<bool, AuthError> {
-    let hash = user.password_hash.clone();
-    tokio::task::spawn_blocking(move || verify_password(&hash, &password))
-        .await
-        .map_err(|_| AuthError::Internal)
+    check_password_hash(Some(user.password_hash.clone()), password).await
+}
+
+pub(crate) async fn check_password_hash(
+    hash: Option<String>,
+    password: String,
+) -> Result<bool, AuthError> {
+    tokio::task::spawn_blocking(move || {
+        let matched = verify_password(hash.as_deref().unwrap_or_else(|| DUMMY_HASH.as_str()), &password);
+        matched && hash.is_some()
+    })
+    .await
+    .map_err(|_| AuthError::Internal)
 }
 
 fn verify_password(hash: &str, password: &str) -> bool {
@@ -1367,7 +1376,7 @@ fn verify_password(hash: &str, password: &str) -> bool {
         .is_ok()
 }
 
-fn new_token() -> String {
+pub(crate) fn new_token() -> String {
     format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
 }
 
@@ -1452,7 +1461,7 @@ pub(crate) fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
         })
 }
 
-fn generate_secret() -> String {
+pub(crate) fn generate_secret() -> String {
     let mut bytes = Vec::with_capacity(20);
     bytes.extend_from_slice(&Uuid::new_v4().into_bytes());
     bytes.extend_from_slice(&Uuid::new_v4().into_bytes()[..4]);
@@ -1555,7 +1564,7 @@ fn hotp_digest(digest: &[u8]) -> u32 {
     code % 1_000_000
 }
 
-fn totp_step(secret: &str, code: &str) -> Option<i64> {
+pub(crate) fn totp_step(secret: &str, code: &str) -> Option<i64> {
     let key = base32_decode(secret)?;
     let candidate = code.trim().parse::<u32>().ok()?;
     if code.trim().chars().count() != 6 {

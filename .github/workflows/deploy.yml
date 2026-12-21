@@ -1,0 +1,301 @@
+name: Deploy intermed.ec
+
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intermed-production-release
+  queue: max
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  APP_REPO: ghcr.io/serbarla/doctor-prescription/persona-sanus
+  MINIO_REPO: ghcr.io/serbarla/doctor-prescription/minio
+
+jobs:
+  build:
+    name: Build, verify and publish
+    if: ${{ github.ref == 'refs/heads/master' && !github.event.deleted }}
+    runs-on: ${{ vars.VPS_ARCH == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VPS_ARCH: ${{ vars.VPS_ARCH }}
+    outputs:
+      app_digest: ${{ steps.publish.outputs.app_digest }}
+      minio_digest: ${{ steps.publish.outputs.minio_digest }}
+    steps:
+      - name: Require protected master and native VPS architecture
+        env:
+          REF_PROTECTED: ${{ github.ref_protected }}
+        run: |
+          if [[ $REF_PROTECTED != true ]]; then
+            echo '::error::Protect master before publishing production images.'
+            exit 1
+          fi
+          case "$VPS_ARCH/$(uname -m)" in
+            amd64/x86_64|arm64/aarch64) ;;
+            *) echo '::error::Set repository variable VPS_ARCH to the verified amd64 or arm64 VPS architecture.'; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install checksum-pinned gate tools
+        run: |
+          tools="$RUNNER_TEMP/intermed-tools"
+          plugins="$HOME/.docker/cli-plugins"
+          mkdir -p "$tools/bin" "$plugins"
+          archive=$(mktemp)
+          trap 'rm -f "$archive"' EXIT
+          case "$VPS_ARCH" in
+            amd64)
+              node_arch=x64
+              compose_arch=x86_64
+              node_hash=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+              go_hash=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+              lint_hash=6bfe0f49f0e108b9b23732baf7de63bfa4d89174fa40f9cb98feb9676df3318f
+              caddy_hash=0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+              compose_hash=cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+              buildx_hash=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+              ;;
+            arm64)
+              node_arch=arm64
+              compose_arch=aarch64
+              node_hash=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+              go_hash=f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428
+              lint_hash=81fa498f30f5dfadcc87fff0ff073281703fc56e9b50bc523b415c69aef0cccc
+              caddy_hash=9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0
+              compose_hash=e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce
+              buildx_hash=05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8
+              ;;
+          esac
+          download() {
+            local url=$1 hash=$2 checker=${3:-sha256sum}
+            curl --fail --silent --show-error --location --retry 2 --max-time 120 -o "$archive" "$url"
+            printf '%s  %s\n' "$hash" "$archive" | "$checker" --check
+          }
+          download "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-$node_arch.tar.xz" "$node_hash"
+          tar -xJf "$archive" -C "$tools" --strip-components=1
+          export PATH="$tools/bin:$PATH"
+          download "https://go.dev/dl/go1.26.12.linux-$VPS_ARCH.tar.gz" "$go_hash"
+          tar -xzf "$archive" -C "$tools"
+          blocks="$tools/blocks"
+          mkdir "$blocks"
+          download https://codeload.github.com/caveman-ai/blocks/tar.gz/f7210f72f439c416db274520a7cffdaf9a935478 e76a07e04c3ea47dad207549f2899a39b924125af17dd9b9717c80a627fb1a24
+          tar -xzf "$archive" -C "$blocks" --strip-components=1
+          (
+            cd "$blocks"
+            runner=internal/runner/runner.go
+            [[ $(grep -c '^[[:space:]]*Timeout = 10 \* time\.Minute$' "$runner") == 1 ]]
+            sed -i 's/Timeout = 10 \* time\.Minute$/Timeout = 50 * time.Minute/' "$runner"
+            CGO_ENABLED=0 GOTOOLCHAIN=local "$tools/go/bin/go" build -mod=readonly -trimpath \
+              -ldflags '-s -w -X main.version=0.1.0-rc.5' -o "$tools/bin/caveman-blocks" ./cmd/caveman-blocks
+          )
+          download "https://github.com/kjanat/actionlint/releases/download/v1.17.1/actionlint_1.17.1_linux_$VPS_ARCH.tar.gz" "$lint_hash"
+          tar -xzf "$archive" -C "$tools/bin" actionlint
+          download "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_$VPS_ARCH.tar.gz" "$caddy_hash" sha512sum
+          tar -xzf "$archive" -C "$tools/bin" caddy
+          download "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-$compose_arch" "$compose_hash"
+          install -m 0755 "$archive" "$plugins/docker-compose"
+          download "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-$VPS_ARCH" "$buildx_hash"
+          install -m 0755 "$archive" "$plugins/docker-buildx"
+          download https://registry.npmjs.org/varlock/-/varlock-1.26.0.tgz ee9b27aa477c8c0fedf3a2d5c0491de8d25c3bc5d96e955a959c2a0b935d33551ef2ad73f54087bcf3c59eaf8e64dfb942ac95c2c385ba1913c801c1e4463fbd sha512sum
+          mv "$archive" "$tools/varlock.tgz"
+          npm install --global --prefix "$tools" --ignore-scripts --no-audit --no-fund "$tools/varlock.tgz"
+          printf '%s\n' "$tools/bin" >> "$GITHUB_PATH"
+
+      - name: Locate previously verified MinIO image
+        id: minio
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(docker compose --env-file /dev/null -f docker-compose.yml config --format json \
+            | jq -er '.services.minio.build.args.MINIO_VERSION | select(type == "string" and length > 0)')
+          key=$({ cat docker/minio/Dockerfile; printf '\0%s\0%s\n' "$version" "$VPS_ARCH"; } | sha256sum)
+          source_tag="$MINIO_REPO:source-${key%% *}"
+          printf 'source_tag=%s\n' "$source_tag" >> "$GITHUB_OUTPUT"
+
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+          if pull=$(docker pull --platform "linux/$VPS_ARCH" "$source_tag" 2>&1); then
+            digest=$(sed -n 's/^Digest: //p' <<< "$pull")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]]
+            printf 'ref=%s@%s\n' "$MINIO_REPO" "$digest" >> "$GITHUB_OUTPUT"
+          elif [[ $pull == *'manifest unknown'* || $pull == *': not found'* || $pull == *'permission_denied: read_package'* ]]; then
+            echo 'No readable MinIO source image; the gate will build it before publication.'
+          else
+            echo '::error::MinIO source lookup failed. Check GHCR access and availability.'
+            exit 1
+          fi
+
+      - name: Run isolated deployment gate
+        id: gate
+        env:
+          MINIO_REF: ${{ steps.minio.outputs.ref }}
+        run: |
+          args=(--dir . --retain --revision "$GITHUB_SHA")
+          if [[ -n $MINIO_REF ]]; then
+            args+=(--minio-image "$MINIO_REF")
+          fi
+          result=$(caveman-blocks run deploy-verify "${args[@]}") || { printf '%s\n' "$result"; exit 1; }
+          printf '%s\n' "$result"
+          jq -e '.ok == true' <<< "$result" >/dev/null
+          for name in app_id minio_id; do
+            id=$(jq -er --arg key "$name" '.[$key]' <<< "$result")
+            [[ $id =~ ^sha256:[0-9a-f]{64}$ ]]
+            [[ $(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$id") == "linux/$VPS_ARCH" ]]
+            printf '%s=%s\n' "$name" "$id" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: Publish and verify exact tested images
+        id: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_ID: ${{ steps.gate.outputs.app_id }}
+          MINIO_ID: ${{ steps.gate.outputs.minio_id }}
+          MINIO_REF: ${{ steps.minio.outputs.ref }}
+          MINIO_SOURCE_TAG: ${{ steps.minio.outputs.source_tag }}
+        run: |
+          export DOCKER_CONFIG
+          DOCKER_CONFIG=$(mktemp -d)
+          trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+          ln -s "$HOME/.docker/cli-plugins" "$DOCKER_CONFIG/cli-plugins"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin >/dev/null
+
+          verify_tag() {
+            local tag=$1 expected_id=$2 pull digest
+            pull=$(docker pull --platform "linux/$VPS_ARCH" "$tag") || return 1
+            digest=$(sed -n 's/^Digest: //p' <<< "$pull")
+            [[ $digest =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+            [[ $(docker image inspect --format '{{.Id}}' "${tag%:*}@$digest") == "$expected_id" ]] || return 1
+            printf '%s\n' "$digest"
+          }
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ ]]
+          app_tag="$APP_REPO:$GITHUB_SHA"
+          docker tag "$APP_ID" "$app_tag"
+          docker push "$app_tag"
+          app_digest=$(verify_tag "$app_tag" "$APP_ID")
+
+          if [[ -z $MINIO_REF ]]; then
+            docker tag "$MINIO_ID" "$MINIO_SOURCE_TAG"
+            docker push "$MINIO_SOURCE_TAG"
+            minio_digest=$(verify_tag "$MINIO_SOURCE_TAG" "$MINIO_ID")
+            MINIO_REF="$MINIO_REPO@$minio_digest"
+          fi
+          minio_tag="$MINIO_REPO:$GITHUB_SHA"
+          docker buildx imagetools create --prefer-index=false --tag "$minio_tag" "$MINIO_REF"
+          minio_digest=$(verify_tag "$minio_tag" "$MINIO_ID")
+          [[ $MINIO_REF == "$MINIO_REPO@$minio_digest" ]]
+          printf 'app_digest=%s\nminio_digest=%s\n' "$app_digest" "$minio_digest" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize verification and publication
+        if: ${{ always() }}
+        env:
+          APP_DIGEST: ${{ steps.publish.outputs.app_digest }}
+          MINIO_DIGEST: ${{ steps.publish.outputs.minio_digest }}
+          BUILD_STATUS: ${{ job.status }}
+        run: |
+          printf "### Release verification\n- Revision: \`%s\`\n- Build, gate and publication: **%s**\n- App digest: \`%s\`\n- MinIO digest: \`%s\`\n" \
+            "$GITHUB_SHA" "$BUILD_STATUS" "${APP_DIGEST:-not verified}" "${MINIO_DIGEST:-not verified}" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy production
+    needs: build
+    if: ${{ github.ref == 'refs/heads/master' && github.ref_protected && !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment:
+      name: production
+      url: https://intermed.ec
+    env:
+      APP_DIGEST: ${{ needs.build.outputs.app_digest }}
+      MINIO_DIGEST: ${{ needs.build.outputs.minio_digest }}
+    steps:
+      - name: Run the pinned-host release command if still current
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          fail() { printf '::error::%s\n' "$1"; exit 1; }
+          digest_re='^sha256:[0-9a-f]{64}$'
+          [[ $GITHUB_SHA =~ ^[0-9a-f]{40}$ && $APP_DIGEST =~ $digest_re && $MINIO_DIGEST =~ $digest_re ]] \
+            || fail 'Invalid tested release identifiers.'
+
+          head=$(curl -fsS --max-time 15 --retry 2 --retry-max-time 30 \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/branches/master" \
+            | jq -er 'select(.name == "master" and .protected == true) | .commit.sha | select(test("^[0-9a-f]{40}$"))') \
+            || fail 'Cannot verify the current protected master revision.'
+          unset GH_TOKEN
+          if [[ $head != "$GITHUB_SHA" ]]; then
+            echo 'status=superseded; no SSH connection attempted' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+          [[ ${#VPS_HOST} -le 253 && $VPS_HOST =~ ^$label(\.$label)*$ ]] || fail 'Invalid VPS_HOST.'
+          if ! [[ $VPS_PORT =~ ^[1-9][0-9]{0,4}$ ]] || (( VPS_PORT > 65535 )); then fail 'Invalid VPS_PORT.'; fi
+          [[ $VPS_USER =~ ^[a-z_][a-z0-9_-]{0,31}$ && $VPS_USER != root ]] || fail 'Invalid VPS_USER.'
+          expected_host=$VPS_HOST
+          if [[ $VPS_PORT != 22 ]]; then
+            expected_host="[$VPS_HOST]:$VPS_PORT"
+          fi
+          entry=${VPS_KNOWN_HOSTS%$'\n'}
+          [[ $entry != *$'\n'* && $entry != *$'\r'* ]] || fail 'VPS_KNOWN_HOSTS must contain one pinned host key.'
+          read -r key_host key_type key_blob extra <<< "$entry"
+          [[ $key_host == "$expected_host" && $key_type =~ ^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521))$ \
+             && $key_blob =~ ^[A-Za-z0-9+/]+={0,2}$ && -z $extra ]] || fail 'Invalid VPS_KNOWN_HOSTS pin.'
+          umask 077
+          ssh_dir=$(mktemp -d)
+          trap 'rm -rf "$ssh_dir"' EXIT
+          printf '%s %s %s\n' "$key_host" "$key_type" "$key_blob" > "$ssh_dir/known_hosts"
+          ssh-keygen -lf "$ssh_dir/known_hosts" >/dev/null 2>&1 || fail 'Invalid VPS_KNOWN_HOSTS key.'
+          printf '%s\n' "$VPS_SSH_KEY" > "$ssh_dir/key"
+          ssh-keygen -y -P '' -f "$ssh_dir/key" >/dev/null 2>&1 || fail 'Invalid or encrypted VPS_SSH_KEY.'
+          unset VPS_SSH_KEY VPS_KNOWN_HOSTS
+
+          if reply=$(ssh -F /dev/null -T -p "$VPS_PORT" -l "$VPS_USER" -i "$ssh_dir/key" \
+            -o BatchMode=yes -o IdentitiesOnly=yes -o IdentityAgent=none -o PreferredAuthentications=publickey \
+            -o ClearAllForwardings=yes -o StrictHostKeyChecking=yes -o CheckHostIP=no \
+            -o "UserKnownHostsFile=$ssh_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+            -o UpdateHostKeys=no -o VerifyHostKeyDNS=no -o ConnectTimeout=10 \
+            -o ServerAliveInterval=10 -o ServerAliveCountMax=3 -- "$VPS_HOST" \
+            "release $GITHUB_SHA $APP_DIGEST $MINIO_DIGEST" </dev/null 2>/dev/null); then
+            case "$reply" in
+              "Healthy: $GITHUB_SHA $APP_DIGEST $MINIO_DIGEST") echo 'status=deployed and healthy' >> "$GITHUB_OUTPUT" ;;
+              "Already healthy: $GITHUB_SHA") echo 'status=already deployed and healthy' >> "$GITHUB_OUTPUT" ;;
+              *) fail 'The release command returned no recognized health confirmation. Inspect protected VPS release diagnostics.' ;;
+            esac
+          else
+            rc=$?
+            printf 'status=release failed (SSH exit %s); inspect protected VPS release diagnostics\n' "$rc" >> "$GITHUB_OUTPUT"
+            fail "Production release failed (SSH exit $rc). Inspect protected VPS release diagnostics."
+          fi
+
+      - name: Summarize production outcome
+        if: ${{ always() }}
+        env:
+          RELEASE_STATUS: ${{ steps.release.outputs.status }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          printf "### Production release\n- Revision: \`%s\`\n- App digest: \`%s\`\n- MinIO digest: \`%s\`\n- Outcome: **%s**\n" \
+            "$GITHUB_SHA" "$APP_DIGEST" "$MINIO_DIGEST" "${RELEASE_STATUS:-$JOB_STATUS before release}" >> "$GITHUB_STEP_SUMMARY"

@@ -29,6 +29,16 @@ Bare Compose bypasses preflight and can substitute development credentials. Rust
 External prerequisites (not provided by this repo): TLS termination in front of the app (Caddy/Nginx) with `PERSONA_COOKIE_SECURE=1` once HTTPS is live, and host-level disk encryption for the Docker volumes.
 Proxy topology: when the external TLS terminator forwards to the app, set `PERSONA_TRUSTED_PROXY_CIDRS` to its source CIDR (e.g. the compose network subnet covering the proxy container). Rate limits (`AUTH_RATE_LIMIT_PER_MINUTE`, `VERIFY_RATE_LIMIT_PER_MINUTE`) then key by the rightmost untrusted `X-Forwarded-For` value. Leave the variable empty for direct-to-app deployments so forwarded headers are ignored and the socket peer is the bucket key. Compose ships no proxy today, so the variable stays empty in Compose.
 
+### Platform administrator setup and recovery
+
+After the service is healthy, run `docker compose exec persona-sanus /app/persona-sanus --platform-admin-setup` in a private interactive terminal on the deployment host. Use the validated production Compose context from §1. Do not disable TTY allocation or pipe, redirect, screenshot, record, or log the output. Never run either operator command from an unattended job. The code is printed once and expires in 15 minutes. Running the same command again before activation invalidates the previous code and any pending enrollment.
+
+Visit the production HTTPS `/admin/setup` page and submit the code in the form. Enroll the account email, a unique password and a TOTP authenticator. Setup does not sign the account in. Wait for a fresh authenticator code before signing in at `/admin/login`; the code used for enrollment cannot be replayed. Regular clinic and patient registration continues before and after activation.
+
+If platform credentials are lost or compromised, run `docker compose exec persona-sanus /app/persona-sanus --platform-admin-recover` with the same terminal precautions. This immediately locks the existing account and revokes its sessions and pending challenges. Redeem the recovery code at `/admin/setup` to replace its password and authenticator; the email and platform identity do not change. An expired code leaves the account locked. Reissue recovery to invalidate the previous code and complete enrollment. Do not use the clinic MFA recovery command for platform administration.
+
+Before restoring an older snapshot, block external access to `/admin` and `/admin/*` at the HTTPS proxy. Start the service on the restored database and immediately reissue platform recovery before exposing those routes. Complete recovery before reopening access. If the snapshot predates initial activation, the recovery command refuses; keep the routes blocked while issuing and completing first-account setup through a private HTTPS path. A snapshot can otherwise resurrect previously revoked credentials or sessions.
+
 ## 2. Backups
 
 The in-process scheduler runs the daily backup job (`BACKUP_INTERVAL_SECONDS`, default 86400):
@@ -62,14 +72,14 @@ One scheduler runs in the server process. Jobs are idempotent and restart-safe; 
 |---|---|---|
 | Session purge | `JOBS_INTERVAL_SECONDS` (default 3600) | Deletes `sessions` rows with `expires_at < now`. `get_session` still rejects expired sessions on every read. |
 | Stale asset cleanup | same | Deletes `assets` rows with `status='pending'` created more than one hour ago, plus their objects. Fail-closed: if the object cannot be deleted, the row stays `pending` and an `asset_cleanup_failed` audit row is written for retry on the next run; if storage is not configured, rows are left untouched with an `asset_cleanup_skipped` audit row per asset (`reason: storage_not_configured`). Every run writes one summary `asset_cleanup` audit row with `deleted`/`failed`/`skipped` counts. |
-| Retention trim | same | Trims clinics past `data_grace_ends_at` (enabled by default, `RETENTION_TRIM_ENABLED=true`). Deletes only rows created after `server_retention_until`, children before parents, never a row referenced by a retained record. See spec 13-M objective 2 for the table list. |
+| Retention trim | same | Legacy default `RETENTION_TRIM_ENABLED=true`. Past `data_grace_ends_at`, targets records created after `server_retention_until`, irrespective of prescription age. It can delete prescriptions, items and codes. Not authorized clinical disposal; see §5. |
 | Daily backup | `BACKUP_INTERVAL_SECONDS` (default 86400) | Section 2 above. |
 
 ## 5. Retention and legal prerequisites
 
-The trim job runs in v1 by default (D-12): a clinic loses server records created after `server_retention_until` once `now >= data_grace_ends_at`, unless the administrator exports first. The export lives at `/settings/clinic` → "Exportar datos (JSON)" (patients, prescriptions, items; no assets) and is audited (`clinic_export`).
+**Release hold:** use synthetic data only pending [84-CF release evidence](../specs/84-CF-ecuador-prescription-context-alignment.md#how-we-demonstrate-compliance). The actual production trim setting and presence of clinical data have not been checked by this documentation update. If Ops confirms real records, obtain separate immediate authorization to set `RETENTION_TRIM_ENABLED=false`, verify the effective setting on the running service without exposing secrets, preserve backups, and reconcile signed-copy availability with the clinic custodian. Restore-test in isolation; do not run trim to test it. A clinic export is audited but neither prevents deletion nor proves receipt or custody.
 
-Production prerequisite: counsel sign-off on prescription retention under MSP/ACESS rules and the Ley Orgánica de Protección de Datos Personales. The 5-year audit window is never trimmed. If counsel requires an encrypted archive of trimmed rows, that is a deliberate product decision, not an ops workaround; nothing is archived today.
+**Approved custody target (not implemented):** The designated clinic custodian indexes the signed copy by practice, prescription date and number, verifies signed evidence on filing and retrieval, and maintains restricted inspection access for five years from the prescription date regardless of trial or billing. Honor holds and document approval and evidence of disposal. Test recovery in isolation; on exit reconcile inventory, receipt and retrieval at the successor archive. Keep paper provision, loss/alteration, void and contingency registers; use approved independent paper stock and numbering during outages, not app draft printouts. Reconcile the series without recycling or backdating numbers. Verify handoff, signed-copy filing and inspection with the custodian. Pharmacy dispensing retention, local caches, drafts, audit and backups are separate. Review incident detection, escalation and applicable notification with the privacy owner. Do not publish a compliance claim from this runbook.
 
 ### Patient ARCO export
 
@@ -78,7 +88,7 @@ Production prerequisite: counsel sign-off on prescription retention under MSP/AC
 3. Check the file against the approved scope before release. Schema version 1 contains the selected patient and retained server prescriptions, including acknowledged drafts. An `issuedSnapshot` of `null` means no issued snapshot was retained; the JSON is not a copy of the original PDF. Offline-only changes, deleted records and trimmed data are excluded. Record any gap and escalate it under the clinic's approved procedure; do not reconstruct missing clinical data.
 4. Keep the file in approved protected storage and transfer it only to the verified recipient using the clinic's approved secure channel. Track delivery separately. `patient_export` records authorized server release, not a saved file or delivery.
 
-Before production, obtain local counsel sign-off on requester identity and authority, export scope and delivery, and how the existing retention and deletion policy applies. Technical verification does not replace that sign-off.
+Before production, obtain local counsel sign-off on requester identity and authority, export scope and delivery, and how rights requests interact with custody and holds. Technical verification does not replace that sign-off.
 
 ## 6. Updates
 
@@ -116,7 +126,7 @@ For the sequential synthetic `rx`, `sync`, and `verify` probes in §3 of 68-BP, 
 - **DB locked errors:** WAL + busy timeout are already configured; sustained lock contention means jobs plus traffic exceed a single SQLite file. Reduce `JOBS_INTERVAL_SECONDS` contention by raising the interval, then restore database from the latest backup if corruption is suspected.
 - **MinIO unreachable:** the app still boots; `/api/assets` answers 503. Check `docker compose ps minio` and its healthcheck.
 - **Bad update in rollout:** the manifest is the kill switch — set `UPDATE_MANIFEST_ROLLOUT=0` (or sign a manifest pointing at the previous version) and restart the app container. Clients that already staged keep `.prev` for rollback.
-- **Trim ran before export:** restore from the latest encrypted backup to a scratch `DATABASE_URL`, export from there, and re-run. The trim itself writes per-clinic `retention_trim` audit rows with counts.
+- **Suspected trim data loss:** Preserve backups and review per-clinic `retention_trim` audit counts. Restore to an isolated scratch store under the incident procedure, then reconcile available copies and gaps with the clinic custodian. Do not rerun trim or replace production data to test recovery.
 
 ## 8. PRD §12 acceptance evidence
 

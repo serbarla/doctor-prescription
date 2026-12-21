@@ -689,83 +689,16 @@ pub async fn create_prescription(
     serde_json::from_value(value).map_err(|_| "No se pudo leer la receta.".to_owned())
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn update_prescription(
+pub(crate) async fn save_prescription_draft(
     id: &str,
-    expected_revision: Option<i64>,
-    diagnosis: &str,
-    validity: &str,
-    recetario_type: &str,
-    validity_days: &str,
-    warning_signs: &str,
-    instructions: &str,
+    revision: Option<i64>,
+    operation_id: &str,
+    draft: Value,
 ) -> Result<Prescription, crate::http::RequestError> {
     let value = crate::http::put_json_typed(
-        &format!("/api/prescriptions/{id}"),
-        json!({
-            "expectedRevision": expected_revision,
-            "diagnosis": diagnosis,
-            "validity": validity,
-            "recetarioType": recetario_type,
-            "validityDays": parse_optional_i32(validity_days),
-            "warningSigns": warning_signs,
-            "instructions": instructions,
-        }),
-    )
-    .await?;
-    decode_prescription(value)
-}
-
-fn item_body(form: &PrescriptionItemForm) -> Value {
-    json!({
-        "itemId": form.id,
-        "medName": form.med_name,
-        "dose": form.dose,
-        "route": form.route,
-        "frequency": form.frequency,
-        "duration": form.duration,
-        "quantity": form.quantity,
-        "quantityNumber": parse_optional_i32(&form.quantity_number),
-        "notes": form.notes,
-    })
-}
-
-pub async fn upsert_prescription_item(
-    prescription_id: &str,
-    form: &PrescriptionItemForm,
-    expected_revision: Option<i64>,
-) -> Result<Prescription, crate::http::RequestError> {
-    let mut body = item_body(form);
-    body["expectedRevision"] = expected_revision.into();
-    let value =
-        crate::http::post_json_typed(&format!("/api/prescriptions/{prescription_id}/items"), body)
-            .await?;
-    decode_prescription(value)
-}
-
-pub async fn delete_prescription_item(
-    prescription_id: &str,
-    item_id: &str,
-    expected_revision: Option<i64>,
-) -> Result<Prescription, crate::http::RequestError> {
-    crate::http::delete_json_body(
-        &format!("/api/prescriptions/{prescription_id}/items/{item_id}"),
-        json!({"expectedRevision": expected_revision}),
-    )
-    .await
-    .and_then(decode_prescription)
-}
-
-pub async fn reorder_prescription_items(
-    prescription_id: &str,
-    item_ids: &[String],
-    expected_revision: Option<i64>,
-) -> Result<Prescription, crate::http::RequestError> {
-    let value = crate::http::post_json_typed(
-        &format!("/api/prescriptions/{prescription_id}/items/reorder"),
-        json!({ "itemIds": item_ids, "expectedRevision": expected_revision }),
-    )
-    .await?;
+        &format!("/api/prescriptions/{id}/draft-resolution"),
+        json!({ "expectedRevision": revision, "operationId": operation_id, "draft": draft }),
+    ).await?;
     decode_prescription(value)
 }
 
@@ -1067,6 +1000,14 @@ pub async fn fetch_patients(query: &str) -> Result<Vec<Patient>, String> {
     let value = get_json(&path).await?;
     let response: PatientsResponse = serde_json::from_value(value)
         .map_err(|_| "No se pudieron cargar los pacientes.".to_owned())?;
+    Ok(response.patients)
+}
+
+pub(crate) async fn search_prescription_patients(query: &str) -> Result<Vec<Patient>, crate::http::RequestError> {
+    let value = crate::http::post_json_typed("/api/patients/search", json!({ "q": query })).await?;
+    let response: PatientsResponse = serde_json::from_value(value).map_err(|_| {
+        crate::http::RequestError::Response("No se pudieron cargar los pacientes.".to_owned())
+    })?;
     Ok(response.patients)
 }
 

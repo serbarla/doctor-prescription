@@ -14,7 +14,7 @@
 The signed-in landing point. It answers "who am I, what can I do now, and what is waiting" without becoming a second work queue. Four jobs, in this order:
 
 1. Confirm the session — display name, account email, role, clinic. A staff member with no clinic or no role gets the missing-profile path.
-2. Offer the fastest legal entry point into issue work — `Nueva receta` only for doctor and nursing, `Nuevo paciente` only for doctor, nursing, and secretary, `Nueva plantilla` only for doctor and administrator.
+2. Offer `Nueva receta` to doctors and nursing, including in an empty practice: patient creation and `Receta estándar` are available from that flow. Keep `Nuevo paciente` for doctor, nursing, and secretary, and `Nueva plantilla` for doctor and administrator.
 3. Surface the small queue that needs attention — recent prescriptions, the caller's drafts, and on desktop the outbox counts already held by `Signal<SyncStatus>`.
 4. For an Administrator, route to staff, clinic, and audit instead of clinical authoring.
 

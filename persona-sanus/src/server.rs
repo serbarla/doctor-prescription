@@ -347,6 +347,7 @@ pub async fn router() -> Result<Router> {
         )
         .with_state(state.clone());
 
+    let platform_router = crate::platform_admin::router(state.clone());
     let app_router = Router::new()
         .route("/health", get(health))
         .with_state(state.clone())
@@ -378,7 +379,8 @@ pub async fn router() -> Result<Router> {
     let limiter = std::sync::Arc::new(verify_server::VerifyRateLimiter::new());
     let router = Router::new()
         .serve_dioxus_application(ServeConfig::new(), crate::App)
-        .merge(app_router);
+        .merge(app_router)
+        .merge(platform_router);
     let router = security_headers(router, cookie_secure);
     Ok(verify_server::layer(router, limiter))
 }

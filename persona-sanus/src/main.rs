@@ -6,6 +6,8 @@ mod api_server;
 #[cfg(all(test, feature = "server"))]
 mod approved_template_sharing_tests;
 mod auth;
+#[cfg(target_arch = "wasm32")]
+mod browser;
 #[cfg(feature = "desktop")]
 mod desktop_local;
 #[cfg(feature = "desktop")]
@@ -51,6 +53,10 @@ mod navbar;
 mod pdf;
 #[cfg(feature = "server")]
 mod pdf_server;
+#[cfg(feature = "server")]
+mod platform_admin;
+#[cfg(feature = "server")]
+mod platform_admin_ui;
 #[cfg(feature = "server")]
 mod schema;
 #[cfg(feature = "server")]
@@ -173,6 +179,12 @@ fn main() {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| {
+        matches!(arg.as_str(), "--platform-admin-setup" | "--platform-admin-recover")
+    }) {
+        platform_admin::run_operator_command(&args)?;
+        return Ok(());
+    }
     if args.iter().any(|arg| arg == "--recover-mfa") {
         match auth_server::run_operator_recovery(args).await {
             Ok(output) => {
@@ -393,24 +405,7 @@ fn populate_local_cache(profile: &Me) {
                 return;
             }
             for patient in patients {
-                let value = serde_json::json!({
-                    "id": patient.id,
-                    "clinic_id": clinic_id,
-                    "full_name": patient.full_name,
-                    "national_id": patient.national_id,
-                    "birth_date": patient.birth_date,
-                    "sex": patient.sex,
-                    "phone": patient.phone,
-                    "notes": patient.notes,
-                    "medical_record_no": patient.medical_record_no,
-                    "allergies": patient.allergies,
-                    "client_id": Value::Null,
-                    "deleted_at": Value::Null,
-                    "created_at": patient.created_at,
-                    "updated_at": patient.updated_at,
-                    "created_by": actor_id,
-                });
-                let _ = desktop_local::cache_patient(&mut conn, &value);
+                let _ = desktop_local::cache_patient_record(&mut conn, &patient, &scope);
             }
         }
         if let Ok(templates) = api::fetch_templates().await {
@@ -632,6 +627,16 @@ async fn replay_prescription_outbox(
                 body["seedTemplateMedications"] = seed.clone();
             }
             http::post_json_typed("/api/prescriptions", body).await?
+        }
+        "update_prescription" if payload.get("draft").is_some() => {
+            http::put_json_typed(
+                &format!("{path}/draft-resolution"),
+                serde_json::json!({
+                    "expectedRevision": payload.get("expectedRevision"),
+                    "operationId": payload.get("operationId"),
+                    "draft": payload.get("draft"),
+                }),
+            ).await?
         }
         "update_prescription" => http::put_json_typed(&path, fields()).await?,
         "upsert_prescription_item" => {
@@ -975,99 +980,6 @@ fn start_sync_loop() {
 
 #[cfg(not(feature = "desktop"))]
 fn populate_local_cache(_profile: &Me) {}
-
-#[cfg(feature = "desktop")]
-fn update_prescription_offline(
-    prescription: &api::Prescription,
-    profile: &Me,
-    diagnosis: &str,
-    validity: &str,
-    recetario_type: &str,
-    validity_days: Option<i32>,
-    warning_signs: &str,
-    instructions: &str,
-) -> Result<api::Prescription, String> {
-    let mut conn = desktop_local::open_local_db()?;
-    desktop_local::update_local_prescription(
-        &mut conn,
-        &prescription.id,
-        diagnosis,
-        validity,
-        recetario_type,
-        validity_days,
-        warning_signs,
-        instructions,
-        &profile.profile.id,
-    )?;
-    let mut updated = prescription.clone();
-    updated.diagnosis = {
-        let trimmed = diagnosis.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    };
-    updated.validity = {
-        let trimmed = validity.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    };
-    updated.recetario_type = {
-        let trimmed = recetario_type.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    };
-    updated.validity_days = validity_days;
-    updated.warning_signs = {
-        let trimmed = warning_signs.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    };
-    updated.instructions = {
-        let trimmed = instructions.trim();
-        if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_owned())
-        }
-    };
-    Ok(updated)
-}
-
-#[cfg(feature = "desktop")]
-fn upsert_prescription_item_offline(
-    prescription: &api::Prescription,
-    profile: &Me,
-    form: &api::PrescriptionItemForm,
-) -> Result<(), String> {
-    let mut conn = desktop_local::open_local_db()?;
-    let quantity_number = form.quantity_number.trim().parse::<i32>().ok();
-    desktop_local::upsert_local_prescription_item(
-        &mut conn,
-        &prescription.id,
-        form.id.as_deref(),
-        &form.med_name,
-        &form.dose,
-        &form.route,
-        &form.frequency,
-        &form.duration,
-        &form.quantity,
-        quantity_number,
-        &form.notes,
-        &profile.profile.id,
-    )?;
-    Ok(())
-}
 
 #[cfg(feature = "desktop")]
 fn draft_issue_blocked(id: &str) -> Result<bool, String> {
@@ -4536,7 +4448,7 @@ fn submit_new_patient(
     mut saving: Signal<bool>,
     mut message: Signal<String>,
     mut warning_ids: Signal<Vec<String>>,
-    navigator: Navigator,
+    on_saved: EventHandler<PatientSelection>,
     sync: Signal<SyncStatus>,
     form: api::PatientForm,
     confirm: bool,
@@ -4573,6 +4485,8 @@ fn submit_new_patient(
                             "sex": form.sex,
                             "phone": form.phone,
                             "notes": form.notes,
+                            "medicalRecordNo": form.medical_record_no,
+                            "allergies": form.allergies,
                         }),
                         &profile.profile.id,
                     )
@@ -4580,17 +4494,29 @@ fn submit_new_patient(
                     Ok(created) => {
                         let mut sync = sync;
                         sync.set(probe_sync_status().await);
-                        navigator.push(Route::PatientDetail { id: created.id });
+                        on_saved.call(PatientSelection::new(created.id, &form.full_name, Some(&form.national_id), Some(&form.birth_date)));
                     }
                     Err(error) => message.set(error),
                 }
                 return;
             }
         }
+        #[cfg(feature = "desktop")]
+        let scope = http::practice();
+        #[cfg(feature = "desktop")]
+        let session = http::current_session_token();
         match api::create_patient(&form, confirm).await {
             Ok(api::PatientCreateOutcome::Created(patient)) => {
+                #[cfg(feature = "desktop")]
+                if let Some(scope) = scope.filter(|scope| http::practice().as_ref() == Some(scope)) {
+                    if session.is_some() && session == http::current_session_token() {
+                        let _ = desktop_local::open_local_db().and_then(|mut conn| {
+                            desktop_local::cache_patient_record(&mut conn, &patient, &scope)
+                        });
+                    }
+                }
                 saving.set(false);
-                navigator.push(Route::PatientDetail { id: patient.id });
+                on_saved.call(PatientSelection::from(patient));
             }
             Ok(api::PatientCreateOutcome::LikelyDuplicate(ids)) => {
                 saving.set(false);
@@ -4604,24 +4530,37 @@ fn submit_new_patient(
     });
 }
 
+#[derive(Clone, PartialEq)]
+struct PatientSelection {
+    id: String,
+    label: String,
+}
+
+impl PatientSelection {
+    fn new(id: String, name: &str, cedula: Option<&str>, birth_date: Option<&str>) -> Self {
+        let label = if let Some(cedula) = cedula.filter(|value| !value.trim().is_empty()) {
+            format!("{name} — Cédula: {cedula}")
+        } else if let Some(birth_date) = birth_date.filter(|value| !value.trim().is_empty()) {
+            format!("{name} — Nacimiento: {}", format_date(birth_date))
+        } else {
+            name.to_owned()
+        };
+        Self { id, label }
+    }
+}
+
+impl From<api::Patient> for PatientSelection {
+    fn from(patient: api::Patient) -> Self {
+        Self::new(patient.id, &patient.full_name, patient.national_id.as_deref(), patient.birth_date.as_deref())
+    }
+}
+
 #[component]
 fn PatientNew() -> Element {
     let user = use_context::<Signal<Option<SessionUser>>>();
     let actor = use_context::<Signal<Option<Me>>>();
     let checked = use_context::<Signal<bool>>();
-    let sync = use_context::<Signal<SyncStatus>>();
     let navigator = use_navigator();
-    let mut full_name = use_signal(String::new);
-    let mut national_id = use_signal(String::new);
-    let mut birth_date = use_signal(String::new);
-    let mut sex = use_signal(String::new);
-    let mut phone = use_signal(String::new);
-    let mut notes = use_signal(String::new);
-    let mut medical_record_no = use_signal(String::new);
-    let mut allergies = use_signal(String::new);
-    let warning_ids = use_signal(Vec::<String>::new);
-    let message = use_signal(String::new);
-    let saving = use_signal(|| false);
 
     use_effect(move || {
         if checked() && user().is_none() {
@@ -4672,6 +4611,37 @@ fn PatientNew() -> Element {
         };
     }
 
+    rsx! {
+        PageShell { id: "patients-page".to_owned(),
+            PatientCreateForm {
+                profile,
+                on_saved: move |patient: PatientSelection| { navigator.push(Route::PatientDetail { id: patient.id }); },
+                on_cancel: move |_| { navigator.push(Route::Patients {}); },
+            }
+        }
+    }
+}
+
+#[component]
+fn PatientCreateForm(
+    profile: Me,
+    #[props(default)] in_prescription: bool,
+    on_saved: EventHandler<PatientSelection>,
+    on_cancel: EventHandler<()>,
+) -> Element {
+    let sync = use_context::<Signal<SyncStatus>>();
+    let mut full_name = use_signal(String::new);
+    let mut national_id = use_signal(String::new);
+    let mut birth_date = use_signal(String::new);
+    let mut sex = use_signal(String::new);
+    let mut phone = use_signal(String::new);
+    let mut notes = use_signal(String::new);
+    let mut medical_record_no = use_signal(String::new);
+    let mut allergies = use_signal(String::new);
+    let warning_ids = use_signal(Vec::<String>::new);
+    let message = use_signal(String::new);
+    let saving = use_signal(|| false);
+
     let form = move || api::PatientForm {
         full_name: full_name(),
         national_id: national_id(),
@@ -4686,15 +4656,15 @@ fn PatientNew() -> Element {
     let profile_for_duplicate = profile.clone();
 
     rsx! {
-        PageShell { id: "patients-page".to_owned(),
+        div { class: "ui-stack",
             PageHeader {
                 title: "Nuevo paciente".to_owned(),
                 subtitle: Some("Los datos se guardan en la clínica actual.".to_owned()),
-                ButtonLink {
-                    to: Route::Patients {},
+                focus: in_prescription,
+                Button {
                     variant: ButtonVariant::Secondary,
-                    active_class: None,
-                    extra_class: String::new(),
+                    disabled: saving(),
+                    onclick: move |_| on_cancel.call(()),
                     "Cancelar"
                 }
             }
@@ -4842,13 +4812,17 @@ fn PatientNew() -> Element {
                     div {
                         p { strong { "Posible paciente duplicado" } }
                         p { "Ya existe un paciente con un nombre similar en esta clínica." }
-                        for duplicate_id in warning_ids() {
-                            ButtonLink {
-                                to: Route::PatientDetail { id: duplicate_id },
-                                variant: ButtonVariant::Secondary,
-                                active_class: None,
-                                extra_class: String::new(),
-                                "Ver ficha"
+                        if in_prescription {
+                            p { "Para usar un paciente existente, cancela y búscalo por su cédula." }
+                        } else {
+                            for duplicate_id in warning_ids() {
+                                ButtonLink {
+                                    to: Route::PatientDetail { id: duplicate_id },
+                                    variant: ButtonVariant::Secondary,
+                                    active_class: None,
+                                    extra_class: String::new(),
+                                    "Ver ficha"
+                                }
                             }
                         }
                         Button {
@@ -4859,7 +4833,7 @@ fn PatientNew() -> Element {
                                     saving,
                                     message,
                                     warning_ids,
-                                    navigator,
+                                    on_saved,
                                     sync,
                                     form(),
                                     true,
@@ -4884,7 +4858,7 @@ fn PatientNew() -> Element {
                             saving,
                             message,
                             warning_ids,
-                            navigator,
+                            on_saved,
                             sync,
                             form(),
                             false,
@@ -4908,23 +4882,15 @@ fn PatientExport(id: String) -> Element {
     let mut exporting = use_signal(|| false);
     let mut failed = use_signal(|| false);
     #[cfg(target_arch = "wasm32")]
-    let mut browser_online =
-        use_signal(|| web_sys::window().is_some_and(|w| w.navigator().on_line()));
+    let mut browser_online = use_signal(browser::is_online);
     #[cfg(target_arch = "wasm32")]
     use_future(move || async move {
-        let mut events = document::eval(
-            "const report = () => dioxus.send(navigator.onLine);
-             const controller = new AbortController();
-             try {
-                 for (const event of ['online', 'offline']) {
-                     window.addEventListener(event, report, { signal: controller.signal });
-                 }
-                 report();
-                 await dioxus.recv();
-             } finally { controller.abort(); }",
-        );
-        while let Ok(online) = events.recv::<bool>().await {
-            browser_online.set(online);
+        loop {
+            let online = browser::is_online();
+            if online != *browser_online.peek() {
+                browser_online.set(online);
+            }
+            browser::wait_for_connection_change(online).await;
         }
     });
     #[cfg(target_arch = "wasm32")]
@@ -4933,6 +4899,8 @@ fn PatientExport(id: String) -> Element {
     let online = sync().online;
     #[cfg(target_arch = "wasm32")]
     let _ = sync;
+    #[cfg(not(any(feature = "desktop", target_arch = "wasm32")))]
+    let _ = id;
 
     rsx! {
         SectionCard {
@@ -4955,29 +4923,15 @@ fn PatientExport(id: String) -> Element {
                     }
                     exporting.set(true);
                     failed.set(false);
+                    #[cfg(any(feature = "desktop", target_arch = "wasm32"))]
                     let id = id.clone();
                     spawn(async move {
                         #[cfg(feature = "desktop")]
                         let success = http::save_patient_export(&id).await.is_ok();
-                        #[cfg(not(feature = "desktop"))]
-                        let success = {
-                            let eval = document::eval(
-                                "try {
-                                    const id = await dioxus.recv();
-                                    const response = await fetch('/api/patients/' + encodeURIComponent(id) + '/export', {method: 'POST'});
-                                    const filename = response.headers.get('Content-Disposition')?.split('\"')[1];
-                                    if (!response.ok || !filename) return false;
-                                    const url = URL.createObjectURL(await response.blob());
-                                    const link = document.createElement('a');
-                                    link.href = url;
-                                    link.download = filename;
-                                    link.click();
-                                    setTimeout(() => URL.revokeObjectURL(url), 0);
-                                    return true;
-                                } catch { return false; }",
-                            );
-                            eval.send(id).is_ok() && eval.join::<bool>().await.unwrap_or(false)
-                        };
+                        #[cfg(target_arch = "wasm32")]
+                        let success = browser::download_patient_export(&id).await;
+                        #[cfg(not(any(feature = "desktop", target_arch = "wasm32")))]
+                        let success = false;
                         failed.set(!success);
                         exporting.set(false);
                     });
@@ -7236,8 +7190,42 @@ fn llm_explain_url(template: Option<&str>, medication: &str) -> Option<String> {
     }
 }
 
-fn new_prescription_item_form() -> api::PrescriptionItemForm {
-    api::PrescriptionItemForm::default()
+fn prescription_item_form(item: &api::PrescriptionItem) -> api::PrescriptionItemForm {
+    api::PrescriptionItemForm {
+        id: Some(item.id.clone()),
+        med_name: item.med_name.clone(),
+        dose: item.dose.clone().unwrap_or_default(),
+        route: item.route.clone().unwrap_or_default(),
+        frequency: item.frequency.clone().unwrap_or_default(),
+        duration: item.duration.clone().unwrap_or_default(),
+        quantity: item.quantity.clone().unwrap_or_default(),
+        quantity_number: item.quantity_number.map(|number| number.to_string()).unwrap_or_default(),
+        notes: item.notes.clone().unwrap_or_default(),
+    }
+}
+
+fn prescription_draft_items(items: &[api::PrescriptionItemForm]) -> Result<Vec<Value>, String> {
+    items.iter().enumerate().map(|(index, item)| {
+        let number = item.quantity_number.trim();
+        let quantity = if number.is_empty() {
+            None
+        } else {
+            Some(number.parse::<i32>().ok().filter(|number| (0..=100_000).contains(number))
+                .ok_or_else(|| format!("La cantidad del medicamento {} debe ser un número entero entre 0 y 100000.", index + 1))?)
+        };
+        Ok(serde_json::json!({
+            "id": item.id,
+            "position": index + 1,
+            "medName": item.med_name,
+            "dose": item.dose,
+            "route": item.route,
+            "frequency": item.frequency,
+            "duration": item.duration,
+            "quantity": item.quantity,
+            "quantityNumber": quantity,
+            "notes": item.notes,
+        }))
+    }).collect()
 }
 
 #[component]
@@ -7594,7 +7582,7 @@ fn Prescriptions(status: Option<String>) -> Element {
                                         class: "ui-button ui-button--secondary",
                                         aria_disabled: "true",
                                         tabindex: "-1",
-                                        "Imprimir"
+                                        "Abrir PDF para imprimir"
                                     }
                                     HintText { text: "Requiere conexión para regenerar esta receta.".to_owned() }
                                 } else {
@@ -7606,14 +7594,7 @@ fn Prescriptions(status: Option<String>) -> Element {
                                         extra_class: String::new(),
                                         "Descargar PDF"
                                     }
-                                    LinkAction {
-                                        href: format!("/api/prescriptions/{}/pdf", row.id),
-                                        variant: ButtonVariant::Secondary,
-                                        target: Some("_blank".to_owned()),
-                                        rel: Some("noopener noreferrer".to_owned()),
-                                        extra_class: String::new(),
-                                        "Imprimir"
-                                    }
+                                    PrescriptionPrintLink { id: row.id.clone(), variant: ButtonVariant::Secondary }
                                 }
                                     }
                                 }
@@ -7661,7 +7642,31 @@ fn eligible_prescription_version<'a>(template: &'a api::Template, profile: &Me) 
 fn PrescriptionNew(patient_id: Option<String>, template_id: Option<String>) -> Element {
     let actor = use_context::<Signal<Option<Me>>>();
     let scope = actor.read().as_ref().map(template_scope_key).unwrap_or_default();
-    rsx! { PrescriptionDraftForm { key: "{scope}", patient_id, template_id } }
+    let patient_key = patient_id.as_deref().unwrap_or_default();
+    let template_key = template_id.as_deref().unwrap_or_default();
+    rsx! { PrescriptionDraftForm { key: "{scope}:{patient_key}:{template_key}", patient_id, template_id } }
+}
+
+async fn prescription_patient_search(query: &str) -> Result<Vec<PatientSelection>, String> {
+    match api::search_prescription_patients(query).await {
+        Ok(found) => Ok(found.into_iter().map(PatientSelection::from).collect()),
+        Err(error) => {
+            #[cfg(feature = "desktop")]
+            if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                let query = query.trim().to_lowercase();
+                return Ok(desktop_local::list_patients(&mut conn)?
+                    .into_iter()
+                    .filter_map(|value| serde_json::from_value::<api::Patient>(value).ok())
+                    .filter(|patient| {
+                        patient.full_name.to_lowercase().contains(&query)
+                            || patient.national_id.as_deref().is_some_and(|cedula| cedula.contains(&query))
+                    })
+                    .map(PatientSelection::from)
+                    .collect());
+            }
+            Err(error.to_string())
+        }
+    }
 }
 
 #[component]
@@ -7672,14 +7677,13 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
     #[cfg(feature = "desktop")]
     let mut sync = use_context::<Signal<SyncStatus>>();
     let navigator = use_navigator();
-    let mut patients = use_signal(Vec::<api::Patient>::new);
+    let mut patients = use_signal(Vec::<PatientSelection>::new);
+    let mut patient_query = use_signal(String::new);
+    let mut adding_patient = use_signal(|| false);
+    let mut searching = use_signal(|| false);
     let mut templates = use_signal(Vec::<api::Template>::new);
-    let mut selected_patient = use_signal(String::new);
+    let mut selected_patient = use_signal(|| None::<PatientSelection>);
     let mut selected_template = use_signal(String::new);
-    let mut route_query = use_signal(|| (patient_id.clone(), template_id.clone()));
-    let mut patient_chosen = use_signal(|| false);
-    let mut template_chosen = use_signal(|| false);
-    let mut patient_normalized = use_signal(|| false);
     let mut template_normalized = use_signal(|| false);
     let mut diagnosis_edited = use_signal(|| false);
     let mut diagnosis = use_signal(String::new);
@@ -7697,7 +7701,9 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
     let mut template_error = use_signal(String::new);
     let prefill = use_memo(move || {
         let version_id = selected_template();
-        if version_id.is_empty() {
+        if version_id.is_empty() || actor.read().as_ref().and_then(|profile| profile.clinic.as_ref())
+            .is_some_and(|clinic| version_id == forms::standard_prescription_version_id(&clinic.id))
+        {
             return Ok(None);
         }
         let profile = actor.read();
@@ -7726,17 +7732,7 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
         Ok::<_, String>(Some((document, keys)))
     });
 
-    use_effect(use_reactive((&patient_id, &template_id), move |query| {
-        route_query.set(query);
-        patient_chosen.set(false);
-        template_chosen.set(false);
-        patient_normalized.set(false);
-        template_normalized.set(false);
-        selected_patient.set(String::new());
-        selected_template.set(String::new());
-        message.set(String::new());
-    }));
-
+    let template_deep_link = template_id.clone();
     use_effect(move || {
         if loading_started() || !checked() {
             return;
@@ -7752,30 +7748,21 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
             return;
         }
         loading_started.set(true);
+        let linked = patient_id.clone();
         spawn(async move {
-            if let Ok(found) = api::fetch_patients("").await {
-                patients.set(found)
-            } else {
-                #[cfg(feature = "desktop")]
-                {
-                    if let Ok(mut conn) = desktop_local::open_local_db() {
-                        if let Ok(found) = desktop_local::list_patients(&mut conn) {
-                            let mut mapped = Vec::new();
-                            for value in found {
-                                if let Ok(patient) = serde_json::from_value::<api::Patient>(value) {
-                                    mapped.push(patient);
-                                }
-                            }
-                            patients.set(mapped);
-                        } else {
-                            patient_error.set("No se pudieron cargar los pacientes.".to_owned());
-                        }
-                    } else {
-                        patient_error.set("No se pudieron cargar los pacientes.".to_owned());
+            match prescription_patient_search("").await {
+                Ok(found) => {
+                    if let Some(linked) = linked {
+                        let matched = found.iter().find(|patient| patient.id == linked).cloned();
+                        let selected = match matched {
+                            Some(found) => Some(found),
+                            None => api::fetch_patient(&linked).await.ok().map(PatientSelection::from),
+                        };
+                        selected_patient.set(selected);
                     }
+                    patients.set(found);
                 }
-                #[cfg(not(feature = "desktop"))]
-                patient_error.set("No se pudieron cargar los pacientes.".to_owned());
+                Err(error) => patient_error.set(error),
             }
             patients_loaded.set(true);
         });
@@ -7798,43 +7785,37 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
     });
 
     use_effect(move || {
-        let (patient_query, template_query) = route_query();
-        if patients_loaded() && !patient_normalized() {
-            patient_normalized.set(true);
-            if !patient_chosen() {
-                let query = patient_query.as_deref().unwrap_or_default();
-                selected_patient.set(
-                    patients
-                        .read()
-                        .iter()
-                        .find(|patient| patient.id == query)
-                        .map(|patient| patient.id.clone())
-                        .unwrap_or_default(),
-                );
-            }
+        if !templates_loaded() || template_normalized() {
+            return;
         }
-        if templates_loaded() && !template_normalized() {
-            let current_profile = actor.read();
-            let Some(profile) = current_profile.as_ref() else {
-                return;
-            };
-            template_normalized.set(true);
-            if !template_chosen() {
-                let query = template_query.as_deref().unwrap_or_default();
-                let matched = templates.read().iter().find_map(|template| {
-                    let version = eligible_prescription_version(template, profile)?;
-                    #[cfg(feature = "desktop")]
-                    if template.shared && !sync.read().online {
-                        return None;
-                    }
-                    (template.id == query || version.id == query).then(|| version.id.clone())
-                });
-                if matched.is_none() && !query.is_empty() && template_error.peek().is_empty() {
-                    message.set("La versión solicitada ya no está disponible. Selecciona otra plantilla.".to_owned());
-                }
-                selected_template.set(matched.unwrap_or_default());
+        let current_profile = actor.read();
+        let Some(profile) = current_profile.as_ref() else {
+            return;
+        };
+        let Some(clinic) = profile.clinic.as_ref() else {
+            return;
+        };
+        template_normalized.set(true);
+        let query = template_deep_link.as_deref().unwrap_or_default();
+        let found = templates.read();
+        let matched = found.iter().find_map(|template| {
+            let version = eligible_prescription_version(template, profile)?;
+            #[cfg(feature = "desktop")]
+            if template.shared && !sync.read().online {
+                return None;
             }
+            (template.id == query || version.id == query).then(|| version.id.clone())
+        });
+        let has_personal = found.iter().any(|template| {
+            template.owner_type == "doctor" && !template.shared
+                && eligible_prescription_version(template, profile).is_some()
+        });
+        if matched.is_none() && !query.is_empty() && template_error.peek().is_empty() {
+            message.set("La versión solicitada ya no está disponible.".to_owned());
         }
+        selected_template.set(matched.unwrap_or_else(|| {
+            if has_personal { String::new() } else { forms::standard_prescription_version_id(&clinic.id) }
+        }));
     });
 
     use_effect(move || {
@@ -7886,6 +7867,24 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
         };
     }
 
+    let standard = profile.clinic.as_ref()
+        .map(|clinic| forms::standard_prescription_version_id(&clinic.id)).unwrap_or_default();
+    if adding_patient() {
+        return rsx! {
+            PageShell { id: "prescriptions-page".to_owned(),
+                PatientCreateForm {
+                    profile,
+                    in_prescription: true,
+                    on_saved: move |patient: PatientSelection| {
+                        patients.write().insert(0, patient.clone());
+                        selected_patient.set(Some(patient));
+                        adding_patient.set(false);
+                    },
+                    on_cancel: move |_| adding_patient.set(false),
+                }
+            }
+        };
+    }
     let templates_for_picker = templates.read();
     let published = templates_for_picker.iter().filter(|template| {
         #[cfg(feature = "desktop")]
@@ -7901,14 +7900,16 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
         .flatten()
         .map(|(document, keys)| (document.medications, keys))
         .unwrap_or_default();
-    let patients_empty = loaded() && patient_error().is_empty() && patients().is_empty();
-    let published_empty = loaded() && template_error().is_empty() && published.is_empty();
+    let selection = selected_patient();
+    let selected_id = selection.as_ref().map(|patient| patient.id.clone()).unwrap_or_default();
+    let patients_empty = patients_loaded() && !searching() && patient_error().is_empty() && patients.read().is_empty();
 
     rsx! {
         PageShell { id: "prescriptions-page".to_owned(),
             PageHeader {
                 title: "Nueva receta".to_owned(),
-                subtitle: Some("Paciente y plantilla publicada.".to_owned()),
+                subtitle: Some("1 de 3 · Paciente".to_owned()),
+                focus: true,
                 ButtonLink {
                     to: Route::Prescriptions { status: None },
                     variant: ButtonVariant::Secondary,
@@ -7918,18 +7919,55 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
                 }
             }
             Card {
+                form { class: "ui-stack",
+                    onsubmit: move |event| {
+                        event.prevent_default();
+                        if searching() || !patients_loaded() { return; }
+                        let query = patient_query();
+                        searching.set(true);
+                        patient_error.set(String::new());
+                        spawn(async move {
+                            match prescription_patient_search(&query).await {
+                                Ok(found) => patients.set(found),
+                                Err(error) => patient_error.set(error),
+                            }
+                            searching.set(false);
+                        });
+                    },
+                    TextField {
+                        label: "Buscar por nombre o cédula".to_owned(),
+                        value: patient_query(),
+                        oninput: move |value| patient_query.set(value),
+                        autocomplete: "off".to_owned(),
+                    }
+                    ActionRow {
+                        Button {
+                            variant: ButtonVariant::Secondary,
+                            button_type: "submit".to_owned(),
+                            disabled: !patients_loaded() || searching(),
+                            if searching() { "Buscando…" } else { "Buscar" }
+                        }
+                        if profile.can_write_patients() {
+                            Button {
+                                variant: ButtonVariant::Secondary,
+                                disabled: !patients_loaded() || searching() || saving(),
+                                onclick: move |_| adding_patient.set(true),
+                                "Agregar paciente"
+                            }
+                        }
+                    }
+                }
                 FormGrid { columns: FormColumns::Two,
                     SelectField {
                         label: "Paciente".to_owned(),
-                        value: selected_patient(),
+                        value: selected_id.clone(),
                         onchange: move |value| {
-                            patient_chosen.set(true);
-                            selected_patient.set(value);
+                            selected_patient.set(patients.read().iter().find(|patient| patient.id == value).cloned());
                             message.set(String::new());
                         },
                         wide: false,
                         hint: if patients_empty {
-                            Some("No hay pacientes disponibles.".to_owned())
+                            Some("No se encontraron pacientes. Puedes buscar de nuevo o agregar uno.".to_owned())
                         } else {
                             None
                         },
@@ -7938,39 +7976,47 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
                         } else {
                             Some(patient_error())
                         },
-                        disabled: false,
+                        disabled: !patients_loaded() || saving(),
                         hide_label: false,
-                        option { value: "", "Selecciona un paciente" }
-                        for patient in patients() {
-                            option { value: "{patient.id}", "{patient.full_name}" }
+                        option { value: "", selected: selected_id.is_empty(), "Selecciona un paciente" }
+                        if let Some(patient) = selection.as_ref().filter(|selected| !patients.read().iter().any(|patient| patient.id == selected.id)) {
+                            option { value: "{patient.id}", selected: true, "{patient.label}" }
+                        }
+                        for patient in patients.read().iter() {
+                            option {
+                                key: "{patient.id}",
+                                value: "{patient.id}",
+                                selected: patient.id == selected_id,
+                                "{patient.label}"
+                            }
                         }
                     }
                     SelectField {
                         label: "Plantilla".to_owned(),
                         value: selected_template(),
                         onchange: move |value| {
-                            template_chosen.set(true);
                             selected_template.set(value);
                             message.set(String::new());
                         },
                         wide: false,
-                        hint: if published_empty {
-                            Some("No hay plantillas publicadas.".to_owned())
-                        } else {
-                            None
-                        },
+                        hint: Some("No necesitas crear una plantilla para continuar.".to_owned()),
                         error: if template_error().is_empty() {
                             None
                         } else {
                             Some(template_error())
                         },
-                        disabled: false,
+                        disabled: !template_normalized() || saving(),
                         hide_label: false,
-                        option { value: "", "Selecciona una plantilla" }
+                        option { value: "", selected: selected_template.read().is_empty(), "Selecciona una plantilla" }
+                        option { value: "{standard}", selected: *selected_template.read() == standard, "Receta estándar" }
                         for template in published {
-                            option {
-                                value: "{template.current_version_id.clone().unwrap_or_default()}",
-                                "{template.name}"
+                            if let Some(version) = eligible_prescription_version(template, &profile) {
+                                option {
+                                    key: "{version.id}",
+                                    value: "{version.id}",
+                                    selected: version.id == *selected_template.read(),
+                                    "{template.name}"
+                                }
                             }
                         }
                     }
@@ -8071,29 +8117,28 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
             }
             ActionRow {
                 Button {
-                    disabled: saving() || prefill.read().is_err(),
+                    disabled: saving() || !loaded() || prefill.read().is_err(),
                     loading: saving(),
                     onclick: move |_| {
                         if saving() {
                             return;
                         }
-                        let patient = selected_patient();
-                        let template = selected_template();
-                        let selected = templates.read().iter().find_map(|row| {
-                            let version = eligible_prescription_version(row, &profile)?;
-                            (version.id == template).then_some(row.shared)
-                        });
-                        let Some(shared) = selected.filter(|_| patients.read().iter().any(|found| found.id == patient)) else {
-                            message.set("Selecciona paciente y plantilla.".to_string());
+                        let Some(patient) = selected_patient().map(|patient| patient.id) else {
+                            message.set("Selecciona un paciente.".to_owned());
                             return;
                         };
-                        match &*prefill.read() {
-                            Ok(Some(_)) => {}
-                            _ => {
-                                message.set("No se pudo cargar la plantilla. Selecciona otra plantilla.".to_owned());
-                                return;
-                            }
-                        }
+                        let template = selected_template();
+                        let shared = if !standard.is_empty() && template == standard {
+                            false
+                        } else if let Some(shared) = templates.read().iter().find_map(|row| {
+                            let version = eligible_prescription_version(row, &profile)?;
+                            (version.id == template).then_some(row.shared)
+                        }) {
+                            shared
+                        } else {
+                            message.set("Selecciona una plantilla.".to_owned());
+                            return;
+                        };
                         saving.set(true);
                         message.set(String::new());
                         let diagnosis = diagnosis();
@@ -8169,120 +8214,26 @@ fn PrescriptionDraftForm(patient_id: Option<String>, template_id: Option<String>
                             }
                         });
                     },
-                    if saving() { "Creando..." } else { "Crear borrador" }
+                    if saving() { "Preparando…" } else { "Continuar a medicamentos" }
                 }
             }
         }
     }
 }
 
-fn reload_prescription(
-    mut prescription: Signal<Option<api::Prescription>>,
-    mut items: Signal<Vec<api::PrescriptionItemForm>>,
-    mut message: Signal<String>,
-    id: String,
-) {
-    spawn(async move {
-        match api::fetch_prescription(&id).await {
-            Ok(found) => {
-                items.set(
-                    found
-                        .items
-                        .iter()
-                        .map(|item| api::PrescriptionItemForm {
-                            id: Some(item.id.clone()),
-                            med_name: item.med_name.clone(),
-                            dose: item.dose.clone().unwrap_or_default(),
-                            route: item.route.clone().unwrap_or_default(),
-                            frequency: item.frequency.clone().unwrap_or_default(),
-                            duration: item.duration.clone().unwrap_or_default(),
-                            quantity: item.quantity.clone().unwrap_or_default(),
-                            quantity_number: item
-                                .quantity_number
-                                .map(|n| n.to_string())
-                                .unwrap_or_default(),
-                            notes: item.notes.clone().unwrap_or_default(),
-                        })
-                        .collect(),
-                );
-                prescription.set(Some(found));
-            }
-            Err(error) => {
-                #[cfg(feature = "desktop")]
-                if let Ok(mut conn) = open_cache_for_network_error(&error).await {
-                    if let Ok(found) = desktop_local::list_prescriptions(&mut conn, "") {
-                        for value in found {
-                            if value.get("id").and_then(Value::as_str) != Some(id.as_str()) {
-                                continue;
-                            }
-                            if let Ok(mapped) = serde_json::from_value::<api::Prescription>(value) {
-                                let local_items =
-                                    desktop_local::local_prescription_items(&mut conn, &id)
-                                        .ok()
-                                        .unwrap_or_default();
-                                items.set(
-                                    local_items
-                                        .into_iter()
-                                        .map(|item| api::PrescriptionItemForm {
-                                            id: item
-                                                .get("id")
-                                                .and_then(Value::as_str)
-                                                .map(str::to_owned),
-                                            med_name: item
-                                                .get("medName")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            dose: item
-                                                .get("dose")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            route: item
-                                                .get("route")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            frequency: item
-                                                .get("frequency")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            duration: item
-                                                .get("duration")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            quantity: item
-                                                .get("quantity")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            quantity_number: item
-                                                .get("quantityNumber")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                            notes: item
-                                                .get("notes")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or_default()
-                                                .to_owned(),
-                                        })
-                                        .collect(),
-                                );
-                                prescription.set(Some(mapped));
-                            }
-                            break;
-                        }
-                    }
-                }
-                if prescription().is_none() {
-                    message.set(error.to_string());
+async fn fetch_prescription_for_detail(id: &str) -> Result<api::Prescription, String> {
+    match api::fetch_prescription(id).await {
+        Ok(found) => Ok(found),
+        Err(error) => {
+            #[cfg(feature = "desktop")]
+            if let Ok(mut conn) = open_cache_for_network_error(&error).await {
+                if let Some(found) = desktop_local::get_prescription(&mut conn, id)? {
+                    return serde_json::from_value(found).map_err(|_| "No se pudo leer la receta guardada.".to_owned());
                 }
             }
+            Err(error.to_string())
         }
-    });
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -8470,7 +8421,7 @@ fn build_local_preview(
     }
     let unavailable = "El borrador no está completo en la caché. Conéctate para actualizarlo.";
     let version_id = found["templateVersionId"].as_str().ok_or(unavailable)?;
-    let version = desktop_local::get_template_version(conn, version_id)?.ok_or(unavailable)?;
+    let version = desktop_local::get_prescription_template_version(conn, version_id)?.ok_or(unavailable)?;
     let doc_json = version["docJson"].as_str().ok_or(unavailable)?.to_owned();
     let margin_mm = forms::template_theme_margin(version["theme"].as_str());
     let patient_id = found["patientId"].as_str().ok_or(unavailable)?;
@@ -8519,6 +8470,59 @@ fn build_local_preview(
         qr_data_url: None,
         image_sources: Vec::new(),
     }))
+}
+
+#[cfg(not(feature = "desktop"))]
+#[component]
+fn PrescriptionPrintLink(id: String, variant: ButtonVariant) -> Element {
+    rsx! {
+        LinkAction {
+            href: format!("/api/prescriptions/{id}/pdf/open"),
+            variant,
+            target: Some("_blank".to_owned()),
+            rel: Some("noopener noreferrer".to_owned()),
+            "Abrir PDF para imprimir"
+        }
+    }
+}
+
+#[component]
+fn IssuedPrescriptionActions(id: String) -> Element {
+    #[cfg(not(feature = "desktop"))]
+    let pdf_url = format!("/api/prescriptions/{id}/pdf");
+    rsx! {
+        div { class: "ui-issued-pdf ui-actions",
+            {
+                #[cfg(feature = "desktop")]
+                rsx! { desktop_pdf::DesktopPdfActions { id } }
+                #[cfg(not(feature = "desktop"))]
+                rsx! {
+                    PrescriptionPrintLink { id, variant: ButtonVariant::Primary }
+                    LinkAction { href: pdf_url.clone(), variant: ButtonVariant::Secondary, "Descargar PDF" }
+                }
+            }
+            {
+                #[cfg(target_arch = "wasm32")]
+                rsx! {
+                    Button {
+                        variant: ButtonVariant::Secondary,
+                        onclick: move |_| {
+                            if let Some(window) = web_sys::window() {
+                                let origin = window.location().origin().unwrap_or_default();
+                                let data = web_sys::ShareData::new();
+                                data.set_title("Receta médica");
+                                data.set_url(&format!("{origin}{pdf_url}"));
+                                let _ = window.navigator().share_with_data(&data);
+                            }
+                        },
+                        "Compartir"
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                rsx! {}
+            }
+        }
+    }
 }
 
 #[component]
@@ -8660,9 +8664,19 @@ fn PrescriptionPreview(id: String) -> Element {
         };
     }
     let Some(current) = preview() else {
+        let issued = prescription().filter(|found| found.status == "signed");
         return rsx! {
             PageShell { id: "prescriptions-page".to_owned(),
-                PageHeader { title: "Vista previa A4".to_owned(), subtitle: None }
+                if let Some(issued) = issued {
+                    PageHeader {
+                        title: "Receta emitida".to_owned(),
+                        subtitle: issued.rx_number.map(|number| format!("{} · No. {number}", issued.patient_name)),
+                        focus: true,
+                    }
+                    IssuedPrescriptionActions { id: issued.id }
+                } else {
+                    PageHeader { title: "Vista previa A4".to_owned(), subtitle: None }
+                }
                 if message().is_empty() {
                     LoadingState { label: "Cargando vista previa...".to_owned() }
                 } else {
@@ -8743,8 +8757,6 @@ fn PrescriptionPreview(id: String) -> Element {
         draft_copy,
         qr_data_url: current.qr_data_url.clone(),
     };
-    #[cfg(not(feature = "desktop"))]
-    let pdf_url = format!("/api/prescriptions/{}/pdf", current.id);
     #[cfg(feature = "desktop")]
     let draft_pdf = draft_copy.then(|| pdf::PdfInput {
         doc_json: current.doc_json.clone(),
@@ -8761,8 +8773,13 @@ fn PrescriptionPreview(id: String) -> Element {
     rsx! {
         PageShell { id: "prescriptions-page".to_owned(),
             PageHeader {
-                title: format!("Vista previa A4 — {patient_name}"),
-                subtitle: Some(subtitle),
+                title: if is_draft { "Revisar receta".to_owned() } else if current.status == "signed" { "Receta emitida".to_owned() } else { "Vista previa A4".to_owned() },
+                subtitle: Some(if is_draft {
+                    format!("3 de 3 · Revisar y emitir · {patient_name}")
+                } else {
+                    format!("{patient_name} · {subtitle}")
+                }),
+                focus: true,
                 ButtonLink {
                     to: Route::PrescriptionDetail { id: current.id.clone() },
                     variant: ButtonVariant::Secondary,
@@ -8780,6 +8797,7 @@ fn PrescriptionPreview(id: String) -> Element {
                         on_message: move |text| message.set(text),
                         on_issued: move |issued: api::Prescription| {
                             let id = issued.id.clone();
+                            message.set(String::new());
                             prescription.set(Some(issued));
                             preview.set(None);
                             spawn(async move {
@@ -8793,61 +8811,16 @@ fn PrescriptionPreview(id: String) -> Element {
                 }
                 {
                     #[cfg(feature = "desktop")]
-                    if !is_draft || draft_copy {
+                    if draft_copy {
                         rsx! { desktop_pdf::DesktopPdfActions { id: current.id.clone(), draft: draft_pdf } }
                     } else { rsx! {} }
                     #[cfg(not(feature = "desktop"))]
                     rsx! {}
                 }
-                if !is_draft {
-                    {
-                        #[cfg(not(feature = "desktop"))]
-                        rsx! {
-                        LinkAction {
-                            href: pdf_url.clone(),
-                            variant: ButtonVariant::Primary,
-                            target: None,
-                            rel: None,
-                            "Descargar PDF"
-                        }
-                        LinkAction {
-                            href: pdf_url.clone(),
-                            variant: ButtonVariant::Secondary,
-                            target: Some("_blank".to_owned()),
-                            rel: Some("noopener noreferrer".to_owned()),
-                            "Imprimir"
-                        }
-                            }
-                        }
-                        {
-                            #[cfg(target_arch = "wasm32")]
-                            rsx! {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    onclick: {
-                                        let pdf_url = pdf_url.clone();
-                                        move |_| {
-                                            let pdf_url = pdf_url.clone();
-                                            spawn(async move {
-                                                if let Some(window) = web_sys::window() {
-                                                    let origin = window
-                                                        .location()
-                                                        .origin()
-                                                        .unwrap_or_default();
-                                                    let data = web_sys::ShareData::new();
-                                                    data.set_title("Receta médica");
-                                                    data.set_url(&format!("{origin}{pdf_url}"));
-                                                    let _ = window.navigator().share_with_data(&data);
-                                                }
-                                            });
-                                        }
-                                    },
-                                    "Compartir"
-                                }
-                            }
-                        }
-                    }
-                }
+            }
+            if !is_draft {
+                IssuedPrescriptionActions { id: current.id.clone() }
+            }
             if draft_copy {
                 Notice { tone: NoticeTone::Warning,
                     p { "BORRADOR — NO EMITIDO" }
@@ -8889,6 +8862,9 @@ fn PrescriptionDetail(id: String) -> Element {
     let mut draft_validity_days = use_signal(String::new);
     let mut draft_warning_signs = use_signal(String::new);
     let mut draft_instructions = use_signal(String::new);
+    let mut dirty = use_signal(|| false);
+    let mut saved = use_signal(|| false);
+    let mut pending_save = use_signal(|| None::<(String, Value)>);
     let mut initialized = use_signal(|| false);
     let mut saving = use_signal(|| false);
     let mut void_reason = use_signal(String::new);
@@ -8900,12 +8876,16 @@ fn PrescriptionDetail(id: String) -> Element {
         prescription_id.set(current_id);
         prescription.set(None);
         items.set(Vec::new());
+        dirty.set(false);
+        saved.set(false);
+        pending_save.set(None);
         initialized.set(false);
         message.set(String::new());
     }));
 
     use_effect(move || {
         if let Some(found) = prescription() {
+            items.set(found.items.iter().map(prescription_item_form).collect());
             draft_diagnosis.set(found.diagnosis.unwrap_or_default());
             draft_legacy_validity.set(found.validity.unwrap_or_default());
             draft_recetario_type.set(
@@ -8940,112 +8920,13 @@ fn PrescriptionDetail(id: String) -> Element {
         }
         let load_id = prescription_id();
         spawn(async move {
-            let result = api::fetch_prescription(&load_id).await;
+            let result = fetch_prescription_for_detail(&load_id).await;
             if prescription_id.peek().as_str() != load_id {
                 return;
             }
             match result {
-                Ok(found) => {
-                    items.set(
-                        found
-                            .items
-                            .iter()
-                            .map(|item| api::PrescriptionItemForm {
-                                id: Some(item.id.clone()),
-                                med_name: item.med_name.clone(),
-                                dose: item.dose.clone().unwrap_or_default(),
-                                route: item.route.clone().unwrap_or_default(),
-                                frequency: item.frequency.clone().unwrap_or_default(),
-                                duration: item.duration.clone().unwrap_or_default(),
-                                quantity: item.quantity.clone().unwrap_or_default(),
-                                quantity_number: item
-                                    .quantity_number
-                                    .map(|n| n.to_string())
-                                    .unwrap_or_default(),
-                                notes: item.notes.clone().unwrap_or_default(),
-                            })
-                            .collect(),
-                    );
-                    prescription.set(Some(found));
-                }
-                Err(error) => {
-                    #[cfg(feature = "desktop")]
-                    if let Ok(mut conn) = open_cache_for_network_error(&error).await {
-                        if let Ok(found) = desktop_local::list_prescriptions(&mut conn, "") {
-                            for value in found {
-                                if value.get("id").and_then(Value::as_str) != Some(load_id.as_str())
-                                {
-                                    continue;
-                                }
-                                if let Ok(mapped) =
-                                    serde_json::from_value::<api::Prescription>(value)
-                                {
-                                    let local_items = desktop_local::local_prescription_items(
-                                        &mut conn, &load_id,
-                                    )
-                                    .ok()
-                                    .unwrap_or_default();
-                                    items.set(
-                                        local_items
-                                            .into_iter()
-                                            .map(|item| api::PrescriptionItemForm {
-                                                id: item
-                                                    .get("id")
-                                                    .and_then(Value::as_str)
-                                                    .map(str::to_owned),
-                                                med_name: item
-                                                    .get("medName")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                dose: item
-                                                    .get("dose")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                route: item
-                                                    .get("route")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                frequency: item
-                                                    .get("frequency")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                duration: item
-                                                    .get("duration")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                quantity: item
-                                                    .get("quantity")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                quantity_number: item
-                                                    .get("quantityNumber")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                                notes: item
-                                                    .get("notes")
-                                                    .and_then(Value::as_str)
-                                                    .unwrap_or_default()
-                                                    .to_owned(),
-                                            })
-                                            .collect(),
-                                    );
-                                    prescription.set(Some(mapped));
-                                }
-                                break;
-                            }
-                        }
-                    }
-                    if prescription().is_none() {
-                        message.set(error.to_string());
-                    }
-                }
+                Ok(found) => prescription.set(Some(found)),
+                Err(error) => message.set(error),
             }
             initialized.set(true);
         });
@@ -9117,15 +8998,6 @@ fn PrescriptionDetail(id: String) -> Element {
     #[cfg(not(feature = "desktop"))]
     let unresolved_conflict = false;
     let can_edit = is_draft && !unresolved_conflict && profile.can_create_prescriptions();
-    let can_sign = is_draft
-        && !unresolved_conflict
-        && profile.can_sign_prescriptions()
-        && current.doctor_id.as_ref().is_none_or(|owner| {
-            profile
-                .doctor
-                .as_ref()
-                .is_some_and(|doctor| &doctor.id == owner)
-        });
     let can_transition = !is_draft
         && current.status == "signed"
         && profile.can_sign_prescriptions()
@@ -9135,7 +9007,6 @@ fn PrescriptionDetail(id: String) -> Element {
                 .as_ref()
                 .is_some_and(|doctor| &doctor.id == owner)
         });
-    let is_nursing = profile.role.as_deref() == Some("nursing");
     let subtitle = {
         let mut parts = vec![prescription_status_label(&current.status).to_owned()];
         if let Some(number) = current.rx_number {
@@ -9153,13 +9024,16 @@ fn PrescriptionDetail(id: String) -> Element {
         PageShell { id: "prescriptions-page".to_owned(),
             PageHeader {
                 title: current.patient_name.clone(),
-                subtitle: Some(subtitle),
-                ButtonLink {
-                    to: Route::PrescriptionPreview { id: current.id.clone() },
-                    variant: ButtonVariant::Secondary,
-                    active_class: None,
-                    extra_class: String::new(),
-                    "Vista previa A4"
+                subtitle: Some(if can_edit { "2 de 3 · Medicamentos".to_owned() } else { subtitle }),
+                focus: true,
+                if !can_edit {
+                    ButtonLink {
+                        to: Route::PrescriptionPreview { id: current.id.clone() },
+                        variant: ButtonVariant::Secondary,
+                        active_class: None,
+                        extra_class: String::new(),
+                        "Vista previa A4"
+                    }
                 }
                 ButtonLink {
                     to: Route::Prescriptions { status: None },
@@ -9172,14 +9046,31 @@ fn PrescriptionDetail(id: String) -> Element {
             DraftConflictPanel {
                 id: current.id.clone(),
                 actor_id: profile.profile.id.clone(),
-                on_resolved: move |_| reload_prescription(prescription, items, message, prescription_id()),
+                on_resolved: move |_| {
+                    let id = prescription_id();
+                    spawn(async move {
+                        match fetch_prescription_for_detail(&id).await {
+                            Ok(found) => {
+                                prescription.set(Some(found));
+                                dirty.set(false);
+                                saved.set(false);
+                                pending_save.set(None);
+                                message.set(String::new());
+                            }
+                            Err(error) => message.set(error),
+                        }
+                    });
+                },
             }
             if !message().is_empty() {
                 ErrorText { text: message() }
             }
             if can_edit {
                 Card {
-                    FormGrid { columns: FormColumns::Two,
+                    fieldset { class: "ui-draft-fields", disabled: saving(),
+                        oninput: move |_| dirty.set(true),
+                        onchange: move |_| dirty.set(true),
+                        FormGrid { columns: FormColumns::Two,
                         TextAreaField {
                             label: "Diagnóstico".to_owned(),
                             value: draft_diagnosis(),
@@ -9246,98 +9137,7 @@ fn PrescriptionDetail(id: String) -> Element {
                             hide_label: false,
                             rows: Some(4),
                         }
-                    }
-                }
-                ActionRow {
-                    if can_sign {
-                        IssueActions {
-                            id: current.id.clone(), revision: current.revision, online, busy: saving(),
-                            on_message: move |text| message.set(text),
-                            on_issued: move |issued| prescription.set(Some(issued)),
                         }
-                    }
-                    Button {
-                        variant: if can_sign || !is_nursing {
-                            ButtonVariant::Secondary
-                        } else {
-                            ButtonVariant::Primary
-                        },
-                        disabled: saving(),
-                        loading: saving(),
-                        onclick: {
-                            let current = current.clone();
-                            let profile = profile.clone();
-                            move |_| {
-                                if saving() {
-                                    return;
-                                }
-                                saving.set(true);
-                                let current = current.clone();
-                                let profile = profile.clone();
-                                #[cfg(not(feature = "desktop"))]
-                                let _ = &profile;
-                                let diagnosis = draft_diagnosis();
-                                let validity = match draft_validity_days().as_str() {
-                                    "1" => "1 DIA".to_owned(),
-                                    "3" => "3 DIAS".to_owned(),
-                                    _ => draft_legacy_validity(),
-                                };
-                                let recetario_type = draft_recetario_type();
-                                let validity_days = draft_validity_days();
-                                let warning_signs = draft_warning_signs();
-                                let instructions = draft_instructions();
-                                spawn(async move {
-                                    match api::update_prescription(
-                                        &current.id,
-                                        current.revision,
-                                        &diagnosis,
-                                        &validity,
-                                        &recetario_type,
-                                        &validity_days,
-                                        &warning_signs,
-                                        &instructions,
-                                    )
-                                    .await
-                                    {
-                                        Ok(updated) => {
-                                            saving.set(false);
-                                            prescription.set(Some(updated));
-                                        }
-                                        Err(error) => {
-                                            #[cfg(feature = "desktop")]
-                                            if matches!(error, http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }) {
-                                            match update_prescription_offline(
-                                                &current,
-                                                &profile,
-                                                &diagnosis,
-                                                &validity,
-                                                &recetario_type,
-                                                validity_days.trim().parse::<i32>().ok(),
-                                                &warning_signs,
-                                                &instructions,
-                                            ) {
-                                                Ok(updated) => {
-                                                    if let http::RequestError::DraftConflict { ref current, .. } = error {
-                                                        if let Ok(mut conn) = desktop_local::open_local_db() {
-                                                            let _ = desktop_local::record_draft_conflict(&mut conn, &updated.id, current);
-                                                        }
-                                                    }
-                                                    saving.set(false);
-                                                    prescription.set(Some(updated));
-                                                    sync.set(probe_sync_status().await);
-                                                    return;
-                                                }
-                                                Err(_) => {}
-                                            }
-                                            }
-                                            saving.set(false);
-                                            message.set(error.to_string());
-                                        }
-                                    }
-                                });
-                            }
-                        },
-                        if saving() { "Guardando..." } else { "Guardar borrador" }
                     }
                 }
             } else {
@@ -9401,10 +9201,12 @@ fn PrescriptionDetail(id: String) -> Element {
                 }
                 for (index, item) in items().into_iter().enumerate() {
                     div {
-                        key: "{index}",
+                        key: "{item.id.as_deref().unwrap_or_default()}",
                         class: "ui-item-card",
                         if can_edit {
-                            FormGrid { columns: FormColumns::Two,
+                            fieldset { class: "ui-draft-fields", disabled: saving(),
+                                oninput: move |_| dirty.set(true),
+                                FormGrid { columns: FormColumns::Two,
 
                                 TextField {
                                     label: "Medicamento".to_owned(),
@@ -9607,158 +9409,33 @@ fn PrescriptionDetail(id: String) -> Element {
                                     hide_label: false,
                                 }
                             }
-                            ActionRow {
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    onclick: {
-                                        let id = prescription_id();
-                                        let form = item.clone();
-                                        let current = current.clone();
-                                        let profile = profile.clone();
-                                        move |_| {
-                                            let id = id.clone();
-                                            let form = form.clone();
-                                            let current = current.clone();
-                                            let profile = profile.clone();
-                                            #[cfg(not(feature = "desktop"))]
-                                            {
-                                                let _ = &current;
-                                                let _ = &profile;
-                                            }
-                                            spawn(async move {
-                                                match api::upsert_prescription_item(&id, &form, current.revision).await {
-                                                    Ok(_) => reload_prescription(
-                                                        prescription,
-                                                        items,
-                                                        message,
-                                                        id,
-                                                    ),
-                                                    Err(error) => {
-                                                        #[cfg(feature = "desktop")]
-                                                        if matches!(error, http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }) {
-                                                        match upsert_prescription_item_offline(
-                                                            &current, &profile, &form,
-                                                        ) {
-                                                            Ok(()) => {
-                                                                if let http::RequestError::DraftConflict { ref current, .. } = error {
-                                                                    if let Ok(mut conn) = desktop_local::open_local_db() {
-                                                                        let _ = desktop_local::record_draft_conflict(&mut conn, &id, current);
-                                                                    }
-                                                                }
-                                                                sync.set(probe_sync_status().await);
-                                                                reload_prescription(
-                                                                    prescription,
-                                                                    items,
-                                                                    message,
-                                                                    id,
-                                                                );
-                                                                return;
-                                                            }
-                                                            Err(_) => {}
-                                                        }
-                                                        }
-                                                        message.set(error.to_string());
-                                                    }
-                                                }
-                                            });
-                                        }
-                                    },
-                                    "Guardar medicamento"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    disabled: index == 0,
-                                    onclick: {
-                                        let id = prescription_id();
-                                        let revision = current.revision;
-                                        let actor_id = profile.profile.id.clone();
-                                        move |_| {
-                                            let mut order = items()
-                                                .iter()
-                                                .filter_map(|entry| entry.id.clone())
-                                                .collect::<Vec<_>>();
-                                            if index == 0 || order.len() <= index {
-                                                return;
-                                            }
-                                            order.swap(index, index - 1);
-                                            let id = id.clone();
-                                            let actor_id = actor_id.clone();
-                                            spawn(async move {
-                                                match reorder_prescription_dispatch(&id, &order, revision, &actor_id).await {
-                                                    Ok(_) => reload_prescription(
-                                                        prescription,
-                                                        items,
-                                                        message,
-                                                        id,
-                                                    ),
-                                                    Err(error) => message.set(error.to_string()),
-                                                }
-                                            });
-                                        }
-                                    },
-                                    "Subir"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Secondary,
-                                    disabled: index + 1 >= items().len(),
-                                    onclick: {
-                                        let id = prescription_id();
-                                        let revision = current.revision;
-                                        let actor_id = profile.profile.id.clone();
-                                        move |_| {
-                                            let mut order = items()
-                                                .iter()
-                                                .filter_map(|entry| entry.id.clone())
-                                                .collect::<Vec<_>>();
-                                            if index + 1 >= order.len() {
-                                                return;
-                                            }
-                                            order.swap(index, index + 1);
-                                            let id = id.clone();
-                                            let actor_id = actor_id.clone();
-                                            spawn(async move {
-                                                match reorder_prescription_dispatch(&id, &order, revision, &actor_id).await {
-                                                    Ok(_) => reload_prescription(
-                                                        prescription,
-                                                        items,
-                                                        message,
-                                                        id,
-                                                    ),
-                                                    Err(error) => message.set(error.to_string()),
-                                                }
-                                            });
-                                        }
-                                    },
-                                    "Bajar"
-                                }
-                                Button {
-                                    variant: ButtonVariant::Danger,
-                                    onclick: {
-                                        let id = prescription_id();
-                                        let revision = current.revision;
-                                        let actor_id = profile.profile.id.clone();
-                                        let item_id = item.id.clone().unwrap_or_default();
-                                        move |_| {
-                                            if item_id.is_empty() {
-                                                return;
-                                            }
-                                            let id = id.clone();
-                                            let item_id = item_id.clone();
-                                            let actor_id = actor_id.clone();
-                                            spawn(async move {
-                                                match delete_prescription_item_dispatch(&id, &item_id, revision, &actor_id).await {
-                                                    Ok(_) => reload_prescription(
-                                                        prescription,
-                                                        items,
-                                                        message,
-                                                        id,
-                                                    ),
-                                                    Err(error) => message.set(error.to_string()),
-                                                }
-                                            });
-                                        }
-                                    },
-                                    "Eliminar"
+                                ActionRow {
+                                    Button {
+                                        variant: ButtonVariant::Secondary,
+                                        disabled: index == 0,
+                                        onclick: move |_| {
+                                            items.write().swap(index, index - 1);
+                                            dirty.set(true);
+                                        },
+                                        "Subir"
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Secondary,
+                                        disabled: index + 1 >= items.read().len(),
+                                        onclick: move |_| {
+                                            items.write().swap(index, index + 1);
+                                            dirty.set(true);
+                                        },
+                                        "Bajar"
+                                    }
+                                    Button {
+                                        variant: ButtonVariant::Danger,
+                                        onclick: move |_| {
+                                            items.write().remove(index);
+                                            dirty.set(true);
+                                        },
+                                        "Eliminar"
+                                    }
                                 }
                             }
                         } else {
@@ -9807,10 +9484,101 @@ fn PrescriptionDetail(id: String) -> Element {
                     ActionRow {
                         Button {
                             variant: ButtonVariant::Secondary,
+                            disabled: saving(),
                             onclick: move |_| {
-                                items.with_mut(|list| list.push(new_prescription_item_form()));
+                                items.write().push(api::PrescriptionItemForm {
+                                    id: Some(uuid::Uuid::now_v7().to_string()),
+                                    ..Default::default()
+                                });
+                                dirty.set(true);
                             },
                             "Agregar medicamento"
+                        }
+                    }
+                }
+            }
+            if can_edit {
+                if saved() && !dirty() {
+                    p { role: "status", "Borrador guardado." }
+                } else if dirty() {
+                    HintText { text: "Guarda los cambios antes de revisar la receta.".to_owned() }
+                }
+                ActionRow {
+                    Button {
+                        disabled: saving(),
+                        loading: saving(),
+                        onclick: {
+                            let id = current.id.clone();
+                            let revision = current.revision;
+                            let has_validity_days = current.validity_days.is_some();
+                            #[cfg(feature = "desktop")]
+                            let actor_id = profile.profile.id.clone();
+                            move |_| {
+                                if saving() { return; }
+                                let draft_items = match prescription_draft_items(&items.read()) {
+                                    Ok(items) => items,
+                                    Err(error) => { message.set(error); return; }
+                                };
+                                let validity = match draft_validity_days().as_str() {
+                                    "1" => "1 DIA".to_owned(),
+                                    "3" => "3 DIAS".to_owned(),
+                                    _ if !has_validity_days => draft_legacy_validity(),
+                                    _ => String::new(),
+                                };
+                                let draft = serde_json::json!({
+                                    "diagnosis": draft_diagnosis(),
+                                    "validity": validity,
+                                    "recetarioType": draft_recetario_type(),
+                                    "validityDays": draft_validity_days().parse::<i32>().ok(),
+                                    "warningSigns": draft_warning_signs(),
+                                    "instructions": draft_instructions(),
+                                    "items": draft_items,
+                                });
+                                let operation_id = pending_save.peek().as_ref()
+                                    .filter(|(_, previous)| previous == &draft)
+                                    .map(|(id, _)| id.clone())
+                                    .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
+                                let id = id.clone();
+                                #[cfg(feature = "desktop")]
+                                let actor_id = actor_id.clone();
+                                saving.set(true);
+                                message.set(String::new());
+                                spawn(async move {
+                                    let result = save_draft_dispatch(
+                                        &id, revision, &operation_id, &draft,
+                                        #[cfg(feature = "desktop")]
+                                        &actor_id,
+                                    ).await;
+                                    saving.set(false);
+                                    if id != *prescription_id.peek() { return; }
+                                    match result {
+                                        Ok(updated) => {
+                                            pending_save.set(None);
+                                            prescription.set(Some(updated));
+                                            dirty.set(false);
+                                            saved.set(true);
+                                            #[cfg(feature = "desktop")]
+                                            sync.set(probe_sync_status().await);
+                                        }
+                                        Err(error) => {
+                                            pending_save.set(Some((operation_id, draft)));
+                                            message.set(error);
+                                        }
+                                    }
+                                });
+                            }
+                        },
+                        if saving() { "Guardando…" } else { "Guardar borrador" }
+                    }
+                    if dirty() || saving() {
+                        Button { variant: ButtonVariant::Secondary, disabled: true, "Revisar y emitir" }
+                    } else {
+                        ButtonLink {
+                            to: Route::PrescriptionPreview { id: current.id.clone() },
+                            variant: ButtonVariant::Secondary,
+                            active_class: None,
+                            extra_class: String::new(),
+                            "Revisar y emitir"
                         }
                     }
                 }
@@ -10139,56 +9907,19 @@ fn DraftConflictPanel(id: String, actor_id: String, on_resolved: EventHandler<()
     }
 }
 
-async fn reorder_prescription_dispatch(
+async fn save_draft_dispatch(
     id: &str,
-    order: &[String],
     revision: Option<i64>,
-    actor_id: &str,
-) -> Result<(), String> {
-    match api::reorder_prescription_items(id, order, revision).await {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            #[cfg(feature = "desktop")]
-            if matches!(
-                error,
-                http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }
-            ) {
-                let mut conn = desktop_local::open_local_db()?;
-                desktop_local::reorder_local_prescription_items(&mut conn, id, order, actor_id)?;
-                if let http::RequestError::DraftConflict { current, .. } = error {
-                    desktop_local::record_draft_conflict(&mut conn, id, &current)?;
-                }
-                return Ok(());
-            }
-            let _ = actor_id;
-            Err(error.to_string())
-        }
+    operation_id: &str,
+    draft: &Value,
+    #[cfg(feature = "desktop")] actor_id: &str,
+) -> Result<api::Prescription, String> {
+    #[cfg(feature = "desktop")]
+    if !http::is_server_reachable().await {
+        let mut conn = desktop_local::open_local_db()?;
+        let saved = desktop_local::save_local_prescription_draft(&mut conn, id, draft, actor_id)?;
+        return serde_json::from_value(saved).map_err(|_| "No se pudo leer el borrador guardado.".to_owned());
     }
-}
-
-async fn delete_prescription_item_dispatch(
-    id: &str,
-    item_id: &str,
-    revision: Option<i64>,
-    actor_id: &str,
-) -> Result<(), String> {
-    match api::delete_prescription_item(id, item_id, revision).await {
-        Ok(_) => Ok(()),
-        Err(error) => {
-            #[cfg(feature = "desktop")]
-            if matches!(
-                error,
-                http::RequestError::Network(_) | http::RequestError::DraftConflict { .. }
-            ) {
-                let mut conn = desktop_local::open_local_db()?;
-                desktop_local::delete_local_prescription_item(&mut conn, id, item_id, actor_id)?;
-                if let http::RequestError::DraftConflict { current, .. } = error {
-                    desktop_local::record_draft_conflict(&mut conn, id, &current)?;
-                }
-                return Ok(());
-            }
-            let _ = actor_id;
-            Err(error.to_string())
-        }
-    }
+    api::save_prescription_draft(id, revision, operation_id, draft.clone()).await
+        .map_err(|error| error.to_string())
 }

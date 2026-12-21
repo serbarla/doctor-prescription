@@ -735,6 +735,30 @@ pub fn cache_clinic(conn: &mut SqliteConnection, clinic: &Value) -> Result<(), S
     )
 }
 
+pub(crate) fn cache_patient_record(
+    conn: &mut SqliteConnection,
+    patient: &crate::api::Patient,
+    scope: &crate::http::PracticeScope,
+) -> Result<(), String> {
+    cache_patient(conn, &json!({
+        "id": patient.id,
+        "clinic_id": scope.clinic_id,
+        "full_name": patient.full_name,
+        "national_id": patient.national_id,
+        "birth_date": patient.birth_date,
+        "sex": patient.sex,
+        "phone": patient.phone,
+        "notes": patient.notes,
+        "medical_record_no": patient.medical_record_no,
+        "allergies": patient.allergies,
+        "client_id": Value::Null,
+        "deleted_at": Value::Null,
+        "created_at": patient.created_at,
+        "updated_at": patient.updated_at,
+        "created_by": scope.profile_id,
+    }))
+}
+
 pub fn cache_patient(conn: &mut SqliteConnection, patient: &Value) -> Result<(), String> {
     require_clinic(conn, &patient["clinic_id"])?;
     upsert_json(
@@ -1620,6 +1644,24 @@ pub fn get_template_version(
     };
     let template_id = version["templateId"].as_str().ok_or("Plantilla inválida.")?;
     Ok(template_access(conn, template_id, false)?.then_some(version))
+}
+
+pub(crate) fn get_prescription_template_version(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<Value>, String> {
+    let identity = local_identity(conn)?;
+    if identity
+        .as_ref()
+        .and_then(|identity| identity.pointer("/clinic/id"))
+        .and_then(Value::as_str)
+        .is_some_and(|clinic_id| id == crate::forms::standard_prescription_version_id(clinic_id))
+    {
+        let doc_json = serde_json::to_string(&crate::forms::standard_prescription_document())
+            .map_err(|error| error.to_string())?;
+        return Ok(Some(json!({"docJson": doc_json, "theme": null})));
+    }
+    get_template_version(conn, id)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2604,12 +2646,25 @@ fn create_local_patient_inner(
     actor_id: &str,
     clinic_id: &str,
 ) -> Result<LocalCreatePatient, String> {
+    let national_id = form["nationalId"].as_str().unwrap_or_default().trim();
+    if !national_id.is_empty() {
+        let exists = diesel::sql_query(
+            "SELECT EXISTS(SELECT 1 FROM patients WHERE clinic_id = ? AND trim(national_id) = ? AND deleted_at IS NULL) AS value",
+        )
+        .bind::<Text, _>(clinic_id)
+        .bind::<Text, _>(national_id)
+        .get_result::<IntRow>(conn)
+        .map_err(|error| error.to_string())?;
+        if exists.value != 0 {
+            return Err("Ya existe un paciente con esta cédula en la clínica.".to_owned());
+        }
+    }
     let id = Uuid::now_v7().to_string();
     let at = now();
     let payload = json!({
         "clinicId": clinic_id,
         "fullName": form.get("fullName").and_then(Value::as_str).unwrap_or_default(),
-        "nationalId": form.get("nationalId").and_then(Value::as_str).unwrap_or_default(),
+        "nationalId": national_id,
         "birthDate": form.get("birthDate").and_then(Value::as_str).unwrap_or_default(),
         "sex": form.get("sex").and_then(Value::as_str).unwrap_or_default(),
         "phone": form.get("phone").and_then(Value::as_str).unwrap_or_default(),
@@ -2626,7 +2681,7 @@ fn create_local_patient_inner(
     .bind::<Text, _>(id.as_str())
     .bind::<Text, _>(clinic_id)
     .bind::<Text, _>(form.get("fullName").and_then(Value::as_str).unwrap_or_default())
-    .bind::<Text, _>(form.get("nationalId").and_then(Value::as_str).unwrap_or_default())
+    .bind::<Text, _>(national_id)
     .bind::<Text, _>(form.get("birthDate").and_then(Value::as_str).unwrap_or_default())
     .bind::<Text, _>(form.get("sex").and_then(Value::as_str).unwrap_or_default())
     .bind::<Text, _>(form.get("phone").and_then(Value::as_str).unwrap_or_default())
@@ -2750,35 +2805,41 @@ fn create_local_prescription_inner(
     if patient.iter().all(|row| row.value == 0) {
         return Err("Selecciona un paciente disponible en la caché local.".to_owned());
     }
-    let eligible = diesel::sql_query(
-        "SELECT COUNT(*) AS value FROM templates JOIN template_versions ON template_versions.template_id = templates.id AND templates.current_version_id = template_versions.id \
-         WHERE template_versions.id = ?1 AND template_versions.status = 'published' AND templates.status != 'archived' \
-         AND templates.clinic_id = ?2 AND ((templates.owner_type = 'clinic' AND templates.owner_id = ?2) OR (templates.owner_type = 'doctor' AND templates.owner_id = ?3))",
-    )
-    .bind::<Text, _>(template_version_id)
-    .bind::<Text, _>(clinic_id)
-    .bind::<Nullable<Text>, _>(doctor_id)
-    .load::<IntRow>(conn)
-    .map_err(|error| error.to_string())?;
-    if eligible.iter().all(|row| row.value == 0) || has_pending_outbox(conn, template_version_id)? {
-        return Err(
-            "Selecciona una versión publicada actual disponible en la caché local.".to_owned(),
-        );
-    }
-    let version = get_template_version(conn, template_version_id)?
-        .ok_or("Versión no encontrada en la caché local.")?;
-    let variables_spec: Value = serde_json::from_str(
-        version["variablesSpec"]
-            .as_str()
-            .ok_or("Las variables de la plantilla no son válidas.")?,
-    )
-    .map_err(|_| "Las variables de la plantilla no son válidas.".to_owned())?;
-    let document = crate::forms::prescription_prefill(
-        version["docJson"]
-            .as_str()
-            .ok_or("El documento de la plantilla no es válido.")?,
-        &variables_spec,
-    )?;
+    let document = if template_version_id == crate::forms::standard_prescription_version_id(clinic_id) {
+        crate::forms::standard_prescription_document()
+    } else {
+        let eligible = diesel::sql_query(
+            "SELECT COUNT(*) AS value FROM templates JOIN template_versions ON template_versions.template_id = templates.id AND templates.current_version_id = template_versions.id \
+             WHERE template_versions.id = ?1 AND template_versions.status = 'published' AND templates.status != 'archived' \
+             AND templates.clinic_id = ?2 AND ((templates.owner_type = 'clinic' AND templates.owner_id = ?2) OR (templates.owner_type = 'doctor' AND templates.owner_id = ?3))",
+        )
+        .bind::<Text, _>(template_version_id)
+        .bind::<Text, _>(clinic_id)
+        .bind::<Nullable<Text>, _>(doctor_id)
+        .load::<IntRow>(conn)
+        .map_err(|error| error.to_string())?;
+        if eligible.iter().all(|row| row.value == 0)
+            || has_pending_outbox(conn, template_version_id)?
+        {
+            return Err(
+                "Selecciona una versión publicada actual disponible en la caché local.".to_owned(),
+            );
+        }
+        let version = get_template_version(conn, template_version_id)?
+            .ok_or("Versión no encontrada en la caché local.")?;
+        let variables_spec: Value = serde_json::from_str(
+            version["variablesSpec"]
+                .as_str()
+                .ok_or("Las variables de la plantilla no son válidas.")?,
+        )
+        .map_err(|_| "Las variables de la plantilla no son válidas.".to_owned())?;
+        crate::forms::prescription_prefill(
+            version["docJson"]
+                .as_str()
+                .ok_or("El documento de la plantilla no es válido.")?,
+            &variables_spec,
+        )?
+    };
     let recetario_type = match recetario_type.trim() {
         "" | "ambulatorio" => "ambulatorio",
         _ => return Err("Tipo de recetario no válido.".to_owned()),
@@ -2883,6 +2944,146 @@ fn clean_local_text(value: &str, limit: usize) -> Option<String> {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalPrescriptionDraft<'a> {
+    diagnosis: Option<&'a str>,
+    validity: Option<&'a str>,
+    recetario_type: Option<&'a str>,
+    validity_days: Option<i32>,
+    warning_signs: Option<&'a str>,
+    instructions: Option<&'a str>,
+    #[serde(borrow)]
+    items: Vec<LocalPrescriptionDraftItem<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalPrescriptionDraftItem<'a> {
+    id: &'a str,
+    position: i32,
+    med_name: &'a str,
+    dose: Option<&'a str>,
+    route: Option<&'a str>,
+    frequency: Option<&'a str>,
+    duration: Option<&'a str>,
+    quantity: Option<&'a str>,
+    quantity_number: Option<i32>,
+    notes: Option<&'a str>,
+}
+
+pub(crate) fn save_local_prescription_draft(
+    conn: &mut SqliteConnection,
+    id: &str,
+    draft: &Value,
+    actor_id: &str,
+) -> Result<Value, String> {
+    let mut draft = <LocalPrescriptionDraft<'_> as serde::Deserialize>::deserialize(draft)
+        .map_err(|_| "El borrador no es válido.".to_owned())?;
+    let recetario_type = match draft.recetario_type.unwrap_or_default().trim() {
+        "" | "ambulatorio" => "ambulatorio",
+        _ => return Err("Tipo de recetario no válido.".to_owned()),
+    };
+    if !matches!(draft.validity_days, None | Some(1) | Some(3)) {
+        return Err("La vigencia debe ser de 1 o 3 días.".to_owned());
+    }
+
+    draft.items.sort_unstable_by_key(|item| item.position);
+    let mut ids = std::collections::HashSet::with_capacity(draft.items.len());
+    for (index, item) in draft.items.iter().enumerate() {
+        if item.id.trim().is_empty()
+            || item.id.len() > 200
+            || !ids.insert(item.id)
+            || item.position as usize != index + 1
+        {
+            return Err("Identidad u orden de medicamentos no válido.".to_owned());
+        }
+        let name = item.med_name.trim();
+        if name.is_empty() || name.chars().count() > 500 {
+            return Err("Escribe un nombre de medicamento de hasta 500 caracteres.".to_owned());
+        }
+        if item
+            .quantity_number
+            .is_some_and(|number| !(0..=100_000).contains(&number))
+        {
+            return Err("La cantidad no es válida.".to_owned());
+        }
+    }
+
+    immediate(conn, |conn| {
+        ensure_draft_editable(conn, id)?;
+        let prescription =
+            get_prescription(conn, id)?.ok_or("Receta no encontrada en la caché local.")?;
+        authorize_edit(conn, &prescription, actor_id)?;
+        ensure_draft_base(conn, id)?;
+        let at = now();
+        write_local_prescription_header(
+            conn,
+            id,
+            clean_local_text(draft.diagnosis.unwrap_or_default(), 2000).as_deref(),
+            clean_local_text(draft.validity.unwrap_or_default(), 200).as_deref(),
+            recetario_type,
+            draft.validity_days,
+            clean_local_text(draft.warning_signs.unwrap_or_default(), 2000).as_deref(),
+            clean_local_text(draft.instructions.unwrap_or_default(), 8000).as_deref(),
+            &at,
+        )?;
+
+        diesel::sql_query(
+            "DELETE FROM prescription_items WHERE prescription_id = ? \
+             AND id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .bind::<Text, _>(id)
+        .bind::<Text, _>(serde_json::to_string(&ids).map_err(|error| error.to_string())?)
+        .execute(conn)
+        .map_err(|error| error.to_string())?;
+        for item in &draft.items {
+            let affected = diesel::sql_query(
+                "INSERT INTO prescription_items (id, prescription_id, position, med_name, dose, route, frequency, duration, quantity, quantity_number, notes, created_at, updated_at, created_by) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12, ?13) \
+                 ON CONFLICT(id) DO UPDATE SET position = excluded.position, med_name = excluded.med_name, \
+                    dose = excluded.dose, route = excluded.route, frequency = excluded.frequency, duration = excluded.duration, \
+                    quantity = excluded.quantity, quantity_number = excluded.quantity_number, notes = excluded.notes, \
+                    updated_at = excluded.updated_at \
+                 WHERE prescription_items.prescription_id = excluded.prescription_id",
+            )
+            .bind::<Text, _>(item.id)
+            .bind::<Text, _>(id)
+            .bind::<Integer, _>(item.position)
+            .bind::<Text, _>(item.med_name.trim())
+            .bind::<Nullable<Text>, _>(clean_local_text(item.dose.unwrap_or_default(), 500))
+            .bind::<Nullable<Text>, _>(clean_local_text(item.route.unwrap_or_default(), 500))
+            .bind::<Nullable<Text>, _>(clean_local_text(item.frequency.unwrap_or_default(), 500))
+            .bind::<Nullable<Text>, _>(clean_local_text(item.duration.unwrap_or_default(), 500))
+            .bind::<Nullable<Text>, _>(clean_local_text(item.quantity.unwrap_or_default(), 500))
+            .bind::<Nullable<Integer>, _>(item.quantity_number)
+            .bind::<Nullable<Text>, _>(clean_local_text(item.notes.unwrap_or_default(), 1000))
+            .bind::<Text, _>(at.as_str())
+            .bind::<Text, _>(actor_id)
+            .execute(conn)
+            .map_err(|error| error.to_string())?;
+            if affected != 1 {
+                return Err("Identidad de medicamento inválida.".to_owned());
+            }
+        }
+
+        let saved = get_prescription(conn, id)?.ok_or("Receta no encontrada en la caché local.")?;
+        enqueue_outbox(
+            conn,
+            "update_prescription",
+            "prescription",
+            id,
+            &json!({
+                "prescriptionId": id,
+                "createdBy": actor_id,
+                "draft": resolution_draft(&saved),
+            }),
+        )?;
+        Ok(saved)
+    })
+}
+
+#[cfg(test)]
 pub fn update_local_prescription(
     conn: &mut SqliteConnection,
     prescription_id: &str,
@@ -2909,6 +3110,7 @@ pub fn update_local_prescription(
     })
 }
 
+#[cfg(test)]
 fn update_local_prescription_inner(
     conn: &mut SqliteConnection,
     prescription_id: &str,
@@ -2938,20 +3140,17 @@ fn update_local_prescription_inner(
     };
     let warning_signs = clean_local_text(warning_signs, 2000);
     let instructions = clean_local_text(instructions, 8000);
-    let at = now();
-    diesel::sql_query(
-        "UPDATE prescriptions SET diagnosis = :diagnosis, validity = :validity, recetario_type = :recetario_type, validity_days = :validity_days, warning_signs = :warning_signs, instructions = :instructions, synced_at = NULL, updated_at = :updated_at WHERE id = :id",
-    )
-    .bind::<Text, _>(diagnosis.as_str())
-    .bind::<Nullable<Text>, _>(validity.as_deref())
-    .bind::<Text, _>(recetario_type)
-    .bind::<Nullable<Integer>, _>(validity_days)
-    .bind::<Nullable<Text>, _>(warning_signs.as_deref())
-    .bind::<Nullable<Text>, _>(instructions.as_deref())
-    .bind::<Text, _>(at.as_str())
-    .bind::<Text, _>(prescription_id)
-    .execute(conn)
-    .map_err(|error| error.to_string())?;
+    write_local_prescription_header(
+        conn,
+        prescription_id,
+        Some(&diagnosis),
+        validity.as_deref(),
+        recetario_type,
+        validity_days,
+        warning_signs.as_deref(),
+        instructions.as_deref(),
+        &now(),
+    )?;
     let client_id = prescription
         .get("clientId")
         .and_then(Value::as_str)
@@ -2976,6 +3175,34 @@ fn update_local_prescription_inner(
     )
 }
 
+fn write_local_prescription_header(
+    conn: &mut SqliteConnection,
+    id: &str,
+    diagnosis: Option<&str>,
+    validity: Option<&str>,
+    recetario_type: &str,
+    validity_days: Option<i32>,
+    warning_signs: Option<&str>,
+    instructions: Option<&str>,
+    at: &str,
+) -> Result<(), String> {
+    diesel::sql_query(
+        "UPDATE prescriptions SET diagnosis = :diagnosis, validity = :validity, recetario_type = :recetario_type, validity_days = :validity_days, warning_signs = :warning_signs, instructions = :instructions, synced_at = NULL, updated_at = :updated_at WHERE id = :id",
+    )
+    .bind::<Nullable<Text>, _>(diagnosis)
+    .bind::<Nullable<Text>, _>(validity)
+    .bind::<Text, _>(recetario_type)
+    .bind::<Nullable<Integer>, _>(validity_days)
+    .bind::<Nullable<Text>, _>(warning_signs)
+    .bind::<Nullable<Text>, _>(instructions)
+    .bind::<Text, _>(at)
+    .bind::<Text, _>(id)
+    .execute(conn)
+    .map(|_| ())
+    .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
 pub fn upsert_local_prescription_item(
     conn: &mut SqliteConnection,
     prescription_id: &str,
@@ -4469,6 +4696,7 @@ pub fn cancel_draft_resolution(conn: &mut SqliteConnection, id: &str) -> Result<
     Ok(())
 }
 
+#[cfg(test)]
 pub fn delete_local_prescription_item(
     conn: &mut SqliteConnection,
     id: &str,
@@ -4510,6 +4738,7 @@ pub fn delete_local_prescription_item(
     })
 }
 
+#[cfg(test)]
 pub fn reorder_local_prescription_items(
     conn: &mut SqliteConnection,
     id: &str,
@@ -4658,6 +4887,92 @@ mod draft_conflict_tests {
     fn remove(path: PathBuf, conn: SqliteConnection) {
         drop(conn);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn offline_patient_creation_refuses_a_cached_duplicate_cedula() {
+        let (path, mut conn, _) = fixture();
+        let first = json!({"clinicId": "clinic", "fullName": "Synthetic A", "nationalId": "0100001001"});
+        create_local_patient(&mut conn, &first, "actor").unwrap();
+        let second = json!({"clinicId": "clinic", "fullName": "Synthetic B", "nationalId": " 0100001001 "});
+        assert!(create_local_patient(&mut conn, &second, "actor").unwrap_err().contains("Ya existe un paciente"));
+        assert!(list_patients(&mut conn).unwrap().iter().all(|patient| patient["fullName"] != "Synthetic B"));
+        remove(path, conn);
+    }
+
+    #[test]
+    fn standard_prescription_is_available_only_for_the_active_clinic() {
+        let (path, mut conn, _) = fixture();
+        let standard = crate::forms::standard_prescription_version_id("clinic");
+        let foreign = crate::forms::standard_prescription_version_id("other-clinic");
+        let create = |conn: &mut SqliteConnection, version| {
+            create_local_prescription(
+                conn, "patient", version, "clinic", Some("doctor"), "", "", "", "actor",
+            )
+        };
+        assert!(create(&mut conn, &foreign).is_err());
+        assert!(get_prescription_template_version(&mut conn, &foreign)
+            .unwrap()
+            .is_none());
+
+        let created = create(&mut conn, &standard).unwrap();
+        let draft = get_prescription(&mut conn, &created.id).unwrap().unwrap();
+        assert_eq!(draft["templateVersionId"], standard);
+        assert!(draft["diagnosis"].is_null());
+        assert_eq!(draft["items"], json!([]));
+        let version = get_prescription_template_version(&mut conn, &standard)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            version["docJson"],
+            serde_json::to_string(&crate::forms::standard_prescription_document()).unwrap()
+        );
+        remove(path, conn);
+    }
+
+    #[test]
+    fn full_offline_prescription_save_commits_header_items_and_outbox_together() {
+        let (path, mut conn, _) = fixture();
+        let original = get_prescription(&mut conn, "draft").unwrap().unwrap();
+        let draft = json!({
+            "diagnosis": " Offline diagnosis ", "validityDays": 1,
+            "warningSigns": "Warning", "instructions": "Instructions",
+            "items": [
+                {"id":"new", "position":2, "medName":"New", "dose":"Dose", "quantityNumber":3},
+                {"id":"two", "position":1, "medName":" Renamed ", "notes":"Notes"}
+            ]
+        });
+
+        exec(&mut conn, "CREATE TRIGGER reject_save BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'outbox unavailable'); END").unwrap();
+        assert!(save_local_prescription_draft(&mut conn, "draft", &draft, "actor")
+            .unwrap_err()
+            .contains("outbox unavailable"));
+        assert_eq!(get_prescription(&mut conn, "draft").unwrap().unwrap(), original);
+        assert!(outbox_rows(&mut conn).unwrap().is_empty());
+        exec(&mut conn, "DROP TRIGGER reject_save").unwrap();
+
+        let saved = save_local_prescription_draft(&mut conn, "draft", &draft, "actor").unwrap();
+        assert_eq!(saved["diagnosis"], "Offline diagnosis");
+        assert_eq!(saved["validityDays"], 1);
+        assert_eq!(saved["items"][0]["id"], "two");
+        assert_eq!(saved["items"][0]["medName"], "Renamed");
+        assert_eq!(saved["items"][0]["notes"], "Notes");
+        assert_eq!(saved["items"][1]["id"], "new");
+        assert_eq!(saved["items"][1]["quantityNumber"], 3);
+        assert_eq!(saved["revision"], 0);
+        assert_eq!(saved["status"], "draft");
+        assert!(saved["rxNumber"].is_null());
+        let outbox = outbox_rows(&mut conn).unwrap();
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0]["operation"], "update_prescription");
+        let payload: Value = serde_json::from_str(outbox[0]["payloadJson"].as_str().unwrap()).unwrap();
+        assert_eq!(payload["prescriptionId"], "draft");
+        assert_eq!(payload["expectedRevision"], 0);
+        assert_eq!(payload["operationId"], outbox[0]["id"]);
+        assert_eq!(payload["draft"]["items"][0]["id"], "two");
+        assert_eq!(payload["draft"]["items"][1]["dose"], "Dose");
+        assert_eq!(payload["draft"]["warningSigns"], "Warning");
+        remove(path, conn);
     }
 
     #[test]

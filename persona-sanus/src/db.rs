@@ -419,6 +419,15 @@ pub fn connect() -> Result<DbPool> {
     Ok(pool)
 }
 
+pub(crate) fn open_existing() -> Result<SqliteConnection> {
+    if !Path::new(&database_path()).is_file() {
+        anyhow::bail!("Application database does not exist; start the service first.");
+    }
+    let mut connection = SqliteConnection::establish(&database_url())?;
+    connection.batch_execute("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    Ok(connection)
+}
+
 fn ensure_parent_dir(database_url: &str) -> Result<()> {
     let path = database_url
         .strip_prefix("sqlite://")

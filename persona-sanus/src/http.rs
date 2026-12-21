@@ -433,6 +433,7 @@ pub async fn delete_json(path: &str) -> Result<Value, String> {
     send(with_credentials(client().delete(url(path)))).await
 }
 
+#[cfg(feature = "desktop")]
 pub async fn delete_json_body(path: &str, body: Value) -> Result<Value, RequestError> {
     send_typed(with_credentials(client().delete(url(path)).json(&body))).await
 }

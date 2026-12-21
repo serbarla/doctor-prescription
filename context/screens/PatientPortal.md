@@ -3,11 +3,11 @@
 | Field | Value |
 |---|---|
 | Source | `context/sitemap.md` §1.2a, §3 flows 11–12 and §5; `context/PRD.md` registration and patient access target; `context/Design.md` Tokens, Form Input, Primary Action Button, Layout and Elevation |
-| Component | PatientPortal and prescription detail surface, planned; no shipped component |
-| Route | `/portal` and `/portal/prescriptions/:id`, planned; online authenticated patient only, server-authorized per accepted record link and issued prescription |
+| Component | Patient portal and prescription detail, implemented baseline under 76-BX and 78-BZ |
+| Route | `/portal` and `/portal/prescriptions/:id`; online authenticated patient only, server-authorized per accepted link and eligible issued record |
 | Layout | Separate patient surface, not the staff shell; one main landmark and a single-column page with cards |
 | Locale | `es-EC`; dates `DD-MM-AAAA`, 24-hour time |
-| Status | ⬜ Planned, not implemented; no browser or desktop behavior has been observed |
+| Status | ✅ Synthetic browser and macOS evidence in [78-BZ](../../specs/done/78-BZ-registration-end-to-end.md). Not approved for real-data pilot delivery; proof of identity/representative authority and secure access are release gates. |
 
 ## 1. Purpose
 
@@ -101,13 +101,14 @@ Use header, main and navigation landmarks, one `h1` and ordered section headings
 
 ## 7. Implementation notes
 
-No portal routes, component, patient consent UI or patient cache are claimed shipped. Follow sitemap guards and future implementation specs; keep the patient surface isolated from the staff shell. Do not add demographic auto-linking, draft access, staff APIs, offline portal storage, billing, or external verification claims.
+[76-BX](../../specs/done/76-BX-patient-prescription-access.md) and [78-BZ](../../specs/done/78-BZ-registration-end-to-end.md) record the implemented online-only consent and scoped list, detail and PDF baseline with synthetic identities. An operator attestation and accepted link do not establish real-world identity or representative authority. No demographic auto-linking, draft access, staff APIs, offline portal storage or signature claims.
 
-Future verification only, once implemented: in a browser with synthetic patient and clinician accounts, create a clinician request, verify no access before acceptance, decline one request, accept another, and open only its issued prescription and PDF; test a draft, different patient, revoked link, signed-out session, empty, loading, error and offline cases. Exercise keyboard-only and screen-reader focus and announcements. In desktop repeat the online flow, disconnect and verify no patient content, consent action, sync or portal cache is available; reconnect and require fresh authorization. Use synthetic data and test-only credentials, never real PHI or secrets. These are required future workflows, not results.
+D-24 uses private in-person paper delivery. Keep real-data portal files inaccessible until separately approved evidence covers identity and representative authority, suitable authentication, revocation and direct file access. A portal PDF from a frozen snapshot is unsigned and is not the signed clinic copy.
 
 ## 8. Spec references
 
 | Spec | Connection |
 |---|---|
 | `specs/done/71-BS-registration-context.md` | Approves the planned registration and patient-consent context; does not implement the portal. |
-| `specs/done/68-BP-online-first-prescriptions.md` | Defines shipped staff prescription behavior; the planned portal exposes authorized issued records only. |
+| `specs/done/68-BP-online-first-prescriptions.md` | Defines staff issuance and offline drafting; the online portal only exposes eligible issued records under its own authorization. |
+| `specs/done/76-BX-patient-prescription-access.md`, `specs/done/78-BZ-registration-end-to-end.md` | Implemented consent and scoped access with synthetic evidence, not real-data approval. |

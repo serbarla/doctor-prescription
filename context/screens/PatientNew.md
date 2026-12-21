@@ -9,6 +9,8 @@
 | Locale | `es-EC` on every string. `cédula`, `receta`, `clínica`. Birth dates render and submit as `AAAA-MM-DD` in the native date control, display as `DD-MM-AAAA`; no time on this screen |
 | Status | ✅ Spec complete (sections 1–7). Route status: ✅ — sitemap §1.1/§1.2: "Create patient (names, cédula, age/birth date, sex, phone, notes). Deduplication warning on cédula / likely duplicate." Shipped: form, name/birth-date validation, exact-national-id `409` conflict, likely-duplicate warning with ids, confirm retry, API and desktop-local create, detail navigation. Shipped: adopted `PageShell`/`PageHeader`/`Card`/`FormGrid`/fields, notice and error surfaces from the primitives, and one `Ver ficha` warning link per returned id |
 
+> **From `Nueva receta` (83-CE):** `Agregar paciente` opens this same form without leaving the prescription. Saving selects the created patient and restores the prescription form; cancel leaves its selection and inputs unchanged. A duplicate cédula cannot be overridden. The existing confirm action remains available for likely name duplicates online.
+
 ## 1. Purpose
 
 Create one patient profile in the caller's clinic, with the minimum identity needed for a prescription. Ordered jobs:

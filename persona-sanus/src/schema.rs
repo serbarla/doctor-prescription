@@ -323,6 +323,65 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    platform_admins (id) {
+        id -> Text,
+        slot -> Integer,
+        email -> Text,
+        password_hash -> Text,
+        totp_secret -> Text,
+        last_step -> BigInt,
+        locked -> Bool,
+    }
+}
+
+diesel::table! {
+    platform_codes (slot) {
+        slot -> Integer,
+        token_hash -> Text,
+        kind -> Text,
+        expires_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    platform_enrollments (token_hash) {
+        token_hash -> Text,
+        code_hash -> Text,
+        secret -> Text,
+        expires_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    platform_challenges (token_hash) {
+        token_hash -> Text,
+        admin_id -> Text,
+        expires_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    platform_sessions (token_hash) {
+        token_hash -> Text,
+        admin_id -> Text,
+        created_at -> BigInt,
+        last_seen_at -> BigInt,
+    }
+}
+
+diesel::table! {
+    platform_audit (id) {
+        id -> Text,
+        actor_id -> Nullable<Text>,
+        action -> Text,
+        at -> Text,
+    }
+}
+
+diesel::joinable!(platform_sessions -> platform_admins (admin_id));
+diesel::allow_tables_to_appear_in_same_query!(platform_sessions, platform_admins);
+
 diesel::joinable!(sessions -> users (user_id));
 diesel::joinable!(clinic_members -> clinics (clinic_id));
 diesel::joinable!(clinic_members -> profiles (profile_id));

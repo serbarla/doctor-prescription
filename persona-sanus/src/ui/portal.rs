@@ -34,39 +34,10 @@ fn use_connection() -> Connection {
     let online = use_signal(Connectivity::default);
     #[cfg(target_arch = "wasm32")]
     use_future(move || async move {
-        let mut monitor = document::eval(
-            "for (;;) {
-                const probe = new AbortController();
-                const stop = () => probe.abort();
-                window.addEventListener('offline', stop, { once: true });
-                const timeout = setTimeout(stop, 2000);
-                let reachable = false;
-                try {
-                    reachable = navigator.onLine && (await fetch('/health', {
-                        cache: 'no-store', signal: probe.signal
-                    })).ok && navigator.onLine;
-                } catch {} finally {
-                    clearTimeout(timeout);
-                    window.removeEventListener('offline', stop);
-                }
-                dioxus.send(reachable);
-                await dioxus.recv();
-                await new Promise(resolve => {
-                    const events = new AbortController();
-                    const wake = () => { clearTimeout(timer); events.abort(); resolve(); };
-                    const timer = setTimeout(wake, 2000);
-                    for (const event of ['online', 'offline']) {
-                        window.addEventListener(event, wake, { signal: events.signal });
-                    }
-                    if (reachable && !navigator.onLine) wake();
-                });
-            }",
-        );
-        while let Ok(value) = monitor.recv::<bool>().await {
-            set_reachable(online, value);
-            if monitor.send(()).is_err() {
-                break;
-            }
+        loop {
+            let was_online = crate::browser::is_online();
+            set_reachable(online, crate::browser::probe_server().await);
+            crate::browser::wait_for_connection_change(was_online).await;
         }
     });
     #[cfg(feature = "desktop")]
@@ -645,39 +616,14 @@ fn still_online(online: Connection, generation: u64) -> bool {
 async fn download_pdf(id: &str, online: Connection) -> Result<bool, RequestError> {
     let generation = online.peek().generation;
     let path = api::portal_pdf_path(id)?;
-    let mut download = document::eval(
-        "const path = await dioxus.recv();
-         let blob;
-         try {
-            const response = await fetch(path, { cache: 'no-store', redirect: 'error' });
-            if (response.ok && response.headers.get('Content-Type')?.startsWith('application/pdf')) {
-                blob = await response.blob();
-            }
-         } catch { dioxus.send('offline'); return false; }
-         dioxus.send(blob ? 'ready' : 'denied');
-         if (!blob) return false;
-         const ready = await Promise.race([
-            dioxus.recv(),
-            new Promise(resolve => setTimeout(() => resolve(false), 2000)),
-         ]);
-         if (!ready || !navigator.onLine) return false;
-         const url = URL.createObjectURL(blob);
-         try {
-            const link = document.createElement('a');
-            link.href = url;
-            link.download = 'receta.pdf';
-            link.click();
-            return true;
-         } finally { setTimeout(() => URL.revokeObjectURL(url), 0); }",
-    );
-    let refused = || RequestError::Response(PRESCRIPTION_UNAVAILABLE.to_owned());
-    download.send(path).map_err(|_| refused())?;
-    match download.recv::<String>().await.as_deref() {
-        Ok("offline") => Err(RequestError::Network(CONNECTION_REQUIRED.to_owned())),
-        Ok("ready") => {
-            download.send(still_online(online, generation)).map_err(|_| refused())?;
-            download.join::<bool>().await.map_err(|_| refused())
-        }
-        _ => Err(refused()),
+    let blob = crate::browser::fetch_portal_pdf(&path)
+        .await
+        .map_err(|_| RequestError::Network(CONNECTION_REQUIRED.to_owned()))?;
+    if blob.is_null() {
+        return Err(RequestError::Response(PRESCRIPTION_UNAVAILABLE.to_owned()));
     }
+    if !still_online(online, generation) || !crate::browser::is_online() {
+        return Ok(false);
+    }
+    Ok(crate::browser::download_blob(&blob, "receta.pdf"))
 }

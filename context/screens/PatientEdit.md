@@ -11,6 +11,8 @@
 
 The edit form for one existing patient in the caller's clinic. It changes the same six demographic fields that `/patients/new` creates and never touches identity, clinic, audit, or prescription data. This file freezes region order, copy, geometry, and states for the shipped component; it introduces no route, endpoint, table, column, role, permission, or field.
 
+> D-24 target (not implemented): use the patient's reviewed full name and birth date to derive age on the prescription date, with years and months below five. Editing demographics must not alter frozen issued documents. Record diagnosis and allergy history for the prescription, not as defaults inferred from demographics.
+
 ## 1. Purpose
 The screen performs four jobs, in order:
 

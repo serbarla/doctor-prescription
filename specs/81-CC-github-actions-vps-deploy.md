@@ -3,7 +3,7 @@
 - Source: Owner request for Vercel-style deployment on push to `master`, existing [eHost](https://ehost.ec/index.html) VPS and domain; `context/PRD.md` §§7–9, `context/architecture.md` §§4, 13–14, `context/runbook.md` §§1–5, `specs/34-AH-acceptance-evidence-close.md` divergence 1.
 - Depends on: 80-CB.
 - Project root: `.`. All paths and commands below are relative to it.
-- Owned files: `.github/workflows/deploy.yml`, `deploy/compose.production.yml`, `deploy/Caddyfile`, `deploy/release.sh`, `deploy/README.md`, `.blocks/deploy-verify.py`, `.blocks/INDEX.md`, `context/architecture.md`, `specs/81-CC-github-actions-vps-deploy.md`.
+- Owned files: `.github/workflows/deploy.yml`, `.github/workflows/verify-pr.yml`, `.github/actions/install-deploy-tools/action.yml`, `deploy/compose.production.yml`, `deploy/Caddyfile`, `deploy/release.sh`, `deploy/README.md`, `.blocks/deploy-verify.py`, `.blocks/INDEX.md`, `context/architecture.md`, `specs/81-CC-github-actions-vps-deploy.md`.
 - Gate: `caveman-blocks run deploy-verify --dir .`
 - Desktop-verify: no
 - User-interface verification: required — inspect the GitHub Actions deployment and test the public HTTPS site, authenticated session, signed image and prescription QR from an independent browser client with synthetic data. Record sanitized evidence in §3.
@@ -74,6 +74,8 @@ Use GitHub's automatic `GITHUB_TOKEN` for GHCR publication, not a manually store
 - Relationship to open work: This spec supplies the deployment needed for 34-AH's outstanding external TLS proof; it does not depend on that proof or close 34-AH or 13-M. Provide the evidence reference to their owners; leave their runbook and checkboxes untouched.
 - Open questions — VPS owner: Which OS, architecture, public addresses, SSH access, existing workloads, disk encryption and authoritative DNS records are actually present? Is the apex available for cutover, and is `assets.intermed.ec` free? Verify in the provider console and on the host before bootstrap; do not infer these from registration.
 - Open questions — release owner: Confirm GitHub Actions, private GHCR and production environment access, the approved off-host backup destination, retention and key custodian, and the maintenance window. Supply secrets only through protected channels. These inputs block live setup, not isolated implementation.
+
+The owner approved a separate read-only pull request gate and a publish-only first protected merge. Require `Production preflight` on `master`. Leave `VPS_DEPLOY_ENABLED` unset to publish the tested digests without an SSH deployment. Enabling the variable and clearing the independent host release hold require separate cutover approval.
 
 ## 3. Acceptance and verification
 

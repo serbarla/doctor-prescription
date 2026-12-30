@@ -1,0 +1,30 @@
+name: Verify production pull requests
+
+on:
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  preflight:
+    name: Production preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-deploy-tools
+        with:
+          architecture: amd64
+      - name: Verify production configuration and workflow syntax
+        shell: bash
+        run: |
+          actionlint .github/workflows/verify-pr.yml
+          bash -n deploy/release.sh
+          shellcheck deploy/release.sh
+          result=$(caveman-blocks run deploy-verify --dir . --preflight-only) || { printf '%s\n' "$result"; exit 1; }
+          printf '%s\n' "$result"
+          jq -e '.ok == true' <<< "$result" >/dev/null

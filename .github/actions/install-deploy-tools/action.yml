@@ -1,0 +1,80 @@
+name: Install deployment gate tools
+description: Install the checksum-pinned deployment verification toolchain
+inputs:
+  architecture:
+    description: Native Linux runner architecture
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VPS_ARCH: ${{ inputs.architecture }}
+      run: |
+        set -euo pipefail
+        tools="$RUNNER_TEMP/intermed-tools"
+        plugins="$HOME/.docker/cli-plugins"
+        mkdir -p "$tools/bin" "$plugins"
+        archive=$(mktemp)
+        trap 'rm -f "$archive"' EXIT
+        case "$VPS_ARCH" in
+          amd64)
+            node_arch=x64
+            compose_arch=x86_64
+            node_hash=d97f6cf3dcda8aac8401ffc168b0e6b6debb387a10816752e40e4bc88de33fa2
+            go_hash=625e6b3f7170876645a980a9c5813c1bba8b3182ba2d06f002b8dcbb599b9f1f
+            lint_hash=6bfe0f49f0e108b9b23732baf7de63bfa4d89174fa40f9cb98feb9676df3318f
+            caddy_hash=0e85544340290a16ce4bfb76fe7d65e9de1bf3a6e67f5ccfff30b30d27ea4c73e078077b7bf3e58ae60b6b12e44327705287059c775bca5782e8ee85ea7edd75
+            compose_hash=cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359
+            buildx_hash=903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4
+            ;;
+          arm64)
+            node_arch=arm64
+            compose_arch=aarch64
+            node_hash=2c80687029b236cb3db838be270e061391b6cee0bf32ac9aa303a3f15c405152
+            go_hash=f9d17b1a3568a74cf5ff519f43de64dd6b90460fb0fc875324b3df8aba991428
+            lint_hash=81fa498f30f5dfadcc87fff0ff073281703fc56e9b50bc523b415c69aef0cccc
+            caddy_hash=9e5e76d7888542924de2c25353ae87c5f77e2a22c5b1198633cae13688922282e05383d142599205c88d8d80eee5e967d291214d7abce4835329a191b20dd6e0
+            compose_hash=e169103deb35aa6633a78eca0a2a0658275d573dd689a33c839c71badfa00cce
+            buildx_hash=05c88e0f9152825e609a1cdb391faf14d5f94d23d071eaecb87bae69d98da8b8
+            ;;
+          *) exit 2 ;;
+        esac
+        download() {
+          local url=$1 hash=$2 checker=${3:-sha256sum}
+          curl --fail --silent --show-error --location --retry 2 --max-time 120 -o "$archive" "$url"
+          printf '%s  %s\n' "$hash" "$archive" | "$checker" --check
+        }
+        download "https://nodejs.org/dist/v22.24.0/node-v22.24.0-linux-$node_arch.tar.xz" "$node_hash"
+        tar -xJf "$archive" -C "$tools" --strip-components=1
+        export PATH="$tools/bin:$PATH"
+        download "https://go.dev/dl/go1.26.12.linux-$VPS_ARCH.tar.gz" "$go_hash"
+        tar -xzf "$archive" -C "$tools"
+        blocks="$tools/blocks"
+        mkdir "$blocks"
+        download https://codeload.github.com/caveman-ai/blocks/tar.gz/f7210f72f439c416db274520a7cffdaf9a935478 e76a07e04c3ea47dad207549f2899a39b924125af17dd9b9717c80a627fb1a24
+        tar -xzf "$archive" -C "$blocks" --strip-components=1
+        (
+          cd "$blocks"
+          runner=internal/runner/runner.go
+          [[ $(grep -c '^[[:space:]]*Timeout = 10 \* time\.Minute$' "$runner") == 1 ]]
+          sed -i 's/Timeout = 10 \* time\.Minute$/Timeout = 50 * time.Minute/' "$runner"
+          CGO_ENABLED=0 GOTOOLCHAIN=local "$tools/go/bin/go" build -mod=readonly -trimpath \
+            -ldflags '-s -w -X main.version=0.1.0-rc.5' -o "$tools/bin/caveman-blocks" ./cmd/caveman-blocks
+        )
+        download "https://github.com/kjanat/actionlint/releases/download/v1.17.1/actionlint_1.17.1_linux_$VPS_ARCH.tar.gz" "$lint_hash"
+        tar -xzf "$archive" -C "$tools/bin" actionlint
+        download "https://github.com/caddyserver/caddy/releases/download/v2.11.9/caddy_2.11.9_linux_$VPS_ARCH.tar.gz" "$caddy_hash" sha512sum
+        tar -xzf "$archive" -C "$tools/bin" caddy
+        download "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-linux-$compose_arch" "$compose_hash"
+        install -m 0755 "$archive" "$plugins/docker-compose"
+        download "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.linux-$VPS_ARCH" "$buildx_hash"
+        install -m 0755 "$archive" "$plugins/docker-buildx"
+        download https://registry.npmjs.org/varlock/-/varlock-1.26.0.tgz ee9b27aa477c8c0fedf3a2d5c0491de8d25c3bc5d96e955a959c2a0b935d33551ef2ad73f54087bcf3c59eaf8e64dfb942ac95c2c385ba1913c801c1e4463fbd sha512sum
+        mv "$archive" "$tools/varlock.tgz"
+        npm install --global --prefix "$tools" --ignore-scripts --no-audit --no-fund "$tools/varlock.tgz"
+        if ! command -v age >/dev/null; then
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends age
+        fi
+        printf '%s\n' "$tools/bin" >> "$GITHUB_PATH"

@@ -99,6 +99,8 @@ cat .env.schema docker-compose.yml deploy/compose.production.yml deploy/Caddyfil
 
 ### GitHub and SSH
 
+Require the `Production preflight` GitHub Actions check on pull requests to `master`. The check cannot publish packages or deploy. Keep repository Actions variable `VPS_DEPLOY_ENABLED` unset during bootstrap: protected `master` pushes can publish tested images but skip SSH deployment. Set it to `true` only after operator cutover approval; the host disable marker is a separate safeguard.
+
 Protect `master` with blocking checks/review and no force pushes. Create Environment `production` restricted to branch `master`. Confirm private GHCR package visibility and Actions access for `serbarla/doctor-prescription` for both images. Set repository Actions variable `VPS_ARCH` to the verified `amd64` or `arm64`; the workflow refuses any other value. Use the automatic `GITHUB_TOKEN` (`contents: read`, `packages: write` only in the build/publish job). The deploy job has no registry write permission. Subscribe to failed workflow notifications for the repository.
 
 | Production environment secret | Value |
